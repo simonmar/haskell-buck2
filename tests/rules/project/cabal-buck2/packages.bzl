@@ -11,3 +11,5 @@ PACKAGES = {
 }
 
 DATA_PACKAGES = {}
+
+PACKAGE_SETS = {}

@@ -569,6 +569,11 @@ def _make_package(
             "extra-libraries: " + ", ".join((native_libs.names if native_libs != None else []) + [libname]),
             cmd_args("dynamic-library-dirs: ", cmd_args([pkgroot_path(l, parent = 1) for l in dynamic_lib] + native_dirs, delimiter = ", "), delimiter = ""),
         ]
+    include_dirs = ctx.attrs.include_dirs
+    if include_dirs:
+        conf.append(cmd_args("include-dirs: ", cmd_args([pkgroot_path(d) for d in include_dirs], delimiter = ", "), delimiter = ""))
+    if ctx.attrs.includes:
+        conf.append("includes: " + ", ".join(ctx.attrs.includes))
     pkg_conf = ctx.actions.write("pkg-" + db_variant + ".conf", conf)
 
     # While the list of hlis is unique, there may be multiple packages in the same db.
@@ -607,8 +612,9 @@ def _make_package(
                 "--force" if early else "",
                 haskell_toolchain.packager,
             ],
-            # needs hi, because ghc-pkg checks that the .hi files exist
-            hidden = [] if early else hi if library_less else hi + lib + dynamic_lib + ([native_libs.dir] if native_libs != None else []),
+            # needs hi, because ghc-pkg checks that the .hi files exist (and
+            # the include dirs)
+            hidden = [] if early else hi + include_dirs if library_less else hi + lib + dynamic_lib + ([native_libs.dir] if native_libs != None else []) + include_dirs,
         ),
         category = "haskell_package",
         identifier = db_variant,
@@ -839,6 +845,7 @@ def _register_library(
         id = pkgname,
         import_dirs = import_artifacts,
         stub_dirs = stub_dirs,
+        include_dirs = ctx.attrs.include_dirs,
         libs = all_libs,
         data_dirs = own_data_dirs(ctx),
         version = ctx.attrs.package_version or "1.0.0",
@@ -1269,6 +1276,14 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
             sub_targets[link_style.value.replace("_", "-")] = [
                 DefaultInfo(
                     default_outputs = libs,
+                )
+            ]
+
+            # A sub-target with the package's database, which is useful for
+            # debugging.
+            sub_targets["db-" + link_style.value.replace("_", "-")] = [
+                DefaultInfo(
+                    default_outputs = [hlib.db],
                 )
             ]
 
@@ -2400,6 +2415,11 @@ haskell_library = prelude_rule(
             # listing those makes no difference. The default, an empty list,
             # means that splices run no local library's code.
             "splice_depends": attrs.list(attrs.dep(), default = []),
+            # The include directories of the library's package (its
+            # `include-dirs`): GHC gives them to the C preprocessor and C
+            # compiler for what depends on the package, and finds the
+            # platform constants in those of the rts.
+            "include_dirs": attrs.list(attrs.source(allow_directory = True), default = []),
             # Libraries that are part of this one, as the C of a Cabal package
             # is part of its library: their objects are in its archive, and
             # linked into its shared library, and what depends on it isn't
@@ -2412,6 +2432,9 @@ haskell_library = prelude_rule(
             # package's C for each way): the profiled library has their
             # objects instead.
             "prof_internal_deps": attrs.list(attrs.dep(), default = []),
+            # Headers in them that GHC includes in the C it generates for what
+            # depends on the package (its `includes`).
+            "includes": attrs.list(attrs.string(), default = []),
             # Whether the library's package is exposed: for a GHC that uses
             # its package database as an installed one (as its global one,
             # say). The build itself hides all packages.
