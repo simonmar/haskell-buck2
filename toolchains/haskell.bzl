@@ -29,6 +29,8 @@ def _haskell_toolchain_impl(ctx):
             dynamic_ghc = ctx.attrs.dynamic_ghc,
             profiled_shared = ctx.attrs.profiled_shared,
             ghc_version = ctx.attrs.ghc_version,
+            make_jobs = ctx.attrs.make_jobs,
+            make_rts_options = ctx.attrs.make_rts_options,
             libdir = print_libdir(ctx.actions, "libdir", compiler, ctx.attrs.compile_env),
             # The WorkerInfo is made once, here, so that every target names
             # the same worker. buck2 starts a process for each distinct
@@ -86,6 +88,10 @@ haskell_toolchain = rule(
         # The version of the `compiler` above, as `ghc --numeric-version`
         # prints it (see HaskellToolchainInfo).
         "ghc_version": attrs.string(),
+        # See HaskellToolchainInfo. `[haskell] make_jobs` in the buckconfig
+        # sets the default.
+        "make_jobs": attrs.int(default = int(read_root_config("haskell", "make_jobs", "1"))),
+        "make_rts_options": attrs.list(attrs.string(), default = read_root_config("haskell", "make_rts_options", "-A128m -qn4").split()),
         # See HaskellToolchainInfo.
         "compile_granularity": attrs.enum(["target", "module"], default = "target"),
         "per_module_worker": attrs.enum(["builtin", "none"], default = "builtin"),
