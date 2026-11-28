@@ -5,7 +5,7 @@
 load("//buck2:cabal.bzl", "cabal_targets")
 
 local_build_spec = {
-    "cabal_buck2": "0.6.0.0",
+    "cabal_buck2": "0.7.0.0",
     "package": {"name": "cabal-example", "version": "0.1.0.0"},
     "ghc_options": ["-Wall"],
     "components": [
