@@ -1,0 +1,38 @@
+load("//buck2:haskell.bzl", "haskell_binary", "haskell_library")
+load("//compile:defs.bzl", "COMPILE_GRANULARITY")
+
+# F.Embed's splice reads msg.txt and declares it with addDependentFile.
+# F.Other runs a splice that reads no file, and F.Plain runs none. Nothing
+# reads unread.txt.
+haskell_library(
+    name = "th-files",
+    srcs = {
+        "F.Embed": "F/Embed.hs",
+        "F.Other": "F/Other.hs",
+        "F.Plain": "F/Plain.hs",
+    },
+    extra_srcs = ["msg.txt", "unread.txt"],
+    packages = ["base", "template-haskell"],
+    compile_granularity = COMPILE_GRANULARITY,
+    visibility = ["PUBLIC"],
+)
+
+# Prints the text that F.Embed's splice read.
+haskell_binary(
+    name = "show",
+    srcs = {"Main": "Show.hs"},
+    packages = ["base"],
+    deps = [":th-files"],
+    compile_granularity = COMPILE_GRANULARITY,
+)
+
+# F.Pre runs the preprocessor bt-copy, which could read unread.txt (it
+# doesn't). F.Plain runs no program.
+haskell_library(
+    name = "tool",
+    srcs = {"F.Plain": "F/Plain.hs", "F.Pre": "F/Pre.hs"},
+    extra_srcs = ["unread.txt"],
+    packages = ["base"],
+    build_tool_depends = ["//build-tools:bt-copy"],
+    compile_granularity = COMPILE_GRANULARITY,
+)

@@ -19,6 +19,7 @@
     "cpp_includes": ["root//cabal-example/cabal-buck2/autogen:cabal-example-cabal-macros"],
     "deps": ["root//cabal-example:internal", "third-party-haskell//:base", "third-party-haskell//:rts"],
     "exposed": true,
+    "extra_srcs": ["root//cabal-example/data/greeting.txt"],
     "hidden_modules": ["Example.Hidden"],
     "internal_deps": [],
     "name": "cabal-example",
@@ -87,6 +88,7 @@
       }
     },
     "exe_name": "cabal-example",
+    "extra_srcs": ["root//cabal-example/data/greeting.txt"],
     "link_style": {
       "__type": "selector",
       "entries": {
@@ -130,6 +132,14 @@
   },
   {
     "buck.package": "root//cabal-example",
+    "buck.type": "prelude//rules.bzl:filegroup",
+    "name": "cabal-example-extra-source-files",
+    "srcs": ["root//cabal-example/data/greeting.txt"],
+    "visibility": ["PUBLIC"],
+    "within_view": ["PUBLIC"]
+  },
+  {
+    "buck.package": "root//cabal-example",
     "buck.type": "prelude//rules.bzl:haskell_library",
     "compile_granularity": "module",
     "compiler_flags": {
@@ -148,6 +158,7 @@
     "cpp_includes": ["root//cabal-example/cabal-buck2/autogen:internal-cabal-macros"],
     "deps": ["third-party-haskell//:base", "third-party-haskell//:rts"],
     "exposed": false,
+    "extra_srcs": ["root//cabal-example/data/greeting.txt"],
     "internal_deps": [],
     "name": "internal",
     "package_name": "cabal-example",
@@ -227,6 +238,7 @@
         "root//buck2/constraints:prof": true
       }
     },
+    "extra_srcs": ["root//cabal-example/data/greeting.txt"],
     "link_style": {
       "__type": "selector",
       "entries": {
