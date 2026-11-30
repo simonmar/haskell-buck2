@@ -468,7 +468,7 @@ def tools_env(actions: AnalysisActions, compile_env: dict[str, str], tools: dict
     # command add them to the PATH.
     if tools:
         script += 'export PATH="$PATH:$1"; shift; '
-        args.append(actions.symlinked_dir(build_tool_dir, tools, has_content_based_path = False))
+        args.append(actions.symlinked_dir(build_tool_dir, tools))
     return struct(script = script, args = args)
 
 def in_env(env, cmd: cmd_args) -> cmd_args:
@@ -513,6 +513,8 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
     splices = target_splice_env(ctx, link_style, enable_profiling)
     args = compile_args(ctx, link_style, enable_profiling, pkgname, dynamic_too = dynamic_too, final = splices.final)
     import_dir = "hi-" + args.variant
+    # The outputs are at fixed paths, where the next run finds them to reuse
+    # (see run_ghc).
     result = CompileResultInfo(
         objects = ctx.actions.declare_output("objects-" + args.variant, dir = True, has_content_based_path = False),
         hi = ctx.actions.declare_output(import_dir, dir = True, has_content_based_path = False),

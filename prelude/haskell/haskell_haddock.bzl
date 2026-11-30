@@ -29,8 +29,8 @@ HaskellHaddockInfo = provider(
 def haskell_haddock_lib(ctx: AnalysisContext, pkgname: str, link_style: LinkStyle, compiled: CompileResultInfo) -> Provider:
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
 
-    iface = ctx.actions.declare_output("haddock-interface", has_content_based_path = False)
-    odir = ctx.actions.declare_output("haddock-html", dir = True, has_content_based_path = False)
+    iface = ctx.actions.declare_output("haddock-interface")
+    odir = ctx.actions.declare_output("haddock-html", dir = True)
 
     # From the compile's interfaces, where haddock can, it runs no splices,
     # so it needs no dependency's library. Otherwise it compiles the
@@ -92,7 +92,7 @@ def haskell_haddock_lib(ctx: AnalysisContext, pkgname: str, link_style: LinkStyl
 def haskell_haddock_impl(ctx: AnalysisContext) -> list[Provider]:
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
 
-    out = ctx.actions.declare_output("haddock-html", dir = True, has_content_based_path = False)
+    out = ctx.actions.declare_output("haddock-html", dir = True)
 
     cmd = cmd_args(haskell_toolchain.haddock)
 
@@ -112,7 +112,7 @@ def haskell_haddock_impl(ctx: AnalysisContext) -> list[Provider]:
 
     cmd.add(ctx.attrs.haddock_flags)
 
-    script = ctx.actions.declare_output("haddock-script", has_content_based_path = False)
+    script = ctx.actions.declare_output("haddock-script")
     script_args = cmd_args([
         "#!/usr/bin/env bash",
         "set -ueo pipefail",

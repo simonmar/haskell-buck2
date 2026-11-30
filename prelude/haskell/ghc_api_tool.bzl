@@ -13,7 +13,7 @@ load("@prelude//haskell:toolchain.bzl", "HaskellToolchainInfo", "compile_env_scr
 
 def _haskell_ghc_api_tool_impl(ctx: AnalysisContext) -> list[Provider]:
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
-    srcs = ctx.actions.symlinked_dir("srcs", {src.basename: src for src in ctx.attrs.srcs}, has_content_based_path = False)
+    srcs = ctx.actions.symlinked_dir("srcs", {src.basename: src for src in ctx.attrs.srcs})
     exe = build_ghc_api_tool(
         ctx.actions,
         ctx.attrs.name,
