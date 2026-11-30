@@ -34,7 +34,7 @@ main = handle failed $ do
   -- GHC's environment. So GHC gets the variables of the request's data dirs
   -- (see Note [Data files of splices] in compile_per_module.bzl).
   env <- withRequestEnv r <$> getEnvironment
-  (_, _, Just err, p) <- createProcess (proc (reqCompiler r) (reqSessionArgs r ++ reqModuleArgs r)){std_err = CreatePipe, env = Just env}
+  (_, _, Just err, p) <- createProcess (proc (reqCompiler r) (reqSessionArgs r ++ outputDirFlags r ++ reqModuleArgs r)){std_err = CreatePipe, env = Just env}
   createDirectoryIfMissing True (takeDirectory (reqDiagnostics r))
   withBinaryFile (reqDiagnostics r) WriteMode (relay err)
   code <- exitCode <$> waitForProcess p
