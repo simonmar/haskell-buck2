@@ -241,8 +241,11 @@ def check_static_only_splices(st):
         confs = {v.get("identifier"): v.get("contents", "") for v in json.loads(out).values() if v.get("kind") == "write"}
         for style in ["static", "static_pic"]:
             conf = parse_conf(confs.get("pkg-{}.conf".format(style), ""))
-            expect("{}'s {} package names its shared library (dynamic-library-dirs: {})".format(lib, style, conf.get("dynamic-library-dirs")),
-                   conf.get("dynamic-library-dirs") == ['"${pkgroot}/./lib-shared"'])
+            # The library's path is made from its contents, so only the end
+            # of its directory is known.
+            dirs = conf.get("dynamic-library-dirs", [])
+            expect("{}'s {} package names its shared library (dynamic-library-dirs: {})".format(lib, style, dirs),
+                   len(dirs) == 1 and dirs[0].startswith('"${pkgroot}/') and dirs[0].endswith('/lib-shared"'))
 
 
 @known_failure("with --make, a splice can't call its own target's C libraries")

@@ -179,10 +179,13 @@ def dep_file(target, category, identifier, mode=None):
 def raw_dep_file(package, name, node):
     """The entries of a per-module compile's dep file as its action wrote
     them, by short name."""
-    paths = glob.glob("buck-out/v2/art/root/*/{}/__{}__/__action___*/per-module-{}/dep/{}.dep".format(package, name, DEV_STYLE, node))
-    if len(paths) != 1:
-        raise CheckFailed("no single dep file of {}:{} {} (found {})".format(package, name, node, paths))
-    with open(paths[0]) as f:
+    # A dep file's path is made from its contents, so each version the
+    # action has written is still there. The last one written is the
+    # compile's current dep file.
+    paths = glob.glob("buck-out/v2/art/root/{}/__{}__/__action___*/*/per-module-{}/dep/{}.dep".format(package, name, DEV_STYLE, node))
+    if not paths:
+        raise CheckFailed("no dep file of {}:{} {}".format(package, name, node))
+    with open(max(paths, key=os.path.getmtime)) as f:
         return {short(line.strip()) for line in f if line.strip()}
 
 
@@ -201,7 +204,11 @@ def index_files(target, *config, compile="per-module"):
 # --- Naming buck-out paths ---------------------------------------------------
 
 
-OWN = r"buck-out/v2/art/root/[0-9a-f]+/(?:[^ ]*/)?__([^/]+)__/"
+# A target's output directory: buck-out/v2/art/root/<configuration hash>/
+# <package>/__<name>__/ for an output at a fixed path, and buck-out/v2/art/
+# root/<package>/__<name>__/<content hash>/ for one whose path is made from
+# its contents.
+OWN = r"buck-out/v2/art/root/(?:[0-9a-f]{16}/)?(?:[^ ]*/)?__([^/]+)__/(?:[0-9a-f]{16}/)?"
 
 
 SHORT_NAMES = [

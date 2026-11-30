@@ -307,6 +307,7 @@ def _splice_objects(ctx: AnalysisContext, out_dir: str, nodes: list, o_of: dict,
     links = {}
     for n, _ in nodes:
         if n in dynamic_from.dynamic_objects:
+            # At a fixed path in the output directory, where GHC looks for it.
             link = ctx.actions.declare_output(out_dir + "/" + _node_file(n, "dyn_o"), has_content_based_path = False)
             ctx.actions.symlink_file(link, dynamic_from.dynamic_objects[n])
             links[n] = link
@@ -482,7 +483,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
 
         # The flags specific to this module: its source and output files.
         # They go after the flags that all the target's modules share.
-        stubdir = actions.declare_output(prefix + "stubs/" + n, dir = True, has_content_based_path = False)
+        stubdir = actions.declare_output(prefix + "stubs/" + n, dir = True)
         module_flags = cmd_args("-c", src_of[n], "-o", out[o_of[n]], "-ohi", out[hi_of[n]], "-stubdir", stubdir.as_output())
         mkdirs = [stubdir.as_output()]
         if closure[n]:
@@ -497,13 +498,13 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             # The module's .hie file. GHC writes it under -hiedir, at a path
             # made from the module's name. It goes in the target's hi
             # directory, which is also the target's index, as with --make.
-            hie_of[n] = actions.declare_output(prefix + "hie/" + n + "/" + _node_file(n, "hie"), has_content_based_path = False)
+            hie_of[n] = actions.declare_output(prefix + "hie/" + n + "/" + _node_file(n, "hie"))
             module_flags.add("-hiedir", _dir_of(hie_of[n].as_output(), n, "hie"))
 
         # The request that the action sends to the worker, or to the compile
         # tool if there is no worker (see Note [The persistent worker]).
         # Request.hs in tools/ghc-api describes each argument.
-        depfile = actions.declare_output(prefix + "dep/" + n + ".dep", has_content_based_path = False)
+        depfile = actions.declare_output(prefix + "dep/" + n + ".dep")
         request = cmd_args(
             "--request",
             "--contract",
@@ -580,14 +581,14 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         if dynamic_too:
             obj_map[_node_file(n, "dyn_o")] = dyn_o_of[n]
             hi_map[_node_file(n, "dyn_hi")] = dyn_hi_of[n]
-    actions.symlinked_dir(out[objects], obj_map, has_content_based_path = False)
-    actions.symlinked_dir(out[hi], hi_map, has_content_based_path = False)
+    actions.symlinked_dir(out[objects], obj_map)
+    actions.symlinked_dir(out[hi], hi_map)
     # The target's stubs directory is left empty. Each module writes its
     # stub headers (the _stub.h files of its foreign exports) to a directory
     # of its own instead. Nothing looks inside a target's stubs directory:
     # with --make too, it is only ever an input of other actions, so an
     # empty one is enough.
-    actions.symlinked_dir(out[stubs], {}, has_content_based_path = False)
+    actions.symlinked_dir(out[stubs], {})
 
     actions.write(out[s.advice["haskell_unused_build_tools"]], json.encode(_unused_build_tools(tools, runs_th, program_nodes)))
     actions.write(out[s.advice["haskell_template_haskell_from_flags"]], json.encode(_template_haskell_from_flags(th_nodes)))
@@ -795,7 +796,10 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # worker]). The tree changes whenever any of the target's sources
     # changes, and that alone is no reason to compile every module again. So
     # the tree is a tagged input, which only matters to a compile if its dep
-    # file lists it. A module's own source is an ordinary input as well.
+    # file lists it. A module's own source is an ordinary input as well. The
+    # tree is at a fixed path, because its path is on every compile's command
+    # line: a path made from its contents would change with any source, and
+    # so would every compile's command.
     src_tree = None
     if worker_info != None:
         src_tree = ctx.actions.symlinked_dir(
@@ -817,9 +821,9 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     diag_of = module_outputs.diagnostics
     dynamic_objects = o_of if link_style == LinkStyle("shared") else dyn_o_of
     splice_objects = _splice_objects(ctx, out_dir, nodes, o_of, dynamic_objects, enable_profiling, dynamic_from)
-    objects = ctx.actions.declare_output("objects-" + variant, dir = True, has_content_based_path = False)
-    hi = ctx.actions.declare_output("hi-" + variant, dir = True, has_content_based_path = False)
-    stubs = ctx.actions.declare_output("stubs-" + variant, dir = True, has_content_based_path = False)
+    objects = ctx.actions.declare_output("objects-" + variant, dir = True)
+    hi = ctx.actions.declare_output("hi-" + variant, dir = True)
+    stubs = ctx.actions.declare_output("stubs-" + variant, dir = True)
     producing_indices = get_producing_indices(ctx)
 
     # The libdir of the GHC that compiles the target. The tools need it to

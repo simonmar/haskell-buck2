@@ -471,6 +471,8 @@ def _make_package(
     # Don't expose boot sources, as they're only meant to be used for compiling.
     modules = [x for x, src in srcs_to_pairs(ctx.attrs.srcs) if is_haskell_src(src)]
 
+    # At a fixed path: the conf gives the directories it names from the db's
+    # own location (${pkgroot}).
     db = ctx.actions.declare_output("db-" + db_variant, has_content_based_path = False)
 
     # The package names the directories of the interfaces and libraries it
@@ -526,7 +528,7 @@ def _make_package(
             "extra-libraries: " + ", ".join((native_libs.names if native_libs != None else []) + [libname]),
             cmd_args("dynamic-library-dirs: ", cmd_args([pkgroot_path(l, parent = 1) for l in dynamic_lib] + native_dirs, delimiter = ", "), delimiter = ""),
         ]
-    pkg_conf = ctx.actions.write("pkg-" + db_variant + ".conf", conf, has_content_based_path = False)
+    pkg_conf = ctx.actions.write("pkg-" + db_variant + ".conf", conf)
 
     # While the list of hlis is unique, there may be multiple packages in the same db.
     # Cutting down the GHC_PACKAGE_PATH significantly speeds up GHC.
@@ -640,7 +642,7 @@ def _link_library(
     objfiles = _srcs_to_objfiles(ctx, compiled.objects, osuf)
 
     if link_style == LinkStyle("shared"):
-        lib = ctx.actions.declare_output(lib_short_path, has_content_based_path = False)
+        lib = ctx.actions.declare_output(lib_short_path)
         link = cmd_args(
             [haskell_toolchain.linker]
             + [haskell_toolchain.linker_flags]
@@ -692,8 +694,7 @@ def _link_library(
     else:  # static flavours
         # TODO: avoid making an archive for a single object, like cxx does
         # (but would that work with Template Haskell?)
-        # TODO: Opt haskell actions into content based paths.
-        archive = make_archive(ctx, lib_short_path, objfiles + _internal_objects(ctx, link_style, enable_profiling), force_disable_content_based_path = True)
+        archive = make_archive(ctx, lib_short_path, objfiles + _internal_objects(ctx, link_style, enable_profiling))
         lib = archive.artifact
         libs = [lib] + (archive.external_objects if archive.archive_contents_type == ArchiveContentsType("thin") else [])
         link_infos = LinkInfos(
@@ -824,7 +825,7 @@ def _named_native_libs(ctx: AnalysisContext, info: SharedLibraryInfo) -> [_Named
         name = lib.soname.ensure_str().replace("/", "_")
         names.append(name)
         links["lib" + name + "." + ext] = lib.lib.output
-    return _NamedNativeLibs(dir = ctx.actions.symlinked_dir("native-libs", links, has_content_based_path = False), names = names)
+    return _NamedNativeLibs(dir = ctx.actions.symlinked_dir("native-libs", links), names = names)
 
 # The link style of the splice variant of a variant with this link style,
 # whether profiled or not (see Note [Link styles and profiling]). Where this
@@ -925,7 +926,7 @@ def _exported_link_infos(ctx: AnalysisContext, enable_profiling: bool) -> list[M
 # would have only those modules' messages, in no fixed order, and a cache
 # would keep whichever ones it happened to have.
 def _diagnostics(ctx: AnalysisContext, compiled: CompileResultInfo) -> Artifact:
-    out = ctx.actions.declare_output("diagnostics.txt", has_content_based_path = False)
+    out = ctx.actions.declare_output("diagnostics.txt")
     ctx.actions.run(
         cmd_args("sh", "-c", 'out="$1"; shift; cat "$@" > "$out"', "sh", out.as_output(), compiled.diagnostics),
         category = "haskell_diagnostics",
@@ -1272,6 +1273,7 @@ def _run_tools(ctx: AnalysisContext) -> list[Artifact]:
 # working if the binary is started from another directory (a test run by
 # run_in_cwd, say) or changes directory itself.
 def _run_wrapper(ctx: AnalysisContext, binary: Artifact) -> Artifact:
+    # At a fixed path: it finds the data dirs by paths relative to its own.
     script = ctx.actions.declare_output(binary.basename + "-run", has_content_based_path = False)
     tools = _run_tools(ctx)
     ctx.actions.write(
@@ -1334,6 +1336,8 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         dynamic_from = dynamic_from,
     )
 
+    # At a fixed path: it finds its shared libraries by paths relative to its
+    # own, which are worked out before it is linked.
     output = ctx.actions.declare_output(ctx.attrs.exe_name or ctx.attrs.name, has_content_based_path = False)
     link = cmd_args(
         [haskell_toolchain.compiler] + ["-o", output.as_output()] + [haskell_toolchain.linker_flags] + [ctx.attrs.linker_flags],
