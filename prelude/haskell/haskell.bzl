@@ -680,6 +680,9 @@ def _link_library(
             category = "haskell_link",
             identifier = variant,
             env = haskell_toolchain.link_env,
+            # GHC links with the C toolchain's linker, so a link is as heavy
+            # as one of its own.
+            weight = linker_info.link_weight,
         )
 
         solibs[_soname(ctx, libfile)] = LinkedObject(output = lib, unstripped_output = lib)
@@ -1650,7 +1653,9 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         if is_gnu_linker:
             link.add("-optl", cmd_args("-Wl,-rpath-link,", symlink_dir, delimiter = ""))
 
-    ctx.actions.run(link, category = "haskell_link", env = haskell_toolchain.link_env)
+    # GHC links with the C toolchain's linker, so a link is as heavy as one of
+    # its own.
+    ctx.actions.run(link, category = "haskell_link", env = haskell_toolchain.link_env, weight = get_cxx_toolchain_info(ctx).linker_info.link_weight)
 
     if symlink_dir != None:
         run = cmd_args(output, hidden = symlink_dir)
