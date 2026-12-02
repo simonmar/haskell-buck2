@@ -1,8 +1,9 @@
 load("//buck2:haskell.bzl", "haskell_binary", "haskell_library")
 
-# check_transitive_db adds modules to base-lib and mid. app depends on
-# base-lib only through mid. app's Main and TD.UsesBase import mid, and
-# TD.AppOther imports neither mid nor base-lib, only alt.
+# check_transitive_db adds modules to base-lib, mid and top. app depends on
+# base-lib only through mid. app's Main and TD.UsesBase import mid,
+# TD.AppOther imports neither mid nor base-lib, only alt, and TD.UsesTop
+# imports only top, which depends on mid.
 haskell_library(
     name = "base-lib",
     srcs = {"TD.Base": "TD/Base.hs"},
@@ -25,10 +26,18 @@ haskell_library(
     compile_granularity = "module",
 )
 
+haskell_library(
+    name = "top",
+    srcs = {"TD.Top": "top/TD/Top.hs"},
+    packages = ["base"],
+    deps = [":mid"],
+    compile_granularity = "module",
+)
+
 haskell_binary(
     name = "app",
-    srcs = {"Main": "Main.hs", "TD.AppOther": "TD/AppOther.hs", "TD.UsesBase": "TD/UsesBase.hs"},
+    srcs = {"Main": "Main.hs", "TD.AppOther": "TD/AppOther.hs", "TD.UsesBase": "TD/UsesBase.hs", "TD.UsesTop": "TD/UsesTop.hs"},
     packages = ["base"],
-    deps = [":mid", ":alt"],
+    deps = [":mid", ":alt", ":top"],
     compile_granularity = "module",
 )

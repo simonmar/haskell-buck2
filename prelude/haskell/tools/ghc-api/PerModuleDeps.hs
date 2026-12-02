@@ -16,7 +16,10 @@
 -- - "imports": the target's nodes that it depends on: its imports, and a
 --   module's own boot file, which GHC checks the module against;
 -- - "external": the modules it imports from other units, as [unit id,
---   module];
+--   module], where the unit is the one that defines the module;
+-- - "through": the units that its imports from other units come through
+--   (see throughUnits): for a module that a unit re-exports, that unit
+--   rather than the one that defines it;
 -- - "th": whether it may run code at compile time: a splice, or an ANN
 --   pragma, which GHC also evaluates with its interpreter;
 -- - "th_reason", if "th" is true: why. "flags" if the target's flags turn
@@ -120,11 +123,14 @@ analyse libdir sources flags = defaultErrorHandler defaultFatalMessager defaultF
       let imports = ordinaryImports ms
           opts = ms_hspp_opts ms
           own = [b | not (isBoot ms), Just b <- [M.lookup (ms_mod_name ms) bootOf]]
-      external <- forM [i | i <- imports, let (mn, pkg) = importName i, home mn pkg == Nothing] $ \i -> do
+      externalThrough <- forM [i | i <- imports, let (mn, pkg) = importName i, home mn pkg == Nothing] $ \i -> do
         found <- findImport hsc i
+        let (mn, pkg) = importName i
         case found of
-          Found _ m -> pure (unitString (moduleUnit m), moduleNameString (moduleName m))
+          Found _ m -> pure ((unitString (moduleUnit m), moduleNameString (moduleName m)), throughUnits hsc mn pkg m)
           _ -> notFound hsc (importLocated i) found
+      let external = map fst externalThrough
+          through = nub (concatMap snd externalThrough)
       text <- maybe (readFile (ms_hspp_file ms)) (\b -> pure (lexemeToString b (len b))) (ms_hspp_buf ms)
       let splices f = xopt LangExt.TemplateHaskell f || xopt LangExt.QuasiQuotes f
           thReason
@@ -155,6 +161,7 @@ analyse libdir sources flags = defaultErrorHandler defaultFatalMessager defaultF
         ( n
         , nub (mapMaybe (uncurry home . importName) imports ++ mapMaybe (`M.lookup` bootOf) (sourceImports ms) ++ own)
         , external
+        , through
         , thReason
         , pathPrograms dflags0 sourceFlags
         , splice
@@ -240,13 +247,13 @@ hasAnn text = or [isAnn (dropWhile isSpace (drop 3 t)) | t <- tails text, "{-#" 
   where
     isAnn s = map toLower (take 3 s) == "ann" && all isSpace (take 1 (drop 3 s))
 
-render :: [(String, [String], [(String, String)], Maybe String, [String], Maybe [(String, String)])] -> String
+render :: [(String, [String], [(String, String)], [String], Maybe String, [String], Maybe [(String, String)])] -> String
 render nodes = "{" ++ intercalate ",\n" (map node nodes) ++ "}\n"
   where
-    node (n, imports, external, thReason, programs, splice) =
+    node (n, imports, external, through, thReason, programs, splice) =
       str n ++ ": {"
         ++ intercalate ", "
-          ( ["\"imports\": " ++ list (map str imports), "\"external\": " ++ list [list [str u, str m] | (u, m) <- external], "\"th\": " ++ bool (isJust thReason)]
+          ( ["\"imports\": " ++ list (map str imports), "\"external\": " ++ list [list [str u, str m] | (u, m) <- external], "\"through\": " ++ list (map str through), "\"th\": " ++ bool (isJust thReason)]
               ++ ["\"th_reason\": " ++ str r | Just r <- [thReason]]
               ++ ["\"programs\": " ++ list (map str programs)]
               ++ ["\"splice\": " ++ list [list [str u, str m] | (u, m) <- sp] | Just sp <- [splice]]
