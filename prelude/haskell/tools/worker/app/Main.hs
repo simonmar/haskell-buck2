@@ -16,6 +16,7 @@ import System.Posix.Process (exitImmediately, getParentProcessID)
 
 import GHC.Utils.Panic (GhcException (..))
 import Grpc (serve)
+import GHC.ResponseFile (expandResponse)
 import Request (parseRequest)
 import Worker
 
@@ -62,7 +63,9 @@ persistent path = do
     p <- getParentProcessID
     when (p /= parent) end
   first <- newEmptyMVar
-  let handle argv = case parseRequest (map B8.unpack argv) of
+  -- The rules pass some of a request's arguments in response files (@file),
+  -- which the GHC API doesn't read.
+  let handle argv = expandResponse (map B8.unpack argv) >>= \args -> case parseRequest args of
         Left err -> pure (2, B8.pack ("buck2-ghc-worker: " ++ err ++ "\n"))
         Right req -> do
           _ <- tryPutMVar first req

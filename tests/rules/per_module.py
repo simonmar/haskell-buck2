@@ -287,6 +287,42 @@ def check_transitive_db(st):
            p.returncode != 0 and "Ambiguous module name" in p.stderr)
 
 
+def check_new_dependency(st):
+    """A dependency added to a target compiles again none of its modules
+    whose imports don't reach the new dependency, though the target's
+    package flags change: they are in a tagged response file (see Note
+    [Package dbs as tagged inputs], section 4). //transitive-db:app gets
+    //transitive-db:base-lib, which was below it already, and //lib:lib,
+    which wasn't, as direct dependencies, and none of its modules import
+    from either."""
+    build("//transitive-db:app")
+
+    def check():
+        replace("transitive-db/BUCK.fixture", 'deps = [":mid", ":alt", ":top"]', 'deps = [":mid", ":alt", ":top", ":base-lib", "//lib:lib"]')
+        build("//transitive-db:app")
+        expect_set("compiles after adding base-lib and lib to app's dependencies", compiled_modules(what_ran()), set())
+
+    restoring("transitive-db/BUCK.fixture", check)
+
+
+@known_failure("a dependency added to a library compiles again every module whose imports reach the library")
+def check_new_dependency_below(st):
+    """A dependency added to a library compiles again none of the modules
+    above it whose imports don't reach the new dependency. //transitive-db:mid
+    gets //lib:lib, which none of its modules import from, so nothing
+    compiles again. It fails because the modules whose imports reach mid
+    have as plain inputs mid's db, whose depends field names lib, and the
+    dbs of every library below mid, now including lib's."""
+    build("//transitive-db:app")
+
+    def check():
+        replace("transitive-db/BUCK.fixture", 'deps = [":base-lib"],', 'deps = [":base-lib", "//lib:lib"],')
+        build("//transitive-db:app")
+        expect_set("compiles after adding lib to mid's dependencies", compiled_modules(what_ran()), set())
+
+    restoring("transitive-db/BUCK.fixture", check)
+
+
 def check_prebuilt_db_change(st):
     """A change to a prebuilt library's conf, as when a dependency is built
     again from new sources under the same unit id, compiles again only the
