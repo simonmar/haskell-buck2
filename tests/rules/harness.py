@@ -243,11 +243,24 @@ def short(path):
 # --- Reading a per-module compile's command line -----------------------------
 
 
+def expand_response_files(args):
+    """The arguments with each response file (@file) replaced by the
+    arguments in it, one per line, as the rules write them."""
+    out = []
+    for a in args:
+        if a.startswith("@"):
+            with open(a[1:]) as f:
+                out += [line for line in f.read().splitlines() if line]
+        else:
+            out.append(a)
+    return out
+
+
 def parse_compile(cmd):
     """The parts of a per-module compile's request that the rules decide,
     such as the package dbs and the interface directories. The request is
     the same whether it goes to the worker or to the compile tool."""
-    args = cmd[cmd.index("--request"):]
+    args = expand_response_files(cmd[cmd.index("--request"):])
     sep = args.index("--")
     script, rest = args[:sep], args[sep + 1:]
     session = rest[:rest.index("--")]

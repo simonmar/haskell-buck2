@@ -378,7 +378,7 @@ def _splice_objects(ctx: AnalysisContext, out_dir: str, nodes: list, o_of: dict,
 # of the rules reports the mismatch rather than misreading the request. When
 # either the request or the worker's outputs change, bump this and the
 # version in tools/ghc-api/Contract.hs.
-_WORKER_CONTRACT = "8"
+_WORKER_CONTRACT = "9"
 
 # The dynamic output of a per-module compile. It runs once the deps tool has
 # written the module graph. It registers a compile action for each node,
@@ -504,8 +504,42 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         names = sorted([l for l in libs if l in splice_infos.listed])
         key = " ".join(names)
         if key not in narrowed_splice_packages:
-            narrowed_splice_packages[key] = packages(splice_libraries(actions, splice_infos, names))
+            # Named by position, since a name made from the libraries' names
+            # could be the same for two sets: "a-b" from both [a, b] and [a-b].
+            narrowed_splice_packages[key] = packages("splice-" + str(len(narrowed_splice_packages)), splice_libraries(actions, splice_infos, names))
         return narrowed_splice_packages[key]
+
+    # The package flags of a compile, from a response file that is a phantom
+    # input, so that changes to them don't cause excessive recompiles.
+    # (see Note [Package dbs as tagged inputs], section 4). 
+    package_args_files = {}
+
+    def package_args(p):
+        if p.name not in package_args_files:
+            package_args_files[p.name], _ = actions.write(prefix + "package-args/" + p.name, p.args, allow_args = True)
+        return cmd_args(tag.tag_artifacts(cmd_args(package_args_files[p.name], format = "@{}")), hidden = p.args)
+
+    # Where each dependency's interfaces are, so that the compile tool can
+    # turn the usages GHC records into dep file entries, for a compile with
+    # the package flags `p`. They change with the target's dependencies too,
+    # so they are in a phantom input response file too.
+    #
+    # These are paths only, not inputs. The interfaces themselves are inputs
+    # already: through upstream_closure_sets, and, for --make libraries,
+    # through the package db flags. For a dependency compiled per-module, the
+    # path is worked out from one of its interface files, so as an input it
+    # would make the module wait for that particular interface for no reason.
+    unit_hidirs_files = {}
+
+    def unit_hidirs_arg(p):
+        if p.name not in unit_hidirs_files:
+            dirs = sorted(p.local_import_dirs + [(name, d) for name, d in module_lib_dirs.items() if name in p.early_names], key = lambda u: u[0])
+            unit_hidirs_files[p.name], _ = actions.write(
+                prefix + "unit-hidirs/" + p.name,
+                [cmd_args(d, format = "--unit-hidir=" + unit + "={}", ignore_artifacts = True) for unit, d in dirs],
+                allow_args = True,
+            )
+        return tag.tag_artifacts(cmd_args(unit_hidirs_files[p.name], format = "@{}"))
 
     # Register the compiles in dependency order. An action's inputs, and the
     # artifacts that a symlinked_dir links to, must be outputs of actions
@@ -549,7 +583,6 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         # modules that it imports. See Note [Data files of splices].
         own_modules = [_module_of(d) for d in closure[n] if not _is_boot(d)]
         module_data_dirs = compile_data_dirs(data_dirs, mod_packages.data_dirs, own_modules, len(module_tools) > 0) if runs_th[n] else {}
-        unit_hidirs = mod_packages.local_import_dirs + [(name, d) for name, d in module_lib_dirs.items() if name in mod_packages.early_names]
 
         # The flags specific to this module: its source and output files.
         # They go after the flags that all the target's modules share.
@@ -631,15 +664,8 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             # Note [Phantom inputs]).
             "--hidir",
             tag.tag_artifacts(cmd_args(interface_view)),
-            # Where each dependency's interfaces are, so that the tool can
-            # turn the usages GHC records into dep file entries. These are
-            # paths only, not inputs. The interfaces themselves are inputs
-            # already: through upstream_closure_sets, and, for --make
-            # libraries, through the package db flags. For a dependency
-            # compiled per-module, the path is worked out from one of its
-            # interface files, so as an input it would make the module wait
-            # for that particular interface for no reason.
-            [cmd_args(d, format = "--unit-hidir=" + unit + "={}", ignore_artifacts = True) for unit, d in unit_hidirs],
+            # Where each dependency's interfaces are (see unit_hidirs_arg).
+            unit_hidirs_arg(mod_packages),
             # The package dbs that the module's imports reach, as plain
             # inputs, whether or not they are tagged ones as well (see Note
             # [Package dbs as tagged inputs]). It's fine to repeat
@@ -658,7 +684,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             # cause session splitting. So we include them as phantom inputs 
             # (see Note [Phantom inputs]).
             tag.tag_artifacts(s.cpp_includes),
-            mod_packages.args,
+            package_args(mod_packages),
             "--",
             module_flags,
         )
@@ -858,9 +884,12 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 
     # A module with explicit level imports calls this from the dynamic
     # output, with the packages that its splice imports need.
-    def packages(final, runs_th = True):
+    def packages(name, final, runs_th = True):
         dbs = _package_dbs(dep_libs, final, below_make, tag, runs_th)
         return struct(
+            # Names the set of flags, for the file that a compile reads them
+            # from (see package_args in _register_modules_impl).
+            name = name,
             args = cmd_args(exposed_package_args, dbs.packagedb_args),
             local_import_dirs = dbs.local_import_dirs,
             early_names = dbs.early_names,
@@ -872,7 +901,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             data_dirs = {var: d for lib in dep_libs if lib.name in final for var, d in lib.data_dirs.items()},
         )
 
-    early_packages = packages(set(), runs_th = False)
+    early_packages = packages("early", set(), runs_th = False)
 
     # Only the actions of Template Haskell modules depend on the
     # dependencies' libraries, because only those modules load them, and so
@@ -881,7 +910,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # explicit level imports narrows it to what its splices import (see Note
     # [Explicit level imports]).
     splice_infos = splice_dep_infos(ctx, link_style, enable_profiling)
-    target_splice_packages = packages(splice_libraries(ctx.actions, splice_infos))
+    target_splice_packages = packages("splice", splice_libraries(ctx.actions, splice_infos))
     module_libs = {lib.name: lib for lib in dep_libs if lib.modules != None}
     this_pkg = pkgname or haskell_library_unit_id(ctx.label)
 
@@ -1812,3 +1841,21 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # whose imports lead to //base-lib, and the modules of //app whose imports
 # lead to //mid. Adding a module to //mid compiles again only the modules of
 # //app whose imports lead to //mid.
+#
+# 4. The package flags
+#
+# The flags that name the dbs and expose the direct dependencies
+# (-package-db, -package-id) change when a dependency is added or removed,
+# anywhere below the target. If they were on a compile's command line, every
+# module of every target above that dependency would compile again. So they
+# are in a response file, which is a phantom input like the dbs (see
+# package_args in _register_modules_impl). So are the interface directories
+# that the compile tool looks up the dependencies' interfaces in, which also
+# change with the dependencies (see unit_hidirs_arg).
+#
+# That is sound for the same reasons as section 2. What a module reads
+# through the flags is the dbs of the dependencies that its imports reach,
+# which are plain inputs (section 3): a change to one of those, or its
+# removal, compiles the module again. A dependency that its imports don't
+# reach can only make one of its imports ambiguous, and the deps tool, which
+# has the flags on its command line, runs again and fails on that.

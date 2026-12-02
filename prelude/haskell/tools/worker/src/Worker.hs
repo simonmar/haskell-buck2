@@ -41,7 +41,7 @@ import Session
 data Worker = Worker
   { wCompiler :: String -- the GHC that the requests name
   , wLibdir :: FilePath -- the libdir that the requests name
-  , wSessions :: MVar (M.Map [String] Entry) -- the sessions, keyed by their session flags
+  , wSessions :: MVar (M.Map [String] Entry) -- the sessions, by their requests' session keys (see compileRequest)
   , wMaxSessions :: Int -- how many sessions to keep, counting those in use and those idle (BUCK2_GHC_WORKER_SESSIONS)
   , wCompiled :: MVar (M.Map FilePath (Set.Set Node)) -- for each target, keyed by its output directory, the modules compiled so far
   , wVerbose :: Bool -- whether to log each compile and each session made or dropped (BUCK2_GHC_WORKER_VERBOSE)
@@ -155,34 +155,33 @@ shutdown w = do
     hPutStrLn stderr ("buck2-ghc-worker: peak memory " ++ show (max_mem_in_use_bytes stats `div` 2 ^ (20 :: Int)) ++ " MB, max live " ++ show (max_live_bytes stats `div` 2 ^ (20 :: Int)) ++ " MB, GC " ++ show (gc_elapsed_ns stats `div` 10 ^ (6 :: Int)) ++ " ms")
     hPutStrLn stderr ("buck2-ghc-worker: CPU mutator " ++ show (mutator_cpu_ns stats `div` 10 ^ (6 :: Int)) ++ " ms, GC " ++ show (gc_cpu_ns stats `div` 10 ^ (6 :: Int)) ++ " ms")
 
--- | Run an action in the session for the request's session flags, making
+-- | Run an action in the session for the request's session key, making
 -- the session first if there is none yet. If the session can't be made,
 -- this request fails with the reason, and so do the requests that were
--- waiting for the session. The next request with the same flags tries to
+-- waiting for the session. The next request with the same key tries to
 -- make it again. If the request that is making the session is cancelled
 -- instead, one of the waiting requests makes it again, and the others wait
 -- for that one.
-withSession :: Worker -> Request -> (GhcSession -> IO a) -> IO a
-withSession w r k = mask $ \restore -> do
-  let flags = sessionFlags r
+withSession :: Worker -> [String] -> Request -> (GhcSession -> IO a) -> IO a
+withSession w key r k = mask $ \restore -> do
   -- Asynchronous exceptions are masked here, except while the session is
   -- being made and while it is used. If a request were cancelled anywhere
   -- else, it could leave its entry's session never filled in, so that the
   -- requests waiting for the session would block for ever. Or it could
   -- leave the entry's count of requests in flight too high, so that the
   -- session would never be dropped.
-  (var, fresh) <- modifyMVar (wSessions w) $ \m -> case M.lookup flags m of
-    Just e -> pure (M.insert flags e{eInFlight = eInFlight e + 1} m, (eSession e, False))
+  (var, fresh) <- modifyMVar (wSessions w) $ \m -> case M.lookup key m of
+    Just e -> pure (M.insert key e{eInFlight = eInFlight e + 1} m, (eSession e, False))
     Nothing -> do
       v <- newEmptyMVar
-      pure (M.insert flags (Entry v 1 0 False) m, (v, True))
+      pure (M.insert key (Entry v 1 0 False) m, (v, True))
   -- `ours f` applies f to the entry that this request counted itself in, if
   -- that entry is still in the map. It may not be. If making the session
   -- failed, the request that was making it removed the entry, and another
-  -- request may since have added a new entry for the same flags. (The waits
+  -- request may since have added a new entry for the same key. (The waits
   -- for the lock below are uninterruptible, since the lock is only held
   -- briefly.)
-  let ours f = M.update (\e -> Just (if eSession e == var then f e else e)) flags
+  let ours f = M.update (\e -> Just (if eSession e == var then f e else e)) key
       -- `done` counts the request out of its session, and drops idle
       -- sessions. It does both while holding the lock on the sessions. A
       -- request also holds that lock while it counts itself in, so no
@@ -200,7 +199,7 @@ withSession w r k = mask $ \restore -> do
       t1 <- getMonotonicTime
       -- If making the session failed, remove its entry before the waiting
       -- requests see the failure. Then a waiting request that makes the
-      -- session again, or the next request with these flags, makes a new
+      -- session again, or the next request with this key, makes a new
       -- entry rather than finding the failed one.
       case made of
         Left _ -> uninterruptibleMask_ (modifyMVar_ (wSessions w) (pure . M.filter ((/= var) . eSession)))
@@ -213,19 +212,23 @@ withSession w r k = mask $ \restore -> do
       -- The request that was making the session was cancelled. That isn't
       -- a failure of this request, so start again, which makes the session
       -- unless another waiting request has already started to.
-      Left e | isAsync e, not fresh -> restore (withSession w r k)
+      Left e | isAsync e, not fresh -> restore (withSession w key r k)
       _ -> either throwIO (restore . k) made
   where
     isAsync e = isJust (fromException e :: Maybe SomeAsyncException)
 
--- | Compile the request's module in the session for its session flags. It
+-- | Compile the request's module in the session for its session key. It
 -- returns the exit code for buck2, and the compile's diagnostics as text.
+--
+-- The key stands for the request's session flags: requests with the same
+-- key must have the same flags. The flags themselves will do, but they can
+-- be thousands of strings, which are slow to compare on every request.
 --
 -- A request that names a different GHC or libdir from the worker's fails
 -- with exit code 2. The worker makes all of its sessions with its own
 -- libdir, so it can't compile a request for another.
-compileRequest :: Worker -> Request -> IO (Int, String)
-compileRequest w r
+compileRequest :: Worker -> [String] -> Request -> IO (Int, String)
+compileRequest w key r
   | reqCompiler r /= wCompiler w =
       pure (2, "buck2-ghc-worker: this worker runs " ++ wCompiler w ++ ", the request names " ++ reqCompiler r ++ "\n")
   | reqLibdir r /= wLibdir w =
@@ -240,7 +243,7 @@ compileRequest w r
         else do
           diagnostics <- newIORef []
           t0 <- getMonotonicTime
-          result <- tryNonAsync (withSession w r (\s -> compile s (\d -> modifyIORef' diagnostics (d :)) r >>= compiledIn w s))
+          result <- tryNonAsync (withSession w key r (\s -> compile s (\d -> modifyIORef' diagnostics (d :)) r >>= compiledIn w s))
           t1 <- getMonotonicTime
           ds <- reverse <$> readIORef diagnostics
           when (wVerbose w) $ hPutStrLn stderr ("buck2-ghc-worker: " ++ reqModPath r ++ " " ++ show (round ((t1 - t0) * 1000) :: Int) ++ "ms")
