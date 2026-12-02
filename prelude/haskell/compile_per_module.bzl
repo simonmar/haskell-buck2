@@ -602,8 +602,8 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             # GHC finds the interfaces of the target's modules in the target's
             # interface view (see _declare_interface_view). The view changes
             # whenever the target's set of modules does, but that alone is no
-            # reason to compile again. So, like the interfaces of the closure,
-            # the view is a tagged input.
+            # reason to compile again. So the view is a phantom input (see
+            # Note [Phantom inputs]).
             "--hidir",
             tag.tag_artifacts(cmd_args(interface_view)),
             # Where each dependency's interfaces are, so that the tool can
@@ -886,8 +886,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # tree that holds just the target's sources (see Note [The persistent
     # worker]). The tree changes whenever any of the target's sources
     # changes, and that alone is no reason to compile every module again. So
-    # the tree is a tagged input, which only matters to a compile if its dep
-    # file lists it. A module's own source is a plain input as well.
+    # the tree is a phantom input (see Note [Phantom inputs]). A module's own
+    # source is a plain input as well.
     src_tree = None
     if worker_info != None:
         src_tree = ctx.actions.symlinked_dir(
@@ -1122,7 +1122,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # - Note [Compiling against dependencies module by module]: how a module
 #   can compile before its dependencies are finished.
 # - Note [Early cut-off by dep files]: which modules compile again after an
-#   edit.
+#   edit. Note [Phantom inputs] explains the inputs whose changes alone
+#   compile nothing again.
 # - Note [Template Haskell modules]: what the modules that run code at
 #   compile time wait for. Note [Libraries of the early package dbs] has
 #   the package dbs each compile gets, and Note [Explicit level imports]
@@ -1263,6 +1264,9 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # read. On the next build, buck2 runs the action again only if one of those
 # has changed.
 #
+# Some tagged inputs are never listed, because what a compile reads from
+# them reaches it through other inputs: see Note [Phantom inputs].
+#
 # The list comes from the usages GHC records in the new interface, which are
 # also what GHC's own recompilation check reads:
 #
@@ -1308,6 +1312,30 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # that with allow_dep_file_cache_upload, which only uploads where results
 # are uploaded at all, and the execution platform that uses the cache turns
 # it on with remote_dep_file_cache_enabled.
+
+# Note [Phantom inputs]
+#
+# A dep file is meant to list every tagged input that the action read, so
+# that buck2 runs the action again when one of those changes (see Note
+# [Early cut-off by dep files]).
+#
+# But we can get an interesting effect by having tagged inputs which are
+# _never_ listed in dep files. These function as proper inputs (i.e. they
+# must be present to run the action), but they never trigger recompilation.
+#
+# How can this be sound? The answer is that they may be already "covered"
+# by some other input. The classic example is package dbs in per-module
+# compilation:
+#
+# - individual compilations depend on the interface files they actually use
+# - the dependency tool depends simply on the DBs, and detects module ambiguity
+#   and similar
+#
+# There is no other way that a package db can affect a compilation! So it
+# can be a tagged input that is never listed - we call this a "phantom" input.
+#
+# Phantom inputs are very useful for avoiding hard dependencies on "aggregated"
+# inputs, like package dbs.
 
 # Note [Template Haskell modules]
 #
@@ -1719,9 +1747,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # prebuilt libraries. They change only with the toolchain, and then most
 # things compile again anyway.
 #
-# The tagged dbs are in the shared package flags for a target and are not
-# listed by any dep files, so they don't lead to recompilation by
-# themselves.
+# The tagged dbs are in the shared package flags for a target, and are
+# phantom inputs (see Note [Phantom inputs]).
 #
 # 3. Which tagged dbs a module depends on
 #
