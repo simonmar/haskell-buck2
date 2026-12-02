@@ -1,6 +1,6 @@
 -- | The request that the rules send to compile each module, and the flags
 -- of the GHC session that compiles it.
-module Request (Request (..), parseRequest, moduleArg, outputDirFlags, sessionFlags, withRequestEnv, withoutRts) where
+module Request (Request (..), parseRequest, commandSessionArgs, moduleArg, outputDirFlags, sessionFlags, sessionFlagsWith, withRequestEnv, withoutRts) where
 
 import Data.List (isPrefixOf, stripPrefix)
 
@@ -141,10 +141,21 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
 -- Every other flag comes from the rules, so that the worker compiles with
 -- the same flags as the compile tool's @ghc -c@.
 sessionFlags :: Request -> [String]
-sessionFlags r =
-  filter (not . ("-B" `isPrefixOf`)) (withoutRts (reqSessionArgs r))
+sessionFlags r = sessionFlagsWith (reqSessionArgs r) r
+
+-- | 'sessionFlags', with the given arguments in place of the request's
+-- session arguments.
+sessionFlagsWith :: [String] -> Request -> [String]
+sessionFlagsWith args r =
+  filter (not . ("-B" `isPrefixOf`)) (withoutRts args)
     ++ outputDirFlags r
     ++ ["-i" ++ d | d <- reqSrcRoots r]
+
+-- | The session arguments of a command line that 'parseRequest' would
+-- parse, as they are on the command line. Where the command line names a
+-- response file, the result names it too, unexpanded.
+commandSessionArgs :: [String] -> [String]
+commandSessionArgs args = takeWhile (/= "--") (drop 2 (dropWhile (/= "--") (drop 1 (dropWhile (/= "--request") args))))
 
 -- | Where GHC finds the outputs of the target's modules: their objects in
 -- the output directory, and their interfaces in the request's interface
