@@ -86,9 +86,7 @@ PerModuleClosures = provider(fields = {"by_module": provider_field(dict)})
 # module by module]. `import_dirs_tag` tags all the interface inputs, so
 # that a compile's dep file can list the ones it read.
 #
-# The library-less dbs and the prebuilt libraries' dbs are tagged inputs,
-# and the other dbs are plain ones (see Note [Package dbs as tagged
-# inputs]).
+# The dbs are tagged inputs (see Note [Package dbs as tagged inputs]).
 #
 # As well as the flags, the result has `local_import_dirs`, the interface
 # directories of the --make dependencies with their library names,
@@ -96,21 +94,13 @@ PerModuleClosures = provider(fields = {"by_module": provider_field(dict)})
 # `unit_dbs`, the db of each library with its unit id.
 def _package_dbs(libs: list, final: set[str], below_make: set[str], import_dirs_tag, runs_th: bool):
     packagedb_args = cmd_args()
-    # Each db, and whether it is a tagged input.
-    packagedb_set = {}
-    unit_dbs = []
+    packagedb_set = set()
     local_import_dirs = []
     early_names = set()
     for lib in libs:
         library_less = uses_library_less_db(lib, final)
-        # Whether the library's db is a tagged input rather than a plain one
-        # (see Note [Package dbs as tagged inputs]).
-        tagged = library_less or lib.is_prebuilt
         db = lib.early_db if library_less else lib.db
-        packagedb_set[db] = tagged
-        # Each module makes the dbs that its imports reach plain inputs as
-        # well (see `dbs_below` in compile_per_module).
-        unit_dbs.append((lib.id, db))
+        packagedb_set.add(db)
         if library_less and lib.modules != None:
             early_names.add(lib.name)
             if lib.name in below_make:
@@ -120,7 +110,12 @@ def _package_dbs(libs: list, final: set[str], below_make: set[str], import_dirs_
                 packagedb_args.add(import_dirs_tag.tag_artifacts(cmd_args(hidden = lib.import_dirs)))
             continue
         import_dirs = lib.import_dirs
-        local_import_dirs += [(lib.name, d) for d in import_dirs if not d.is_source]
+        # A prebuilt library's interfaces are listed in dep files too, by
+        # its unit id, and by its name, since GHC before 9.10 names its
+        # wired-in units (base, say) by name rather than by their ids.
+        local_import_dirs += [(lib.id, d) for d in import_dirs if lib.is_prebuilt or not d.is_source]
+        if lib.is_prebuilt and lib.name != lib.id:
+            local_import_dirs += [(lib.name, d) for d in import_dirs]
         # The interfaces are tagged, so that a compile's dep file can list
         # the ones it read. The libraries that a Template Haskell module
         # loads never appear in the dep file (see Note [Template Haskell
@@ -137,9 +132,9 @@ def _package_dbs(libs: list, final: set[str], below_make: set[str], import_dirs_
     # GHC needs the dbs of all the dependencies, direct and transitive, to
     # find the interfaces of the modules that the direct ones re-export or
     # refer to.
-    for db, tagged in packagedb_set.items():
-        packagedb_args.add("-package-db", import_dirs_tag.tag_artifacts(db) if tagged else db)
-    return struct(packagedb_args = packagedb_args, local_import_dirs = local_import_dirs, early_names = early_names, unit_dbs = unit_dbs)
+    for db in packagedb_set:
+        packagedb_args.add("-package-db", import_dirs_tag.tag_artifacts(db))
+    return struct(packagedb_args = packagedb_args, local_import_dirs = local_import_dirs, early_names = early_names)
 
 # The suffix that marks a boot source or interface (.hs-boot or
 # .hi-boot). A boot file's node name (its key in srcs) is
@@ -241,21 +236,16 @@ def _dir_of(artifact, node: str, ext: str) -> cmd_args:
 #   that of a dependency that the import comes through, which for a
 #   re-exported module is the dependency that re-exports it. A local
 #   library's unit id is its name.
-# - units: for each node, the units that its imports from other units come
-#   through, by unit id. For a re-exported module, that is the unit that
-#   re-exports it.
 def _read_deps(label, deps: dict, nodes: list, module_libs: dict):
     imports = {n: [] for n, _ in nodes}
     upstream = {n: [] for n, _ in nodes}
     th = {}
     programs = {n: [] for n, _ in nodes}
     splice_imports = {}
-    units = {n: [] for n, _ in nodes}
     for n, d in deps.items():
         if n not in imports:
             fail("{}: GHC's dependency analysis found {}, but srcs has no such module (or boot file)".format(label, n))
         imports[n] = d["imports"]
-        units[n] = d["through"]
         for pkg, mod in d["external"]:
             lib = module_libs.get(pkg)
             if lib != None and mod in lib.modules and (pkg, mod) not in upstream[n]:
@@ -265,7 +255,7 @@ def _read_deps(label, deps: dict, nodes: list, module_libs: dict):
         programs[n] = d["programs"]
         if "splice" in d:
             splice_imports[n] = [(pkg, mod) for pkg, mod in d["splice"]]
-    return imports, upstream, th, splice_imports, programs, units
+    return imports, upstream, th, splice_imports, programs
 
 # For each node, all the nodes of this target that it imports directly or
 # indirectly, with its direct imports first. `order` must be a dependency
@@ -418,7 +408,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     tools = s.tools
     compile_script = s.compile_script
 
-    imports, upstream, th_nodes, splice_imports, program_nodes, units = _read_deps(s.label, deps.read_json(), nodes, module_libs)
+    imports, upstream, th_nodes, splice_imports, program_nodes = _read_deps(s.label, deps.read_json(), nodes, module_libs)
     order, left = _dependency_order(nodes, imports)
     if left:
         fail("{}: import cycle among {}".format(s.label, ", ".join(left)))
@@ -443,15 +433,6 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         closure_sets[n] = actions.tset(_ModuleClosureTSet, value = modules[n], children = [closure_sets[i] for i in imports[n]] + ups)
 
     runs_th = {n: n in th_nodes for n, _ in nodes}
-
-    # The direct dependencies that a module's imports reach (see Note
-    # [Package dbs as tagged inputs]): those that the module, or another
-    # module of the target that it depends on, imports modules through. For
-    # a module that a dependency re-exports, that is the dependency that
-    # re-exports it, not the unit that defines the module.
-    def reached(n):
-        imported = set([u for m in [n] + closure[n] for u in units[m]])
-        return [d for d in s.reach if d in imported]
 
     # The environment of each set of build tools that some module may run,
     # made once for each set (see module_tools below).
@@ -641,11 +622,6 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             tag.tag_artifacts(cmd_args(interface_view)),
             # Where each dependency's interfaces are (see unit_hidirs_arg).
             unit_hidirs_arg(mod_packages),
-            # The package dbs that the module's imports reach, as plain
-            # inputs, whether or not they are tagged ones as well (see Note
-            # [Package dbs as tagged inputs]). It's fine to repeat
-            # things in here.
-            cmd_args(hidden = [mod_packages.dbs_below[d] for d in reached(n)]),
             tag.tag_artifacts(cmd_args(src_tree, format = "--srcroot={}")) if src_tree != None else [],
             cmd_args(mkdirs, format = "--mkdir={}"),
             # See Note [Data files of splices].
@@ -840,9 +816,6 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     direct_sets = direct_dependency_libs(ctx, link_style, enable_profiling)
     dep_libs = list(ctx.actions.tset(HaskellLibraryInfoTSet, children = direct_sets).traverse())
 
-    # The unit ids of the libraries below each direct dependency, itself
-    # included, by the direct dependency's unit id.
-    reach = {t.value.id: set([lib.id for lib in t.traverse()]) for t in direct_sets}
     exposed_package_args = get_exposed_package_args(ctx, link_style, False, enable_profiling)
 
     # The dependencies compiled per-module that some dependency built with
@@ -862,8 +835,6 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             args = cmd_args(exposed_package_args, dbs.packagedb_args),
             local_import_dirs = dbs.local_import_dirs,
             early_names = dbs.early_names,
-            # For each direct dependency, the dbs of the libraries below it.
-            dbs_below = {d: [db for uid, db in dbs.unit_dbs if uid in below] for d, below in reach.items()},
             final = final,
             # The data dirs that the Paths_<pkg> modules of the libraries in
             # `final` read (see Note [Data files of splices]).
@@ -1014,7 +985,6 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             module_libs = module_libs,
             module_lib_dirs = module_lib_dirs,
             prebuilt_ids = prebuilt_ids,
-            reach = reach,
             splice_infos = splice_infos,
             packages = packages,
             early_packages = early_packages,
@@ -1752,53 +1722,42 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # //base-lib would compile again every module of //app, even those whose
 # imports don't lead there.
 #
-# 2. Which dbs are tagged
+# 2. Why no db needs to be a plain input
 #
-# GHC uses a db in two ways:
+# Every db is a phantom input (see Note [Phantom inputs]): it is in the
+# shared package flags for a target (see _package_dbs), and no dep file
+# lists it. That is sound because what a compile learns from a db reaches
+# it another way too. GHC uses a db in three ways:
 #
 #  * To resolve imports, against the dbs of the target's direct
-#    dependencies, which are the only ones exposed. An import resolves to a
-#    module of a dependency that the module's imports reach, whose db is a
-#    plain input (see section 3). If that dependency stops providing the
-#    module, its db changes, and the module compiles again. If another
+#    dependencies, which are the only ones exposed. A module's dep file
+#    lists the interfaces that its imports resolved to. If an imported
+#    module moves to another dependency, that interface is no longer where
+#    the dep file says, so buck2 runs the compile again. If another
 #    dependency starts providing a module of the same name, GHC doesn't
 #    prefer one of them: the import is ambiguous. The deps tool resolves
 #    every import against the same dbs, and has them all as plain inputs, so
 #    it runs again and fails on the ambiguous import, as GHC would.
-#  * To find the interfaces of a package's modules. As far as we know, this
-#    is all that GHC uses a library-less db for otherwise.
+#  * To find the interfaces of a package's modules. The dep file lists every
+#    interface that GHC recorded a usage of, prebuilt libraries' included,
+#    and their ABI hashes cover the interfaces they lead to. A prebuilt
+#    library's import directory is a link out of the project, which buck2
+#    compares as a whole, so a prebuilt library built again at a new path
+#    compiles again the modules that used any of its interfaces.
+#  * To find the library files that its interpreter loads, when a splice
+#    runs the package's code. A module whose splices may run a library's
+#    code has the library's files as plain inputs, so any change to them
+#    compiles it again, whatever its db does.
 #
-# So the library-less dbs are tagged inputs (see _package_dbs), and so are
-# the dbs of prebuilt libraries. Final dbs of the other libraries stay plain
-# inputs, because GHC's interpreter loads the libraries they name, and those
-# libraries are plain inputs anyway. A module that loads a prebuilt library
-# has its library files as plain inputs too.
+# So adding a module or a dependency to //base-lib or //mid compiles again
+# only the modules that use what changed.
 #
-# The tagged dbs are in the shared package flags for a target, and are
-# phantom inputs (see Note [Phantom inputs]).
+# 3. What a db can change unnoticed
 #
-# 3. Which tagged dbs a module depends on
-#
-# A module can only read the interfaces of the libraries below the direct
-# dependencies that it imports from, or that a module it imports, directly
-# or not, imports from. Its compile has the dbs of those libraries as
-# plain inputs (see `reached` in _register_modules_impl). Some of them are
-# tagged inputs as well, and buck2 treats an input that is both tagged and
-# plain as plain (the stronger constraint).
-#
-# The rules work out the libraries in question from the module graph
-# before the module compiles. They can't use the usages that GHC records in
-# the module's interface (thus letting us properly tag the used dbs),
-# because while these are sound (they include digests of transitively used
-# interfaces), they don't _list_ the transitive interfaces. In principle
-# this suggests that we could probably trim the set of depended-upon dbs
-# even further, but for now we stick to the conservative choice of all the
-# transitively used ones.
-#
-# So adding a module to //base-lib compiles again the modules of //mid
-# whose imports lead to //base-lib, and the modules of //app whose imports
-# lead to //mid. Adding a module to //mid compiles again only the modules of
-# //app whose imports lead to //mid.
+# A module that uses CPP gets the include directories and MIN_VERSION_
+# macros of the packages in scope from their dbs. A header or a version
+# that changes while the package's interfaces stay the same doesn't compile
+# such a module again.
 #
 # 4. The package flags
 #
@@ -1811,9 +1770,5 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # that the compile tool looks up the dependencies' interfaces in, which also
 # change with the dependencies (see unit_hidirs_arg).
 #
-# That is sound for the same reasons as section 2. What a module reads
-# through the flags is the dbs of the dependencies that its imports reach,
-# which are plain inputs (section 3): a change to one of those, or its
-# removal, compiles the module again. A dependency that its imports don't
-# reach can only make one of its imports ambiguous, and the deps tool, which
-# has the flags on its command line, runs again and fails on that.
+# That is sound for the same reasons as section 2: the flags only say
+# which dbs and directories to look in.

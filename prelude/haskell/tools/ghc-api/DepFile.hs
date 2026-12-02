@@ -6,7 +6,7 @@ import Control.Monad (filterM, forM, unless)
 import Data.List (isPrefixOf)
 import qualified Data.Set as Set
 import System.Directory (canonicalizePath, doesFileExist, getCurrentDirectory)
-import System.FilePath (dropExtension, makeRelative, takeDirectory, takeFileName, (<.>), (</>))
+import System.FilePath (dropExtension, makeRelative, normalise, takeDirectory, takeFileName, (<.>), (</>))
 
 import GHC (moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Module.Deps (Usage (..), dep_direct_mods)
@@ -67,7 +67,13 @@ writeDepFiles r iface = do
       if ok then (\c -> [c | isUnder cwd c]) <$> canonicalizePath path else pure []
     _ -> pure []
   self <- if reqBoot r then pure [] else existing [reqOutDir r </> reqModPath r <.> "abi-boot"]
-  rel <- mapM (fmap (makeRelative cwd) . canonicalizePath) (entries ++ self)
+  -- A prebuilt library's import directory is a link out of the project, so
+  -- its interfaces are listed by their paths through the link, which are
+  -- what the action's inputs name.
+  let relPath p = do
+        c <- canonicalizePath p
+        pure (if isUnder cwd c then makeRelative cwd c else normalise p)
+  rel <- mapM relPath (entries ++ self)
   writeFile (reqDepfile r) (unlines rel)
   where
     modName = map (\c -> if c == '/' then '.' else c) (reqModPath r)

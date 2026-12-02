@@ -1965,24 +1965,20 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 # the package are given that db. GHC still reads the package's interfaces,
 # and loads its libraries, from where the conf says they are installed.
 # The import dirs and libraries that the rule is given are inputs of those
-# compiles too, through links into the project, but buck2 keys a link that
-# leads out of the project by where it leads, so it is the conf that
-# changes when the package does.
+# compiles too, through links into the project, and buck2 keys a link that
+# leads out of the project by where it leads.
 #
-# So a change to a prebuilt package changes its db, and the compiles that
-# can read the package compile again. A prebuilt db is a tagged input of a
-# module's compile, and a plain one only of the modules whose imports reach
-# the package (see Note [Package dbs as tagged inputs] in
-# compile_per_module.bzl), so the other modules don't.
+# A compile's dep file lists the package's interfaces that it used, through
+# the links. So a package built again at a new path compiles again the
+# modules that used its interfaces, and no others: the db itself is a
+# phantom input (see Note [Package dbs as tagged inputs] in
+# compile_per_module.bzl).
 #
 # 4. What breaks it
 #
 # A package which is modified or installed again at the same paths isn't
-# always noticed. Its conf records GHC's hash of the package's interfaces
-# (its `abi` field), so if the interfaces changed, the conf changes too,
-# and the compiles that read them run again. But if only the code changed,
-# nothing notices: links, and splices that load the library, keep their old
-# results.
+# noticed: the links lead where they did, so compiles, links, and splices
+# that load the library keep their old results.
 #
 # The absolute paths also tie a build to where the packages are installed.
 # So to get cache hits across machines you need those to line up. This will

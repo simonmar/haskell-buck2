@@ -162,9 +162,11 @@ def failed_compiles(output):
     return {target_name(t) + ":" + m for t, m in re.findall(r"Action failed: (\S+) \(cfg:[^)]*\) \(haskell_compile \S+/(\S+)\)", output)}
 
 
-def dep_file(target, category, identifier, mode=None):
+def dep_file(target, category, identifier, mode=None, prebuilt=False):
     """The entries of an action's dep file (its tagged inputs that it read),
-    by short name, and its untagged inputs, by short name."""
+    by short name, and its untagged inputs, by short name. The prebuilt
+    libraries' import dirs are left out of the entries unless `prebuilt`,
+    since most checks are about the other libraries."""
     args = ["audit", "dep-files"] + (["-m", mode] if mode else []) + ["root" + target, category, identifier]
     out = buck2(*args).stdout
     tagged, untagged = set(), set()
@@ -173,12 +175,15 @@ def dep_file(target, category, identifier, mode=None):
         if len(parts) != 2:
             continue
         (untagged if parts[0] == "untagged" else tagged).add(short(parts[1]))
+    if not prebuilt:
+        tagged = {t for t in tagged if not t.startswith("prebuilt-hi:")}
     return tagged, untagged
 
 
 def raw_dep_file(package, name, node):
     """The entries of a per-module compile's dep file as its action wrote
-    them, by short name."""
+    them, by short name, but for the prebuilt libraries' interfaces (see
+    dep_file)."""
     # A dep file's path is made from its contents, so each version the
     # action has written is still there. The last one written is the
     # compile's current dep file.
@@ -186,7 +191,8 @@ def raw_dep_file(package, name, node):
     if not paths:
         raise CheckFailed("no dep file of {}:{} {}".format(package, name, node))
     with open(max(paths, key=os.path.getmtime)) as f:
-        return {short(line.strip()) for line in f if line.strip()}
+        entries = {short(line.strip()) for line in f if line.strip()}
+    return {e for e in entries if not e.startswith("prebuilt-hi:")}
 
 
 def index_files(target, *config, compile="per-module"):
@@ -222,6 +228,9 @@ SHORT_NAMES = [
     (OWN + r"lib-[^/]+/.*$", lambda m: m[1] + ":lib"),
     # A prebuilt library's own package db: prebuilt:base.
     (r"buck-out/v2/art/third-party-haskell/(?:[0-9a-f]{16}/)?__([^/]+)__/(?:[0-9a-f]{16}/|aquery_placeholder/)?db$", lambda m: "prebuilt:" + m[1]),
+    # A prebuilt library's import dir, a link out of the project:
+    # prebuilt-hi:base.
+    (r"third-party/haskell/external/(.+?)-[0-9][^/]*(/.*)?$", lambda m: "prebuilt-hi:" + m[1]),
 ]
 
 
@@ -264,7 +273,10 @@ def parse_compile(cmd):
     sep = args.index("--")
     script, rest = args[:sep], args[sep + 1:]
     session = rest[:rest.index("--")]
+    # The prebuilt libraries' import dirs are left out, like their dbs in
+    # db_names.
     hidirs = {short(a[len("--unit-hidir="):].split("=", 1)[1]) for a in script if a.startswith("--unit-hidir=")}
+    hidirs = {h for h in hidirs if not h.startswith("prebuilt-hi:")}
     dbs = db_names(session[n + 1] for n, a in enumerate(session) if a == "-package-db")
     units = [session[n + 1] for n, a in enumerate(session) if a == "-this-unit-id"]
     return {"dbs": dbs, "hidirs": hidirs, "unit": units[-1] if units else None}
