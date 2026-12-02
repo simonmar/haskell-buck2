@@ -19,6 +19,7 @@ from harness import (
     build,
     compiled,
     configured,
+    db_names,
     expect,
     expect_output,
     expect_set,
@@ -29,7 +30,6 @@ from harness import (
     parse_conf,
     replace,
     restoring,
-    short,
     tail,
     what_ran,
     what_ran_entries,
@@ -155,7 +155,7 @@ def make_compile_dbs(target):
     for action in json.loads(out).values():
         if action.get("category") == "haskell_compile" and action.get("identifier") == DEV_STYLE:
             cmd = action["cmd"].strip("[]").split(", ")
-            return {short(cmd[n + 1]) for n, a in enumerate(cmd) if a == "-package-db"}
+            return db_names(cmd[n + 1] for n, a in enumerate(cmd) if a == "-package-db")
     raise CheckFailed("no --make compile of {}".format(target))
 
 
@@ -166,8 +166,8 @@ def check_make_th_dbs(st):
     dependencies, it gets a db that names no library, so it doesn't wait
     for their libraries to be linked. th-local-splice lists //th-gen:th-gen
     but not //lib:lib, and th-prebuilt-splice lists neither."""
-    expect_set("th-local-splice's package dbs with --make", make_compile_dbs("root//th-local-splice:th-local-splice"), {"lib:nolib", "th-gen:final", "ghc:global"})
-    expect_set("th-prebuilt-splice's package dbs with --make", make_compile_dbs("root//th-prebuilt-splice:th-prebuilt-splice"), {"lib:nolib", "th-gen:nolib", "ghc:global"})
+    expect_set("th-local-splice's package dbs with --make", make_compile_dbs("root//th-local-splice:th-local-splice"), {"lib:nolib", "th-gen:final", "prebuilt"})
+    expect_set("th-prebuilt-splice's package dbs with --make", make_compile_dbs("root//th-prebuilt-splice:th-prebuilt-splice"), {"lib:nolib", "th-gen:nolib", "prebuilt"})
 
 
 def check_th_modes(st):

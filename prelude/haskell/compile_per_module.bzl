@@ -86,16 +86,17 @@ PerModuleClosures = provider(fields = {"by_module": provider_field(dict)})
 # module by module]. `import_dirs_tag` tags all the interface inputs, so
 # that a compile's dep file can list the ones it read.
 #
-# The library-less dbs are tagged inputs, and the other dbs are plain ones
-# (see Note [Package dbs as tagged inputs]).
+# The library-less dbs and the prebuilt libraries' dbs are tagged inputs,
+# and the other dbs are plain ones (see Note [Package dbs as tagged
+# inputs]).
 #
 # As well as the flags, the result has `local_import_dirs`, the interface
 # directories of the --make dependencies with their library names,
 # `early_names`, the names of the dependencies on their early dbs, and
-# `unit_dbs`, the dbs of the local libraries with their names.
+# `unit_dbs`, the db of each library with its unit id.
 def _package_dbs(libs: list, final: set[str], below_make: set[str], import_dirs_tag, runs_th: bool):
     packagedb_args = cmd_args()
-    # Each db, with its library and whether the db is a tagged input.
+    # Each db, and whether it is a tagged input.
     packagedb_set = {}
     unit_dbs = []
     local_import_dirs = []
@@ -104,9 +105,13 @@ def _package_dbs(libs: list, final: set[str], below_make: set[str], import_dirs_
         library_less = uses_library_less_db(lib, final)
         # Whether the library's db is a tagged input rather than a plain one
         # (see Note [Package dbs as tagged inputs]).
-        tagged = library_less
+        tagged = library_less or lib.is_prebuilt
+        db = lib.early_db if library_less else lib.db
+        packagedb_set[db] = tagged
+        # Each module makes the dbs that its imports reach plain inputs as
+        # well (see `dbs_below` in compile_per_module).
+        unit_dbs.append((lib.id, db))
         if library_less and lib.modules != None:
-            packagedb_set[lib.early_db] = (lib, tagged)
             early_names.add(lib.name)
             if lib.name in below_make:
                 # A library built with --make depends on this one, and its
@@ -114,7 +119,6 @@ def _package_dbs(libs: list, final: set[str], below_make: set[str], import_dirs_
                 # dependencies module by module].
                 packagedb_args.add(import_dirs_tag.tag_artifacts(cmd_args(hidden = lib.import_dirs)))
             continue
-        packagedb_set[lib.early_db if library_less else lib.db] = (lib, tagged)
         import_dirs = lib.import_dirs
         local_import_dirs += [(lib.name, d) for d in import_dirs if not d.is_source]
         # The interfaces are tagged, so that a compile's dep file can list
@@ -133,13 +137,8 @@ def _package_dbs(libs: list, final: set[str], below_make: set[str], import_dirs_
     # GHC needs the dbs of all the dependencies, direct and transitive, to
     # find the interfaces of the modules that the direct ones re-export or
     # refer to.
-    for db, (lib, tagged) in packagedb_set.items():
+    for db, tagged in packagedb_set.items():
         packagedb_args.add("-package-db", import_dirs_tag.tag_artifacts(db) if tagged else db)
-        # Each module makes the ones that its imports reach plain inputs as
-        # well (see `dbs_below` in compile_per_module), so we need to remember
-        # the dbs for later. Prebuilt dbs are not interesting for this.
-        if not lib.is_prebuilt:
-            unit_dbs.append((lib.name, db))
     return struct(packagedb_args = packagedb_args, local_import_dirs = local_import_dirs, early_names = early_names, unit_dbs = unit_dbs)
 
 # The suffix that marks a boot source or interface (.hs-boot or
@@ -815,10 +814,9 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     direct_sets = direct_dependency_libs(ctx, link_style, enable_profiling)
     dep_libs = list(ctx.actions.tset(HaskellLibraryInfoTSet, children = direct_sets).traverse())
 
-    # The local libraries below each direct dependency, itself included.
-    # Prebuilt libraries are left out: their dbs are never tagged, and a
-    # prebuilt unit's id may be the same as its name.
-    reach = {t.value.name: set([lib.name for lib in t.traverse() if not lib.is_prebuilt]) for t in direct_sets}
+    # The unit ids of the libraries below each direct dependency, itself
+    # included, by the direct dependency's unit id.
+    reach = {t.value.id: set([lib.id for lib in t.traverse()]) for t in direct_sets}
     exposed_package_args = get_exposed_package_args(ctx, link_style, False, enable_profiling)
 
     # The dependencies compiled per-module that some dependency built with
@@ -835,9 +833,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             args = cmd_args(exposed_package_args, dbs.packagedb_args),
             local_import_dirs = dbs.local_import_dirs,
             early_names = dbs.early_names,
-            # For each direct dependency, the dbs of the local libraries
-            # below it.
-            dbs_below = {d: [db for name, db in dbs.unit_dbs if name in below] for d, below in reach.items()},
+            # For each direct dependency, the dbs of the libraries below it.
+            dbs_below = {d: [db for uid, db in dbs.unit_dbs if uid in below] for d, below in reach.items()},
             final = final,
             # The data dirs that the Paths_<pkg> modules of the libraries in
             # `final` read (see Note [Data files of splices]).
@@ -1742,11 +1739,11 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #  * To find the interfaces of a package's modules. As far as we know, this
 #    is all that GHC uses a library-less db for otherwise.
 #
-# So the library-less dbs are tagged inputs (see _package_dbs). Final dbs
-# stay plain inputs, because GHC's interpreter loads the libraries they
-# name, and those libraries are plain inputs anyway. So do the dbs of
-# prebuilt libraries. They change only with the toolchain, and then most
-# things compile again anyway.
+# So the library-less dbs are tagged inputs (see _package_dbs), and so are
+# the dbs of prebuilt libraries. Final dbs of the other libraries stay plain
+# inputs, because GHC's interpreter loads the libraries they name, and those
+# libraries are plain inputs anyway. A module that loads a prebuilt library
+# has its library files as plain inputs too.
 #
 # The tagged dbs are in the shared package flags for a target, and are
 # phantom inputs (see Note [Phantom inputs]).

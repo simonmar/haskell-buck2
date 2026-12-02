@@ -732,7 +732,9 @@ def haskell_ghci_impl(ctx: AnalysisContext) -> list[Provider]:
         output_artifacts,
         has_content_based_path = False,
     )
-    run = cmd_args(final_ghci_script, hidden = outputs)
+    # The prebuilt libraries' dbs are built too, so the script needs them as
+    # well as the outputs.
+    run = cmd_args(final_ghci_script, hidden = outputs + list(prebuilt_packagedb_args_set))
 
     return [
         DefaultInfo(default_outputs = [root_output_dir]),

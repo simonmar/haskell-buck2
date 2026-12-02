@@ -88,7 +88,7 @@ check that the compile fails.
   `buck2 audit dep-files`, and the package confs from `buck2 aquery`, and
   names buck-out paths by what they are: `lib:A.Mid.abi` (a module's file),
   `th-gen:early`, `make-lib:nolib` and `th-gen:final` (a target's package dbs),
-  `ghc:global`.
+  `prebuilt:base` (a prebuilt library's db).
 
 ## The fixtures
 
@@ -114,6 +114,7 @@ check that the compile fails.
 | `//main:main` | a binary depending on `lib-user`; `main-shared`, the same linked shared |
 | `//unrelated-failure:w` | imports a module of `//unrelated-failure:s`, whose other module doesn't compile |
 | `//reexport:reexport`, `//reexport-user:reexport-user` | `reexport` re-exports `A.Base`; `reexport-user` imports `A.Base` through it |
+| `//prebuilt-reach:prebuilt-reach`, `//prebuilt-reach:wrap`, `//prebuilt-reach:through` | `P.Proc` imports from the prebuilt `process`, `P.Plain` only from `base`, and `P.Through` imports `process`'s `System.Process` through `wrap`, which re-exports it |
 | `//th-make-dep:th-make-dep`, `//th-make-dep:mkrun`, `//th-make-dep:mkmiss` | Template Haskell modules depending on `//make-lib:make-lib`, built with `--make`: `MK.Lit`'s splice runs only `template-haskell`, and its `splice_depends` leaves `make-lib` out; `MK.Run`'s runs `make-lib`'s code, which it lists; `MK.Miss`'s does too, without listing it, so its compile fails |
 | `//th-isolation:show`, `//th-isolation:crash`, `//th-isolation:slow` | splices that would be isolated in processes of their own: `show` prints two splices' calls of a global counter; `crash`'s splice aborts its process while `slow`'s is still running |
 | `//make-between:p`, `//make-between:m`, `//make-between:t` | `t`'s module imports `m`'s, built with `--make`, whose interface refers to `p`'s, compiled per-module |
