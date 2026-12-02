@@ -238,12 +238,11 @@ def _dir_of(artifact, node: str, ext: str) -> cmd_args:
 # - programs: for each node, the programs that GHC runs for it and finds on
 #   PATH, by name, such as a preprocessor that -F -pgmF names.
 # - splice_imports: for each node with explicit level imports, the modules
-#   it imports at the splice level, as (library name, module) pairs. The
-#   library is that of a dependency that the import comes through, which for
-#   a re-exported module is the dependency that re-exports it.
-#
-# `prebuilt_names` maps the unit id of each prebuilt dependency to its name.
-def _read_deps(label, deps: dict, nodes: list, module_libs: dict, prebuilt_names: dict[str, str]):
+#   it imports at the splice level, as (unit id, module) pairs. The unit is
+#   that of a dependency that the import comes through, which for a
+#   re-exported module is the dependency that re-exports it. A local
+#   library's unit id is its name.
+def _read_deps(label, deps: dict, nodes: list, module_libs: dict):
     imports = {n: [] for n, _ in nodes}
     upstream = {n: [] for n, _ in nodes}
     th = {}
@@ -263,7 +262,7 @@ def _read_deps(label, deps: dict, nodes: list, module_libs: dict, prebuilt_names
             th[n] = d.get("th_reason", "module")
         programs[n] = d["programs"]
         if "splice" in d:
-            splice_imports[n] = [(prebuilt_names.get(pkg, pkg), mod) for pkg, mod in d["splice"]]
+            splice_imports[n] = [(pkg, mod) for pkg, mod in d["splice"]]
     return imports, upstream, th, splice_imports, programs, units
 
 # For each node, all the nodes of this target that it imports directly or
@@ -417,7 +416,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     tools = s.tools
     compile_script = s.compile_script
 
-    imports, upstream, th_nodes, splice_imports, program_nodes, units = _read_deps(s.label, deps.read_json(), nodes, module_libs, s.prebuilt_names)
+    imports, upstream, th_nodes, splice_imports, program_nodes, units = _read_deps(s.label, deps.read_json(), nodes, module_libs)
     order, left = _dependency_order(nodes, imports)
     if left:
         fail("{}: import cycle among {}".format(s.label, ", ".join(left)))
@@ -474,7 +473,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     # A splice can run code of any prebuilt package, since all their
     # libraries are there from the start (see Note [Libraries of the early
     # package dbs]). So only local packages are checked here.
-    prebuilt = set(s.prebuilt_names.values())
+    prebuilt = s.prebuilt_ids
 
     # The package flags of a Template Haskell module. That is the target's
     # set, unless the module has explicit level imports, which may narrow it.
@@ -964,9 +963,9 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 
     module_lib_dirs = {name: out_dir_of(lib) for name, lib in module_libs.items()}
 
-    # The prebuilt dependencies' names, by unit id. The deps tool names the
+    # The unit ids of the prebuilt dependencies. The deps tool names the
     # packages that splice imports come through by unit id.
-    prebuilt_names = {lib.id: lib.name for lib in dep_libs if lib.is_prebuilt}
+    prebuilt_ids = set([lib.id for lib in dep_libs if lib.is_prebuilt])
 
     modules = {
         n: HaskellModuleFiles(hi = hi_of[n], abi = abi_of[n], dyn_hi = dyn_hi_of[n] if dynamic_too else None)
@@ -987,7 +986,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             modules = modules,
             module_libs = module_libs,
             module_lib_dirs = module_lib_dirs,
-            prebuilt_names = prebuilt_names,
+            prebuilt_ids = prebuilt_ids,
             reach = reach,
             splice_infos = splice_infos,
             packages = packages,
