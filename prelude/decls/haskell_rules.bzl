@@ -337,12 +337,23 @@ haskell_prebuilt_library = prelude_rule(
         }
         | haskell_common.exported_linker_flags_arg()
         | {
+            "conf": attrs.source(doc = """
+                The package's registration file, with absolute paths and without
+                 the `pkgroot` field (as `ghc-pkg describe --expand-pkgroot` writes
+                 it, less that field). The library gets a package db of its own
+                 with just this package in it. The file's name has to end in
+                 `.conf`. The package installed at the paths it names must never
+                 change: this file is buck2's identity for the package.
+            """),
             "cxx_header_dirs": attrs.list(attrs.source(), default = []),
-            "db": attrs.source(allow_directory = True),
             "enable_profiling": attrs.bool(default = False),
             "exported_post_linker_flags": attrs.list(attrs.arg(anon_target_compatible = True), default = []),
-            "id": attrs.string(default = ""),
-            "import_dirs": attrs.list(attrs.source(), default = []),
+            "id": attrs.string(doc = """
+                The package's unit id, as its `conf` gives it. 
+            """),
+            "import_dirs": attrs.list(attrs.source(allow_directory = True), default = [], doc = """
+                The directories with the package's interface files.
+            """),
             "pic_profiled_static_libs": attrs.list(attrs.source(), default = []),
             "pic_static_libs": attrs.list(attrs.source(), default = []),
             "profiled_static_libs": attrs.list(attrs.source(), default = []),

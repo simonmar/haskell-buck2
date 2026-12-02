@@ -205,7 +205,30 @@ def _get_haskell_prebuilt_libs(ctx, link_style: LinkStyle, enable_profiling: boo
     else:
         fail("Unexpected LinkStyle: " + link_style.value)
 
+# The package db of a prebuilt library, with just the library's package in
+# it, made from its `conf` (see Note [Prebuilt package dbs]).
+def _prebuilt_db(ctx: AnalysisContext) -> Artifact:
+    db = ctx.actions.declare_output("db", dir = True)
+    ctx.actions.run(
+        cmd_args(
+            "sh",
+            "-c",
+            'set -eu; db=$1; mkdir "$db"; cp "$2" "$db/"; shift 2; "$@" recache --package-db "$db"',
+            "",
+            db.as_output(),
+            ctx.attrs.conf,
+            ctx.attrs._haskell_toolchain[HaskellToolchainInfo].packager,
+        ),
+        category = "haskell_prebuilt_db",
+        # ghc-pkg reads the global and user dbs too, unless GHC_PACKAGE_PATH
+        # names others. An empty one names none.
+        env = {"GHC_PACKAGE_PATH": ""},
+    )
+    return db
+
 def haskell_prebuilt_library_impl(ctx: AnalysisContext) -> list[Provider]:
+    db = _prebuilt_db(ctx)
+
     # MergedLinkInfo for both with and without profiling
     native_infos = []
     prof_native_infos = []
@@ -245,8 +268,8 @@ def haskell_prebuilt_library_impl(ctx: AnalysisContext) -> list[Provider]:
 
         hlibinfo = HaskellLibraryInfo(
             name = ctx.attrs.name,
-            db = ctx.attrs.db,
-            import_dirs = [],
+            db = db,
+            import_dirs = ctx.attrs.import_dirs,
             stub_dirs = [],
             id = ctx.attrs.id,
             libs = libs,
@@ -256,8 +279,8 @@ def haskell_prebuilt_library_impl(ctx: AnalysisContext) -> list[Provider]:
         )
         prof_hlibinfo = HaskellLibraryInfo(
             name = ctx.attrs.name,
-            db = ctx.attrs.db,
-            import_dirs = [],
+            db = db,
+            import_dirs = ctx.attrs.import_dirs,
             stub_dirs = [],
             id = ctx.attrs.id,
             libs = prof_libs,
@@ -1911,3 +1934,60 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 # In the persistent worker, loaded native libraries are shared by the
 # compiles of every target. Two different native libraries with the same
 # soname would clash there.
+
+# Note [Prebuilt package dbs]
+#
+# 1. The problem
+#
+# A prebuilt library is a package that something other than buck2 built and
+# installed: GHC itself, cabal into its store, or Nix. A compile that uses
+# one has to be compiled again when the package changes. But the package's
+# unit id doesn't always change with it. haskell.nix, for example, leaves
+# the id to Cabal's Setup, which makes it from the package's version, flags
+# and dependencies, and not from its source. So a package built again from
+# a newer commit of the same version has the same id, and so do the
+# packages that depend on it. Neither the id nor anything else that the
+# rules are given about the package can be relied on to change.
+#
+# 2. What the rules expect
+#
+# A prebuilt library's `conf` is its package registration, with absolute
+# paths: its import dirs and library dirs are where the package is
+# installed, outside the project. The rules expect that what is installed at
+# a path never changes, so that a package built again is installed at a new
+# path. A Nix store path is like that, and cabal never installs over a
+# directory in its store.
+#
+# Then the conf's contents identify the package's contents: a package built
+# again from new sources has new paths in its conf, whatever its unit id.
+#
+# 3. What the rules do
+#
+# The conf is a source file, so buck2 keys it by its contents. The rule
+# registers it in a db of its own, in buck-out, and the compiles that use
+# the package are given that db. GHC still reads the package's interfaces,
+# and loads its libraries, from where the conf says they are installed.
+# The import dirs and libraries that the rule is given are inputs of those
+# compiles too, through links into the project, but buck2 keys a link that
+# leads out of the project by where it leads, so it is the conf that
+# changes when the package does.
+#
+# So a change to a prebuilt package changes its db, and the compiles that
+# can read the package compile again. A prebuilt db is a tagged input of a
+# module's compile, and a plain one only of the modules whose imports reach
+# the package (see Note [Package dbs as tagged inputs] in
+# compile_per_module.bzl), so the other modules don't.
+#
+# 4. What breaks it
+#
+# A package which is modified or installed again at the same paths isn't
+# always noticed. Its conf records GHC's hash of the package's interfaces
+# (its `abi` field), so if the interfaces changed, the conf changes too,
+# and the compiles that read them run again. But if only the code changed,
+# nothing notices: links, and splices that load the library, keep their old
+# results.
+#
+# The absolute paths also tie a build to where the packages are installed.
+# So to get cache hits across machines you need those to line up. This will
+# work naturally for e.g. Nix-built packages, but may or may not work for
+# prebuilt packages from other sources.

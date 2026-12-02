@@ -466,6 +466,9 @@ _haskell_extra_attributes = {
         "include_projects": attrs.list(attrs.dep(), default = []),
         "_haskell_toolchain": toolchains_common.haskell(),
     },
+    "haskell_prebuilt_library": {
+        "_haskell_toolchain": toolchains_common.haskell(),
+    },
     "haskell_library": {
         "preferred_linkage": attrs.enum(Linkage.values(), default = "any"),
         "template_deps": attrs.list(attrs.exec_dep(providers = [HaskellLibraryProvider]), default = []),

@@ -936,11 +936,11 @@ worker for each command, which the rules' tests check.)
 
 1. The problem
 
-A session reads its package databases from disk when it is made. They are
-the database of each library in the build, and the database of the
-third-party packages, which describes hundreds of packages. A whole build
-makes thousands of sessions, and each session would keep its own copy of
-the databases while it lives, though most of the copies are the same.
+A session reads its package databases from disk when it is made: one for
+each library that its target depends on, local or prebuilt, which can be
+hundreds. A whole build makes thousands of sessions, and each session would
+keep its own copy of the databases while it lives, though most of the
+copies are the same.
 
 2. The solution
 
