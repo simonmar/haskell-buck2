@@ -242,6 +242,9 @@ def _dir_of(artifact, node: str, ext: str) -> cmd_args:
 #   that of a dependency that the import comes through, which for a
 #   re-exported module is the dependency that re-exports it. A local
 #   library's unit id is its name.
+# - units: for each node, the units that its imports from other units come
+#   through, by unit id. For a re-exported module, that is the unit that
+#   re-exports it.
 def _read_deps(label, deps: dict, nodes: list, module_libs: dict):
     imports = {n: [] for n, _ in nodes}
     upstream = {n: [] for n, _ in nodes}
@@ -253,7 +256,7 @@ def _read_deps(label, deps: dict, nodes: list, module_libs: dict):
         if n not in imports:
             fail("{}: GHC's dependency analysis found {}, but srcs has no such module (or boot file)".format(label, n))
         imports[n] = d["imports"]
-        units[n] = list(set([pkg for pkg, _ in d["external"]]))
+        units[n] = d["through"]
         for pkg, mod in d["external"]:
             lib = module_libs.get(pkg)
             if lib != None and mod in lib.modules and (pkg, mod) not in upstream[n]:
@@ -443,15 +446,13 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     runs_th = {n: n in th_nodes for n, _ in nodes}
 
     # The direct dependencies that a module's imports reach (see Note
-    # [Package dbs as tagged inputs]). These are the ones with a
-    # library below them, or the dependency itself, that has modules imported
-    # by the module, or by another module of the target that the module
-    # depends on. That library is mostly going to be the direct dependency
-    # itself, or else a library that the direct dependency re-exports a
-    # module from.
+    # [Package dbs as tagged inputs]): those that the module, or another
+    # module of the target that it depends on, imports modules through. For
+    # a module that a dependency re-exports, that is the dependency that
+    # re-exports it, not the unit that defines the module.
     def reached(n):
         imported = set([u for m in [n] + closure[n] for u in units[m]])
-        return [d for d, below in s.reach.items() if any([u in below for u in imported])]
+        return [d for d in s.reach if d in imported]
 
     # The environment of each set of build tools that some module may run,
     # made once for each set (see module_tools below).

@@ -251,24 +251,32 @@ def check_boot_file_removed(st):
 def check_transitive_db(st):
     """A module added to a library compiles again only the modules whose
     imports lead to the library, whether it is a direct dependency or not.
-    //transitive-db:app depends on //transitive-db:mid and
-    //transitive-db:alt, and on //transitive-db:base-lib only through mid.
-    Its Main and TD.UsesBase import mid, and its TD.AppOther only alt. A
-    module added to mid with the name of alt's TD.Alt makes TD.AppOther's
-    import ambiguous, so the build fails."""
+    //transitive-db:app depends on //transitive-db:mid, //transitive-db:alt
+    and //transitive-db:top, and on //transitive-db:base-lib only through
+    mid. Its Main and TD.UsesBase import mid, its TD.AppOther only alt, and
+    its TD.UsesTop only top, which depends on mid. A module added to top
+    compiles again only TD.UsesTop, though mid, which Main imports, is below
+    top. A module added to mid with the name of alt's TD.Alt makes
+    TD.AppOther's import ambiguous, so the build fails."""
     build("//transitive-db:app")
     with open("transitive-db/TD/Extra.hs", "w") as f:
         f.write("module TD.Extra where\n")
     replace("transitive-db/BUCK.fixture", '"TD.Base": "TD/Base.hs"}', '"TD.Base": "TD/Base.hs", "TD.Extra": "TD/Extra.hs"}')
     build("//transitive-db:app")
     ran = compiled_modules(what_ran())
-    expect_set("compiles after adding TD.Extra to base-lib", ran, {"base-lib:TD.Extra", "mid:TD.Mid", "app:Main", "app:TD.UsesBase"})
+    expect_set("compiles after adding TD.Extra to base-lib", ran, {"base-lib:TD.Extra", "mid:TD.Mid", "top:TD.Top", "app:Main", "app:TD.UsesBase", "app:TD.UsesTop"})
     with open("transitive-db/TD/MidExtra.hs", "w") as f:
         f.write("module TD.MidExtra where\n")
     replace("transitive-db/BUCK.fixture", '"TD.Mid": "TD/Mid.hs"}', '"TD.Mid": "TD/Mid.hs", "TD.MidExtra": "TD/MidExtra.hs"}')
     build("//transitive-db:app")
     ran = compiled_modules(what_ran())
-    expect_set("compiles after adding TD.MidExtra to mid", ran, {"mid:TD.MidExtra", "app:Main", "app:TD.UsesBase"})
+    expect_set("compiles after adding TD.MidExtra to mid", ran, {"mid:TD.MidExtra", "top:TD.Top", "app:Main", "app:TD.UsesBase", "app:TD.UsesTop"})
+    with open("transitive-db/top/TD/TopExtra.hs", "w") as f:
+        f.write("module TD.TopExtra where\n")
+    replace("transitive-db/BUCK.fixture", '"TD.Top": "top/TD/Top.hs"}', '"TD.Top": "top/TD/Top.hs", "TD.TopExtra": "top/TD/TopExtra.hs"}')
+    build("//transitive-db:app")
+    ran = compiled_modules(what_ran())
+    expect_set("compiles after adding TD.TopExtra to top", ran, {"top:TD.TopExtra", "app:TD.UsesTop"})
     with open("transitive-db/TD/Alt.hs", "w") as f:
         f.write("module TD.Alt where\n")
     replace("transitive-db/BUCK.fixture", '"TD.MidExtra": "TD/MidExtra.hs"}', '"TD.MidExtra": "TD/MidExtra.hs", "TD.Alt": "TD/Alt.hs"}')
