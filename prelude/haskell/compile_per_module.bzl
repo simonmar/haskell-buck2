@@ -888,10 +888,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # worker]). The tree changes whenever any of the target's sources
     # changes, and that alone is no reason to compile every module again. So
     # the tree is a tagged input, which only matters to a compile if its dep
-    # file lists it. A module's own source is a plain input as well. The
-    # tree is at a fixed path, because its path is on every compile's command
-    # line: a path made from its contents would change with any source, and
-    # so would every compile's command.
+    # file lists it. A module's own source is a plain input as well.
     src_tree = None
     if worker_info != None:
         src_tree = ctx.actions.symlinked_dir(
@@ -900,7 +897,6 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             # according to its extension: a .lhs file is literate Haskell,
             # for example.
             {_module_of(n).replace(".", "/") + src.extension: src for n, src in nodes},
-            has_content_based_path = False,
         )
 
     out_dir = per_module_out_dir(link_style, enable_profiling)
