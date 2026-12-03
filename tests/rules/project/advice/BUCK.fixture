@@ -6,6 +6,7 @@ haskell_library(
     name = "th-flags",
     srcs = {"AD.F1": "AD/F1.hs", "AD.F2": "AD/F2.hs"},
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compiler_flags = ["-XTemplateHaskell"],
     compile_granularity = "module",
 )
@@ -16,5 +17,6 @@ haskell_library(
     name = "ann",
     srcs = {"AD.Ann": "AD/Ann.hs", "AD.Plain": "AD/Plain.hs"},
     packages = ["base"],
+    splice_depends = ["@third-party-haskell//:base"],
     compile_granularity = "module",
 )

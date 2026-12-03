@@ -19,7 +19,7 @@ haskell_library(
     srcs = {"MK.Lit": "MK/Lit.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//make-lib:make-lib"],
-    splice_depends = [],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = COMPILE_GRANULARITY,
     visibility = ["PUBLIC"],
 )
@@ -38,7 +38,7 @@ haskell_library(
     srcs = {"MK.Run": "MK/Run.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//make-lib:make-lib"],
-    splice_depends = ["//make-lib:make-lib"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//make-lib:make-lib"],
     compile_granularity = COMPILE_GRANULARITY,
     visibility = ["PUBLIC"],
 )
@@ -48,7 +48,7 @@ haskell_library(
     srcs = {"MK.Miss": "MK/Miss.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//make-lib:make-lib"],
-    splice_depends = [],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = "module",
     visibility = ["PUBLIC"],
 )
@@ -66,7 +66,7 @@ haskell_library(
     srcs = {"MK.Load": "MK/Load.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//make-lib:make-lib"],
-    splice_depends = ["//make-lib:make-lib"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//make-lib:make-lib"],
     compile_granularity = "module",
 )
 
@@ -75,7 +75,7 @@ haskell_library(
     srcs = {"MK.MissAfter": "MK/MissAfter.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//make-lib:make-lib", ":mkload"],
-    splice_depends = [],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = "module",
 )
 
@@ -84,7 +84,7 @@ haskell_library(
     srcs = {"MK.Bad": "MK/Bad.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//make-lib:make-lib"],
-    splice_depends = ["//lib:lib"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//lib:lib"],
     compile_granularity = "module",
     visibility = ["PUBLIC"],
 )

@@ -23,7 +23,7 @@ haskell_library(
     srcs = {"V.S": "V/S.hs"},
     packages = ["base", "template-haskell"],
     deps = [":ffi-ver"],
-    splice_depends = [":ffi-ver"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", ":ffi-ver"],
     compile_granularity = COMPILE_GRANULARITY,
 )
 

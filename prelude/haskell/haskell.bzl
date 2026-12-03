@@ -225,16 +225,28 @@ def _get_haskell_prebuilt_libs(ctx, link_style: LinkStyle, enable_profiling: boo
 
 # The package db of a prebuilt library, with just the library's package in
 # it, made from its `conf` (see Note [Prebuilt package dbs]).
-def _prebuilt_db(ctx: AnalysisContext) -> Artifact:
+# The prebuilt library's db, and its library-less db, which names no
+# libraries (see early_db in HaskellLibraryInfo).
+def _prebuilt_db(ctx: AnalysisContext) -> (Artifact, Artifact):
+    nolib_conf = ctx.actions.declare_output("nolib.conf")
+    ctx.actions.run(
+        cmd_args(ctx.attrs._library_less_conf[RunInfo], ctx.attrs.conf, nolib_conf.as_output()),
+        category = "haskell_prebuilt_conf",
+    )
     db = ctx.actions.declare_output("db", dir = True)
+    nolib = ctx.actions.declare_output("db-nolib", dir = True)
     ctx.actions.run(
         cmd_args(
             "sh",
             "-c",
-            'set -eu; db=$1; mkdir "$db"; cp "$2" "$db/"; shift 2; "$@" recache --package-db "$db"',
+            'set -eu; db=$1; nolib=$2; conf=$3; nolib_conf=$4; shift 4; ' +
+            'mkdir "$db" "$nolib"; cp "$conf" "$db/"; cp "$nolib_conf" "$nolib/"; ' +
+            '"$@" recache --package-db "$db"; "$@" recache --package-db "$nolib"',
             "",
             db.as_output(),
+            nolib.as_output(),
             ctx.attrs.conf,
+            nolib_conf,
             ctx.attrs._haskell_toolchain[HaskellToolchainInfo].packager,
         ),
         category = "haskell_prebuilt_db",
@@ -242,10 +254,10 @@ def _prebuilt_db(ctx: AnalysisContext) -> Artifact:
         # names others. An empty one names none.
         env = {"GHC_PACKAGE_PATH": ""},
     )
-    return db
+    return db, nolib
 
 def haskell_prebuilt_library_impl(ctx: AnalysisContext) -> list[Provider]:
-    db = _prebuilt_db(ctx)
+    db, nolib_db = _prebuilt_db(ctx)
 
     # MergedLinkInfo for both with and without profiling
     native_infos = []
@@ -287,6 +299,7 @@ def haskell_prebuilt_library_impl(ctx: AnalysisContext) -> list[Provider]:
         hlibinfo = HaskellLibraryInfo(
             name = ctx.attrs.name,
             db = db,
+            early_db = nolib_db,
             import_dirs = ctx.attrs.import_dirs,
             stub_dirs = [],
             id = ctx.attrs.id,
@@ -298,6 +311,7 @@ def haskell_prebuilt_library_impl(ctx: AnalysisContext) -> list[Provider]:
         prof_hlibinfo = HaskellLibraryInfo(
             name = ctx.attrs.name,
             db = db,
+            early_db = nolib_db,
             import_dirs = ctx.attrs.import_dirs,
             stub_dirs = [],
             id = ctx.attrs.id,
@@ -2393,14 +2407,17 @@ haskell_library = prelude_rule(
             # Tools for per-module compilation
             "_per_module_compile": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:per_module_compile")),
             "_per_module_deps": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:per_module_deps")),
-            # The local dependencies (compiled per-module or built with
-            # --make) whose code the target's Template Haskell splices and
-            # ANN pragmas run. The target's compile (a Template Haskell
-            # module's, with per_module) waits until these libraries, and
-            # the libraries they depend on, are linked. Its splices can't run
-            # code of any other local library. Splices can always run code of prebuilt packages, so
-            # listing those makes no difference. The default, an empty list,
-            # means that splices run no local library's code.
+            # The dependencies, local or prebuilt, whose code the target's
+            # Template Haskell splices and ANN pragmas run, including GHC's
+            # own packages: template-haskell for splices that call its API or
+            # use quotes, and base for splices that run code of their own
+            # target. The target's compile (a Template Haskell module's,
+            # with per_module) waits until the local ones, and the libraries
+            # they depend on, are linked. Its splices can't run code of any
+            # other library. (A dynamically linked GHC has its own packages
+            # loaded already, so it doesn't enforce this for GHC's packages.)
+            # The default, an empty list, means that splices run no
+            # library's code.
             "splice_depends": attrs.list(attrs.dep(), default = []),
             # Libraries that are part of this one, as the C of a Cabal package
             # is part of its library: their objects are in its archive, and
@@ -2560,6 +2577,7 @@ haskell_prebuilt_library = prelude_rule(
         | buck.contacts_arg()
         | {
             "_haskell_toolchain": toolchains_common.haskell(),
+            "_library_less_conf": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:library_less_conf")),
         }
     ),
 )
