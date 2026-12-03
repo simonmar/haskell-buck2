@@ -59,7 +59,7 @@ HaskellLibraryInfo = record(
     profiling_enabled = bool,
     # A package db for this library that doesn't name its library file.
     # Per-module compiles of the library's dependents use this db instead of
-    # `db`. It is None for a prebuilt library, whose normal db is used.
+    # `db`.
     #
     # - For a library compiled per-module, this is its "early" db. It is
     #   registered before any of the library's modules are compiled, so that
@@ -71,6 +71,8 @@ HaskellLibraryInfo = record(
     #   then waits for the library's interfaces but not for the library to be
     #   linked, and a Template Haskell splice in it can't load the library's
     #   code (see Note [Template Haskell modules] in compile_per_module.bzl).
+    # - For a prebuilt library, it is its conf without the fields that name
+    #   its libraries, so that a splice can't load the library's code either.
     early_db = field(Artifact | None, None),
     # see Note [Compiling against dependencies module by module]
     # in compile_per_module.bzl.

@@ -14,7 +14,7 @@ haskell_library(
     },
     packages = ["base", "template-haskell"],
     deps = ["//lib:lib", "//make-lib:make-lib", "//th-gen:th-gen"],
-    splice_depends = ["//make-lib:make-lib", "//th-gen:th-gen"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//make-lib:make-lib", "//th-gen:th-gen"],
     compile_granularity = "module",
     visibility = ["PUBLIC"],
 )
@@ -26,7 +26,7 @@ haskell_library(
     srcs = {"E.Gen": "E/Gen.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//lib:lib", "//th-gen:th-gen"],
-    splice_depends = [],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = "module",
 )
 
@@ -35,5 +35,21 @@ haskell_library(
     name = "eli-own",
     srcs = ["E/Own.hs", "E/OwnGen.hs"],
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
+    compile_granularity = "module",
+)
+
+# The splice_depends of eli-prebuilt lists only prebuilt packages. EP.Fp's
+# splices run filepath's code and template-haskell's, EP.Th's only
+# template-haskell's, and EP.Plain runs no Template Haskell.
+haskell_library(
+    name = "eli-prebuilt",
+    srcs = {
+        "EP.Fp": "EP/Fp.hs",
+        "EP.Plain": "EP/Plain.hs",
+        "EP.Th": "EP/Th.hs",
+    },
+    packages = ["base", "filepath", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:filepath", "@third-party-haskell//:template-haskell"],
     compile_granularity = "module",
 )
