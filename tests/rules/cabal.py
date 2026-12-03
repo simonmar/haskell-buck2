@@ -45,3 +45,9 @@ def check_cabal_targets(st):
 def check_cabal_test(st):
     """cabal-example's targets build, and its test-suite passes."""
     buck2("test", "//cabal-example:tests")
+
+
+def check_cabal_include_dirs(st):
+    """A module can #include any file in its component's include-dirs, not
+    only a C header: cabal-include's Fragment includes fragment.txt."""
+    buck2("build", "//cabal-include:cabal-include")

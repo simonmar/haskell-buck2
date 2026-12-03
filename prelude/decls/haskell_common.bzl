@@ -53,6 +53,13 @@ def _compiler_flags_arg():
     Flags to pass to the Haskell compiler when compiling this rule's sources.
 """,
         ),
+        "cpp_includes": attrs.list(
+            attrs.source(),
+            default = [],
+            doc = """
+    Headers that the C preprocessor includes in every module that uses CPP.
+""",
+        ),
     }
 
 def _build_tool_depends_arg():

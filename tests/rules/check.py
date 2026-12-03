@@ -28,6 +28,7 @@ from both_ways import (
     check_external_interpreter_native_splices,
     check_external_interpreter_prof_library,
     check_header_change,
+    check_cpp_include_change,
     check_index,
     check_local_splices,
     check_make_build,
@@ -46,7 +47,7 @@ from both_ways import (
     check_toolchain_index,
     check_toolchain_th,
 )
-from cabal import check_cabal_targets, check_cabal_test
+from cabal import check_cabal_include_dirs, check_cabal_targets, check_cabal_test
 from harness import CheckFailed, Skipped, State
 from other_rules import (
     check_data_files,
@@ -169,6 +170,7 @@ CHECKS = [
     check_opt_shared_consumer,
     check_module_moved,
     check_header_change,
+    check_cpp_include_change,
     check_discovered_module,
     check_th_body_change,
     check_external_interpreter_native_splices,
@@ -194,6 +196,7 @@ CHECKS = [
     check_toolchain_paths,
     check_cabal_targets,
     check_cabal_test,
+    check_cabal_include_dirs,
     check_cache,
 ]
 

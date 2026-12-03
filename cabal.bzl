@@ -202,9 +202,6 @@ def _include_flags(c, pkg_dir):
     # _include_dirs()), which cabal_targets() made once for the component.
     return c["_include_flags"]
 
-# The files in an include directory that a C preprocessor may include.
-_HEADER_PATTERNS = ["**/*.h", "**/*.hh", "**/*.hpp", "**/*.hxx", "**/*.inc"]
-
 def _include_dirs(c, pkg_dir):
     # Returns the -I flags for the component's include directories, and for
     # where a configure script put the headers it generated. GHC needs them
@@ -214,12 +211,14 @@ def _include_dirs(c, pkg_dir):
     # _install_include_dir()).
     #
     # Each include directory inside the package's directory becomes a
-    # filegroup of its headers, and its flag names the filegroup's directory
-    # with $(location). So the headers are inputs of every compile that has
-    # the flag, and buck2 compiles it again when one of them changes. The
-    # compiler also sees only those headers, so a compile that includes a
-    # file the filegroup doesn't have fails here, and not only on a remote
-    # executor.
+    # filegroup of all its files, since CPP can include a file of any name,
+    # and its flag names the filegroup's directory with $(location). So the
+    # files are inputs of every compile that has the flag, and buck2
+    # compiles it again when one of them changes: an include directory that
+    # also holds the component's sources makes every compile depend on all
+    # of them. The compiler also sees only those files, so a compile that
+    # includes a file the filegroup doesn't have fails here, and not only on
+    # a remote executor.
     #
     # buck2 can only list the files of a package from its BUCK file, so an
     # include directory elsewhere in the project (`../include`, say) and the
@@ -245,7 +244,7 @@ def _include_dirs(c, pkg_dir):
         # second time only if both paths lead to the same file.
         native.filegroup(
             name = name,
-            srcs = {f[len(prefix):]: f for f in native.glob([prefix + p for p in _HEADER_PATTERNS])},
+            srcs = {f[len(prefix):]: f for f in native.glob([prefix + "**"])},
             copy = False,
             visibility = ["PUBLIC"],
         )

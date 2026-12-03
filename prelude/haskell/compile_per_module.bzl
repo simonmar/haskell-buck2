@@ -12,6 +12,7 @@ load(
     "get_producing_indices",
     "build_tools",
     "compile_data_dirs",
+    "cpp_include_args",
     "ghc_env",
     "ghc_flags",
     "has_modules",
@@ -236,10 +237,12 @@ def _dir_of(artifact, node: str, ext: str) -> cmd_args:
 #   that of a dependency that the import comes through, which for a
 #   re-exported module is the dependency that re-exports it. A local
 #   library's unit id is its name.
+# - cpp: the nodes that use the C preprocessor.
 def _read_deps(label, deps: dict, nodes: list, module_libs: dict):
     imports = {n: [] for n, _ in nodes}
     upstream = {n: [] for n, _ in nodes}
     th = {}
+    cpp = set()
     programs = {n: [] for n, _ in nodes}
     splice_imports = {}
     for n, d in deps.items():
@@ -252,10 +255,12 @@ def _read_deps(label, deps: dict, nodes: list, module_libs: dict):
                 upstream[n].append((pkg, mod))
         if d["th"]:
             th[n] = d.get("th_reason", "module")
+        if d["cpp"]:
+            cpp.add(n)
         programs[n] = d["programs"]
         if "splice" in d:
             splice_imports[n] = [(pkg, mod) for pkg, mod in d["splice"]]
-    return imports, upstream, th, splice_imports, programs
+    return imports, upstream, th, splice_imports, programs, cpp
 
 # For each node, all the nodes of this target that it imports directly or
 # indirectly, with its direct imports first. `order` must be a dependency
@@ -408,7 +413,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     tools = s.tools
     compile_script = s.compile_script
 
-    imports, upstream, th_nodes, splice_imports, program_nodes = _read_deps(s.label, deps.read_json(), nodes, module_libs)
+    imports, upstream, th_nodes, splice_imports, program_nodes, cpp_nodes = _read_deps(s.label, deps.read_json(), nodes, module_libs)
     order, left = _dependency_order(nodes, imports)
     if left:
         fail("{}: import cycle among {}".format(s.label, ", ".join(left)))
@@ -573,6 +578,12 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         # per-module. A Template Haskell module also gets the interfaces of the
         # dependencies whose final dbs it compiles against, through those dbs.
         module_flags.add(tag.tag_artifacts(cmd_args(hidden = upstream_closure_sets[n].project_as_args("interfaces"))))
+        if n in cpp_nodes:
+            # Every compile already has the target's cpp_includes as phantom inputs
+            # (see below). But we can't tell if they're _actually_ used, since GHC doesn't  
+            # record preprocesser usages. So we assume they're used by any module that 
+            # uses CPP, and add them as plain inputs in that case.
+            module_flags.add(cmd_args(hidden = s.cpp_includes))
         if dynamic_too:
             module_flags.add("-dyno", out[dyn_o_of[n]], "-dynohi", out[dyn_hi_of[n]])
         if producing_indices:
@@ -626,6 +637,12 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             # See Note [Template Haskell modules], section 4.
             "--",
             base_cmd,
+            # Only modules that uses CPP read these, and they have them as
+            # plain inputs too. But we need the flags in the main session #
+            # flags so they are applied consistently in the worker and don't 
+            # cause session splitting. So we include them as phantom inputs 
+            # (see Note [Phantom inputs]).
+            tag.tag_artifacts(s.cpp_includes),
             package_args(mod_packages),
             "--",
             module_flags,
@@ -857,7 +874,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # would share the unit `main`. A persistent worker runs the splices of
     # many targets in one process, and its runtime would then confuse two
     # binaries' modules that have the same name.
-    cmd_flags, file_flags = ghc_flags(ctx, link_style, enable_profiling, this_pkg, dynamic_too)
+    cmd_flags, file_flags = ghc_flags(ctx, link_style, enable_profiling, this_pkg, dynamic_too, cpp_includes = False)
+    cpp_includes = cpp_include_args(ctx)
     # The target's other sources, such as headers that a module #includes.
     # GHC doesn't record which of these a module used, so they can't go in
     # the dep file. Instead, every module's compile has all of them as plain
@@ -938,6 +956,9 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             [cmd_args(n, src, delimiter = "=") for n, src in nodes],
             "--",
             ghc_args,
+            # The deps tool preprocesses the modules that use CPP to find
+            # their imports.
+            cpp_includes,
             early_packages.args,
             # The compiler command may carry files that the libdir is made
             # of, so we add a dependency on it
@@ -1006,6 +1027,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             src_tree = src_tree,
             interface_view = interface_view,
             base_cmd = base_cmd,
+            cpp_includes = cpp_includes,
             worker_info = worker_info,
             data_dirs = data_dirs_env(ctx),
             tools = build_tools(ctx),
