@@ -18,6 +18,6 @@ haskell_library(
     srcs = {"SC.Splice": "SC/Splice.hs"},
     packages = ["base", "template-haskell"],
     deps = [":static-c-user", "//ffi-import:ffi-import"],
-    splice_depends = [":static-c-user"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", ":static-c-user"],
     compile_granularity = COMPILE_GRANULARITY,
 )

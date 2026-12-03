@@ -468,6 +468,7 @@ _haskell_extra_attributes = {
     },
     "haskell_prebuilt_library": {
         "_haskell_toolchain": toolchains_common.haskell(),
+        "_library_less_conf": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:library_less_conf")),
     },
     "haskell_library": {
         "preferred_linkage": attrs.enum(Linkage.values(), default = "any"),

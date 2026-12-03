@@ -26,6 +26,7 @@ haskell_library(
         "BT.OwnSplice": "BT/OwnSplice.hs",
     },
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     build_tool_depends = [":bt-own"],
     compile_granularity = "module",
 )
@@ -71,6 +72,7 @@ haskell_library(
     name = "unused-splice",
     srcs = {"BT.UnusedSplice": "BT/UnusedSplice.hs"},
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     build_tool_depends = [":bt-copy"],
     compile_granularity = "module",
 )
