@@ -1,5 +1,5 @@
 load("@prelude//haskell:ghc_api_tool.bzl", "GHC_API_TOOLS", "check_ghc_api_tool_sources", "ghc_api_tool_sources", "haskell_ghc_api_tool")
-load("@prelude//haskell:per_module_worker.bzl", "check_per_module_worker_sources", "per_module_worker_sources")
+load("@prelude//haskell:per_module_worker.bzl", "check_per_module_worker_sources", "per_module_worker_layout", "per_module_worker_sources")
 load("@prelude//utils:source_listing.bzl", "source_listing")
 
 oncall("build_infra")
@@ -39,10 +39,12 @@ check_ghc_api_tool_sources(glob(["ghc-api/*.hs"]))
 ]
 
 # The sources of the persistent worker, which a toolchain builds with its own
-# compiler.
+# compiler. The shared modules are taken from ghc-api, not through the links
+# to them in worker/src: buck2 keys a link by where it leads, so a change to
+# a shared module wouldn't build the worker again.
 prelude.filegroup(
     name = "worker-srcs",
-    srcs = glob(["worker/src/*.hs", "worker/app/Main.hs"]),
+    srcs = per_module_worker_layout(),
     visibility = ["PUBLIC"],
 )
 
