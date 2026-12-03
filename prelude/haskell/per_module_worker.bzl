@@ -91,6 +91,14 @@ def per_module_worker_sources() -> list[str]:
     """The worker's own source files, relative to prelude//haskell/tools."""
     return ["worker/src/{}.hs".format(m) for m in _WORKER_MODULES] + ["worker/app/Main.hs"]
 
+def per_module_worker_layout() -> dict[str, str]:
+    """All the worker's sources, relative to prelude//haskell/tools, keyed by
+    their paths in prelude//haskell/tools:worker-srcs. The modules it shares
+    with the tools come from ghc-api."""
+    layout = {src: src for src in per_module_worker_sources()}
+    layout.update({"worker/src/{}.hs".format(m): "ghc-api/{}.hs".format(m) for m in _WORKER_SHARED_MODULES})
+    return layout
+
 def check_per_module_worker_sources(found: list[str]):
     """Fails if a module in `found`, the sources in worker/src, isn't listed
     in _WORKER_MODULES or _WORKER_SHARED_MODULES. See
