@@ -1,6 +1,7 @@
 # A build spec as `cabal buck2` would write it for an ordinary Haskell
 # package: a library with a hidden module, a private sub-library, an
 # executable, and a test-suite that has the executable as a build tool.
+# Its extra-source-files are the text files in data/.
 
 load("//buck2:cabal.bzl", "cabal_targets")
 
@@ -8,6 +9,7 @@ local_build_spec = {
     "cabal_buck2": "0.7.0.0",
     "package": {"name": "cabal-example", "version": "0.1.0.0"},
     "ghc_options": ["-Wall"],
+    "extra_source_files": ["data/*.txt"],
     "components": [
         {
             "kind": "library",

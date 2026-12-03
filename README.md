@@ -56,6 +56,16 @@ in this way in `splice_depends`. The default, an empty list, means that they use
 A splice that runs code of the target's own modules also uses the libraries that
 those modules use, so they must be listed too.
 
+# Files read by splices and build tools
+
+If a splice or build tool reads a file, that file must be listed in the target's 
+`extra_srcs`, otherwise it won't be considered a proper dependency of the compilation.
+
+Splices must also declare the files that they read with `addDependentFile`, which
+will ensure that the module recompiles properly when the file changes.
+
+Build tools are assumed to read all files in `extra_srcs`.
+
 # Per-module compilation (experimental)
 
 By default each `haskell_library()`/`haskell_binary()` is compiled by one

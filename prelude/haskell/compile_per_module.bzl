@@ -418,6 +418,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     src_tree = s.src_tree
     interface_view = s.interface_view.dir
     module_list = s.interface_view.links
+    extra_srcs = s.extra_srcs
     base_cmd = s.base_cmd
     data_dirs = s.data_dirs
     worker_info = s.worker_info
@@ -574,6 +575,19 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             # record preprocesser usages. So we assume they're used by any module that 
             # uses CPP, and add them as plain inputs in that case.
             module_flags.add(cmd_args(hidden = s.cpp_includes))
+        # The files that the target's splices and programs may read
+        # (extra_srcs). 
+        #
+        # Any programs run during compliation might read any 
+        # file without GHC knowing, so all the files have to be plain inputs.
+        # 
+        # For splices, GHC records the files that a splice declares with
+        # addDependentFile, and the dep file lists them, so if we just have
+        # TH then they can be tagged dependencies instead.
+        if extra_srcs and module_tools:
+            module_flags.add(cmd_args(hidden = extra_srcs))
+        elif extra_srcs and runs_th[n]:
+            module_flags.add(tag.tag_artifacts(cmd_args(hidden = extra_srcs)))
         if dynamic_too:
             module_flags.add("-dyno", out[dyn_o_of[n]], "-dynohi", out[dyn_hi_of[n]])
         if producing_indices:
@@ -1033,6 +1047,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             producing_indices = producing_indices,
             src_tree = src_tree,
             interface_view = interface_view,
+            extra_srcs = getattr(ctx.attrs, "extra_srcs", []),
             base_cmd = base_cmd,
             cpp_includes = cpp_includes,
             worker_info = worker_info,
@@ -1281,7 +1296,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #
 # buck2 decides this for each action, from a dep file. Every file a module's
 # compile might read from other compiles is a tagged input: the interfaces,
-# and for a Template Haskell module the objects of the target's own modules.
+# and for a Template Haskell module the objects of the target's own modules
+# and the files of extra_srcs.
 # (Its own source is a plain input, so editing it always compiles it
 # again.) After the compile, the action lists the tagged inputs it actually
 # read. On the next build, buck2 runs the action again only if one of those
@@ -1300,6 +1316,10 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # - The objects of the target's own modules that a splice loaded, which GHC
 #   records as dependent files. (The dependencies' libraries are plain
 #   inputs instead, as Note [Template Haskell modules] explains.)
+# - The files of extra_srcs that a splice declared with addDependentFile,
+#   which GHC also records as dependent files. (A module that may run
+#   programs has extra_srcs as plain inputs instead, since a program may
+#   read them without GHC knowing.)
 #
 # 3. buck2 decides, not GHC
 #

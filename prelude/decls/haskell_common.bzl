@@ -133,8 +133,23 @@ def _data_dirs_arg():
         ),
     }
 
+def _extra_srcs_arg():
+    return {
+        "extra_srcs": attrs.list(
+            attrs.source(),
+            default = [],
+            doc = """
+    Other files that may be read during compilation, e.g. by s Template 
+    Haskell splices or build tools.
+
+    Headers that a module #includes go in srcs instead.
+""",
+        ),
+    }
+
 haskell_common = struct(
     srcs_arg = _srcs_arg,
+    extra_srcs_arg = _extra_srcs_arg,
     deps_arg = _deps_arg,
     compiler_flags_arg = _compiler_flags_arg,
     exported_linker_flags_arg = _exported_linker_flags_arg,

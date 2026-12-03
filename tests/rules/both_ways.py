@@ -160,6 +160,32 @@ def check_cpp_include_change(st):
         expect_set("compiles after an edit to macros.h, compiled {}".format(c), compiled(what_ran()), expected[c])
 
 
+def check_th_files(st):
+    """An edit to a file of extra_srcs that a splice declared with
+    addDependentFile compiles again the module whose splice read it, which
+    then sees the new text: per-module, only //th-files:th-files's F.Embed,
+    not F.Other, which runs a splice too, nor F.Plain. An edit to a file
+    that no splice declared compiles again only the modules that may run a
+    build tool, which might read it: //th-files:tool's F.Pre, which runs a
+    preprocessor. A --make compile has all of extra_srcs as plain inputs,
+    so it compiles again after either edit."""
+    for c in COMPILES:
+        expect_output(configured("//th-files:show", c), "before msg.txt changes, compiled {}".format(c), "one")
+    replace("th-files/msg.txt", "one", "two")
+    expected = {"per-module": {"th-files:F.Embed"}, "make": {"th-files"}}
+    for c in COMPILES:
+        build(configured("//th-files:th-files", c))
+        expect_set("compiles after an edit to msg.txt, compiled {}".format(c), compiled(what_ran()), expected[c])
+        expect_output(configured("//th-files:show", c), "after msg.txt changes, compiled {}".format(c), "two")
+    for c in COMPILES:
+        build(configured("//th-files:tool", c))
+    replace("th-files/unread.txt", "unread", "still unread")
+    expected = {"per-module": {"tool:F.Pre"}, "make": {"th-files", "tool"}}
+    for c in COMPILES:
+        build(configured("//th-files:th-files", c), configured("//th-files:tool", c))
+        expect_set("compiles after an edit to unread.txt, compiled {}".format(c), compiled(what_ran()), expected[c])
+
+
 def make_compile_dbs(target):
     """The package dbs of `target`'s --make compile in dev mode, by short
     name. aquery doesn't take a target's modifiers, so --make's is passed

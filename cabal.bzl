@@ -560,6 +560,9 @@ def _haskell_kwargs(c, spec, helpers):
     data_dirs = _data_dirs(c, spec)
     if data_dirs:
         kwargs["data_dirs"] = data_dirs
+    extra_srcs = _extra_source_files_glob(spec)
+    if extra_srcs:
+        kwargs["extra_srcs"] = extra_srcs
     if kind == "test-suite":
         kwargs["cwd"] = pkg_dir
         if c.get("test_args"):
@@ -734,15 +737,19 @@ def _data_files(spec, pkg_dir):
         visibility = ["PUBLIC"],
     )
 
+def _extra_source_files_glob(spec):
+    patterns = spec.get("extra_source_files")
+    return native.glob(patterns) if patterns else []
+
 def _extra_source_files(spec):
     # The package's extra-source-files, as a directory laid out like the
     # package, for whatever else in the project needs them: a generator of
     # its sources, say.
-    patterns = spec.get("extra_source_files")
-    if not patterns:
+    files = _extra_source_files_glob(spec)
+    if not files:
         return
     native.filegroup(
         name = spec["package"]["name"] + "-extra-source-files",
-        srcs = native.glob(patterns),
+        srcs = files,
         visibility = ["PUBLIC"],
     )

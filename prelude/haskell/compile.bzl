@@ -376,7 +376,9 @@ def compile_args(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: 
             hidden_srcs.append(src)
     srcs = cmd_args(
         arg_srcs,
-        hidden = hidden_srcs,
+        # A --make compile runs all of the target's splices, so it has all
+        # the files that they may read.
+        hidden = hidden_srcs + getattr(ctx.attrs, "extra_srcs", []),
     )
 
     return CompileArgsInfo(

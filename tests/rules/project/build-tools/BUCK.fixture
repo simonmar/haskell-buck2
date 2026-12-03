@@ -12,6 +12,7 @@ sh_binary(
 sh_binary(
     name = "bt-copy",
     main = "bt-copy",
+    visibility = ["PUBLIC"],
 )
 
 # Only BT.Own runs bt-own, from its OPTIONS_GHC pragma. BT.OwnPlain runs no

@@ -54,6 +54,7 @@ haskell_binary = prelude_rule(
         | haskell_common.deps_arg()
         | haskell_common.build_tool_depends_arg()
         | haskell_common.data_dirs_arg()
+        | haskell_common.extra_srcs_arg()
         | haskell_common.run_tool_depends_arg()
         | {
             "deps_query": attrs.option(attrs.query(), default = None),
@@ -186,6 +187,7 @@ haskell_library = prelude_rule(
         | haskell_common.exported_linker_flags_arg()
         | haskell_common.build_tool_depends_arg()
         | haskell_common.data_dirs_arg()
+        | haskell_common.extra_srcs_arg()
         | native_common.link_whole(link_whole_type = attrs.bool(default = False))
         | native_common.preferred_linkage(preferred_linkage_type = attrs.enum(Linkage.values()))
         | {
