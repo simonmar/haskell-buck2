@@ -305,6 +305,23 @@ def check_new_dependency(st):
     restoring("transitive-db/BUCK.fixture", check)
 
 
+def check_unused_prebuilt_dependency(st):
+    """A prebuilt dependency added to a target compiles again none of its
+    Template Haskell modules, if the target's splice_depends doesn't bring
+    it in: their compiles get its db that names no library, so they don't
+    depend on its libraries. //th-local-splice gets process, which isn't in
+    the closure of th-gen, the dependency it lists, so C.Splice and C.Ann,
+    which run Template Haskell, don't compile again."""
+    build("//th-local-splice:th-local-splice")
+
+    def check():
+        replace("th-local-splice/BUCK.fixture", 'packages = ["base", "template-haskell"],\n    deps = ["//lib:lib", "//th-gen:th-gen"],', 'packages = ["base", "template-haskell", "process"],\n    deps = ["//lib:lib", "//th-gen:th-gen"],')
+        build("//th-local-splice:th-local-splice")
+        expect_set("compiles after adding process to th-local-splice's dependencies", compiled_modules(what_ran()), set())
+
+    restoring("th-local-splice/BUCK.fixture", check)
+
+
 def check_new_dependency_below(st):
     """A dependency added to a library compiles again none of the modules
     above it whose imports don't reach the new dependency. //transitive-db:mid
@@ -425,13 +442,13 @@ def check_plain_module_uses_early_dbs(st):
       library-less db and p's early db (p is compiled per-module, below
       m)."""
     c = find_compile(st.actions, "lib-user", "B.M")
-    expect_set("B.M's package dbs", c["dbs"], {"lib:early", "prebuilt"})
+    expect_set("B.M's package dbs", c["dbs"], {"lib:early", "prebuilt-nolib"})
     expect_set("B.M's interface dirs", c["hidirs"], {"lib:out"})
     c = find_compile(st.actions, "flat-sources", "User")
-    expect_set("User's package dbs", c["dbs"], {"make-lib:nolib", "prebuilt"})
+    expect_set("User's package dbs", c["dbs"], {"make-lib:nolib", "prebuilt-nolib"})
     expect_set("User's interface dirs", c["hidirs"], {"make-lib:hi"})
     c = find_compile(st.actions, "t", "Chain.T")
-    expect_set("Chain.T's package dbs", c["dbs"], {"m:nolib", "p:early", "prebuilt"})
+    expect_set("Chain.T's package dbs", c["dbs"], {"m:nolib", "p:early", "prebuilt-nolib"})
 
 
 def check_binary_unit(st):
@@ -451,9 +468,10 @@ def check_th_modules_dbs(st):
     - th-local-splice lists //th-gen:th-gen in splice_depends. So
       C.Splice, and C.Ann, whose ANN pragma also runs GHC's interpreter,
       compile against th-gen's final db and lib's early db.
-    - th-prebuilt-splice has splice_depends = [], so D.Splice
-      compiles against the early dbs of its local dependencies and the
-      prebuilt db.
+    - th-prebuilt-splice lists only base and template-haskell in
+      splice_depends, so D.Splice compiles against the early dbs of its
+      local dependencies and the final dbs of the prebuilt ones, which are
+      all in the closures of those two.
     - make-lib is built with --make. MK.Lit, whose target has
       splice_depends = [], compiles against make-lib's
       library-less db. MK.Run, whose target lists make-lib in

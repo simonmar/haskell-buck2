@@ -228,6 +228,8 @@ SHORT_NAMES = [
     (OWN + r"lib-[^/]+/.*$", lambda m: m[1] + ":lib"),
     # A prebuilt library's own package db: prebuilt:base.
     (r"buck-out/v2/art/third-party-haskell/(?:[0-9a-f]{16}/)?__([^/]+)__/(?:[0-9a-f]{16}/|aquery_placeholder/)?db$", lambda m: "prebuilt:" + m[1]),
+    # Its db that names no library: prebuilt-nolib:base.
+    (r"buck-out/v2/art/third-party-haskell/(?:[0-9a-f]{16}/)?__([^/]+)__/(?:[0-9a-f]{16}/|aquery_placeholder/)?db-nolib$", lambda m: "prebuilt-nolib:" + m[1]),
     # A prebuilt library's import dir, a link out of the project:
     # prebuilt-hi:base.
     (r"third-party/haskell/external/(.+?)-[0-9][^/]*(/.*)?$", lambda m: "prebuilt-hi:" + m[1]),
@@ -236,9 +238,9 @@ SHORT_NAMES = [
 
 def db_names(paths):
     """The short names of a compile's package dbs, with the prebuilt
-    libraries' dbs as the one name `prebuilt`, since the checks of which
-    dbs a compile gets are about the other libraries."""
-    return {"prebuilt" if n.startswith("prebuilt:") else n for n in map(short, paths)}
+    libraries' final dbs as the one name `prebuilt`, and their dbs that name
+    no library as `prebuilt-nolib`."""
+    return {n.split(":")[0] if n.startswith(("prebuilt:", "prebuilt-nolib:")) else n for n in map(short, paths)}
 
 
 def short(path):

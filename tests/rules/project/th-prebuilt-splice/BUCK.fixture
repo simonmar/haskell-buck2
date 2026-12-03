@@ -10,7 +10,7 @@ haskell_library(
     srcs = {"D.Splice": "D/Splice.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//lib:lib", "//th-gen:th-gen"],
-    splice_depends = [],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = COMPILE_GRANULARITY,
     visibility = ["PUBLIC"],
 )

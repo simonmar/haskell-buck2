@@ -29,7 +29,7 @@ haskell_library(
         srcs = {"Main": "Main.hs"},
         packages = ["base", "template-haskell"],
         deps = [":gen2"],
-        splice_depends = [":gen2"],
+        splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", ":gen2"],
         link_style = style,
         compile_granularity = COMPILE_GRANULARITY,
     )
