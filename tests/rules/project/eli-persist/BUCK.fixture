@@ -10,6 +10,6 @@ haskell_library(
     srcs = {"P.Persist": "P/Persist.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//th-gen:th-gen"],
-    splice_depends = ["//th-gen:th-gen"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//th-gen:th-gen"],
     compile_granularity = "module",
 )

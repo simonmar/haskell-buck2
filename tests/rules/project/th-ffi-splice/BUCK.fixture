@@ -11,7 +11,7 @@ haskell_library(
     },
     packages = ["base", "template-haskell"],
     deps = ["//ffi-import:ffi-import", "//ffi-import:ffi-wrap"],
-    splice_depends = ["//ffi-import:ffi-import", "//ffi-import:ffi-wrap"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//ffi-import:ffi-import", "//ffi-import:ffi-wrap"],
     compile_granularity = COMPILE_GRANULARITY,
     visibility = ["PUBLIC"],
 )
