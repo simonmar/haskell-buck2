@@ -33,18 +33,17 @@ def _package_deps(packages, auto_packages):
     all_pkgs = {p: None for p in (auto_packages + packages)}
     return [("@third-party-haskell//:" + p) for p in sorted(all_pkgs.keys())]
 
-def _cabal_macros_include_flags(cabal_component):
+# The component's cabal_macros.h, for the target's cpp_includes.
+def _cabal_macros(cabal_component):
     if cabal_component == None:
         return []
     pkg, component = cabal_component
     autogen_dir = "cabal-buck2/autogen" if pkg == "." else pkg + "/cabal-buck2/autogen"
-    label = "//" + autogen_dir + ":" + component + "-cabal-macros"
-    return ["-optP-include", "-optP$(location " + label + ")"]
+    return ["//" + autogen_dir + ":" + component + "-cabal-macros"]
 
 def _cabal_macros_hsc_flags(cabal_component):
     # hsc2hs wants the package's macros too (MIN_VERSION_base, say).
-    flags = _cabal_macros_include_flags(cabal_component)
-    return ["--cflag=-include", "--cflag=" + flags[1][len("-optP"):]] if flags else []
+    return [f for m in _cabal_macros(cabal_component) for f in ["--cflag=-include", "--cflag=$(location " + m + ")"]]
 
 # Link style for executables: the linking constraint's (static or shared), or
 # else dynamic, but static for opt, and for prof, which must be static: GHC
@@ -183,10 +182,12 @@ def haskell_library(
         **kwargs):
     all_deps = deps + _package_deps(packages, auto_packages)
     kwargs.setdefault("preferred_linkage", _BUILD_MODE_PREFERRED_LINKAGE)
+    cpp_includes = kwargs.pop("cpp_includes", []) + _cabal_macros(cabal_component)
     native.haskell_library(
         name = name,
         srcs = _resolve_srcs(name, srcs, boot_srcs, all_deps + internal_deps, hsc_flags + _cabal_macros_hsc_flags(cabal_component), hsc_cxx, kwargs),
-        compiler_flags = _BUILD_MODE_HASKELL_FLAGS + compiler_flags + _cabal_macros_include_flags(cabal_component),
+        compiler_flags = _BUILD_MODE_HASKELL_FLAGS + compiler_flags,
+        cpp_includes = cpp_includes,
         deps = all_deps,
         internal_deps = internal_deps,
         **kwargs
@@ -208,10 +209,12 @@ def haskell_binary(
     all_deps = deps + _package_deps(packages, auto_packages)
     kwargs.setdefault("link_style", _BUILD_MODE_LINK_STYLE)
     kwargs.setdefault("enable_profiling", _PROF_ENABLED)
+    cpp_includes = kwargs.pop("cpp_includes", []) + _cabal_macros(cabal_component)
     native.haskell_binary(
         name = name,
         srcs = _resolve_srcs(name, srcs, boot_srcs, all_deps, hsc_flags + _cabal_macros_hsc_flags(cabal_component), hsc_cxx, kwargs),
-        compiler_flags = _BUILD_MODE_HASKELL_FLAGS + compiler_flags + _ASAN_LINKER_FLAGS + _cabal_macros_include_flags(cabal_component),
+        compiler_flags = _BUILD_MODE_HASKELL_FLAGS + compiler_flags + _ASAN_LINKER_FLAGS,
+        cpp_includes = cpp_includes,
         deps = all_deps,
         linker_flags = _ASAN_LINKER_FLAGS + linker_flags,
         **kwargs

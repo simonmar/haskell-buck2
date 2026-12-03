@@ -1,0 +1,12 @@
+load("//buck2:haskell.bzl", "haskell_library")
+load("//compile:defs.bzl", "COMPILE_GRANULARITY")
+
+# CI.Uses uses CPP and a macro from cpp_includes; CI.Plain uses neither.
+haskell_library(
+    name = "cpp-includes",
+    srcs = {"CI.Plain": "CI/Plain.hs", "CI.Uses": "CI/Uses.hs"},
+    cpp_includes = ["macros.h"],
+    packages = ["base"],
+    compile_granularity = COMPILE_GRANULARITY,
+    visibility = ["PUBLIC"],
+)

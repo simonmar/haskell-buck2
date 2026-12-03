@@ -147,6 +147,19 @@ def check_header_change(st):
         expect_set("compiles after an edit to Hdr/value.h, compiled {}".format(c), compiled(what_ran()), expected[c])
 
 
+def check_cpp_include_change(st):
+    """An edit to a header of a target's cpp_includes compiles again the
+    modules that use CPP, and not the others: //cpp-includes's CI.Uses, but
+    not CI.Plain."""
+    targets = {c: configured("//cpp-includes:cpp-includes", c) for c in COMPILES}
+    build(*targets.values())
+    replace("cpp-includes/macros.h", "CI_VALUE 1", "CI_VALUE 2")
+    expected = {"per-module": {"cpp-includes:CI.Uses"}, "make": {"cpp-includes"}}
+    for c, t in targets.items():
+        build(t)
+        expect_set("compiles after an edit to macros.h, compiled {}".format(c), compiled(what_ran()), expected[c])
+
+
 def make_compile_dbs(target):
     """The package dbs of `target`'s --make compile in dev mode, by short
     name. aquery doesn't take a target's modifiers, so --make's is passed

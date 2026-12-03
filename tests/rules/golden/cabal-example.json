@@ -13,10 +13,10 @@
             "root//buck2/constraints:opt": ["-O"]
           }
         },
-        ["-XHaskell2010", "-XLambdaCase", "-Wall"],
-        ["-optP-include", "-optP$(location root//cabal-example/cabal-buck2/autogen:cabal-example-cabal-macros)"]
+        ["-XHaskell2010", "-XLambdaCase", "-Wall"]
       ]
     },
+    "cpp_includes": ["root//cabal-example/cabal-buck2/autogen:cabal-example-cabal-macros"],
     "deps": ["root//cabal-example:internal", "third-party-haskell//:base", "third-party-haskell//:rts"],
     "exposed": true,
     "hidden_modules": ["Example.Hidden"],
@@ -74,10 +74,10 @@
             "DEFAULT": [],
             "root//buck2/constraints:asan": ["-optc-fsanitize=address", "-optl-fsanitize=address"]
           }
-        },
-        ["-optP-include", "-optP$(location root//cabal-example/cabal-buck2/autogen:cabal-example-exe-cabal-macros)"]
+        }
       ]
     },
+    "cpp_includes": ["root//cabal-example/cabal-buck2/autogen:cabal-example-exe-cabal-macros"],
     "deps": ["root//cabal-example:cabal-example", "third-party-haskell//:base", "third-party-haskell//:rts"],
     "enable_profiling": {
       "__type": "selector",
@@ -142,10 +142,10 @@
             "root//buck2/constraints:opt": ["-O"]
           }
         },
-        ["-XHaskell2010", "-Wall"],
-        ["-optP-include", "-optP$(location root//cabal-example/cabal-buck2/autogen:internal-cabal-macros)"]
+        ["-XHaskell2010", "-Wall"]
       ]
     },
+    "cpp_includes": ["root//cabal-example/cabal-buck2/autogen:internal-cabal-macros"],
     "deps": ["third-party-haskell//:base", "third-party-haskell//:rts"],
     "exposed": false,
     "internal_deps": [],
@@ -215,10 +215,10 @@
             "DEFAULT": [],
             "root//buck2/constraints:asan": ["-optc-fsanitize=address", "-optl-fsanitize=address"]
           }
-        },
-        ["-optP-include", "-optP$(location root//cabal-example/cabal-buck2/autogen:tests-cabal-macros)"]
+        }
       ]
     },
+    "cpp_includes": ["root//cabal-example/cabal-buck2/autogen:tests-cabal-macros"],
     "deps": ["root//cabal-example:cabal-example", "third-party-haskell//:base", "third-party-haskell//:process", "third-party-haskell//:rts"],
     "enable_profiling": {
       "__type": "selector",
