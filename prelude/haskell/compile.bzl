@@ -258,7 +258,13 @@ def _ghc_at_least(haskell_toolchain: HaskellToolchainInfo, version: (int, int)) 
     major_minor = [int(x) for x in haskell_toolchain.ghc_version.split(".")[:2]]
     return (major_minor[0], major_minor[1]) >= version
 
-def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname = None, dynamic_too: bool = False) -> (cmd_args, cmd_args):
+# The flags that make the C preprocessor include the target's cpp_includes.
+def cpp_include_args(ctx: AnalysisContext) -> cmd_args:
+    return cmd_args([cmd_args("-optP-include", cmd_args(f, format = "-optP{}")) for f in getattr(ctx.attrs, "cpp_includes", [])])
+
+# `cpp_includes` says whether the flags include cpp_include_args: a
+# per-module compile adds them only to the modules that use CPP.
+def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname = None, dynamic_too: bool = False, cpp_includes: bool = True) -> (cmd_args, cmd_args):
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
 
     compile_cmd = cmd_args()
@@ -267,6 +273,8 @@ def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: boo
     # Some rules pass in RTS (e.g. `+RTS ... -RTS`) options for GHC, which can't
     # be parsed when inside an argsfile.
     compile_cmd.add(ctx.attrs.compiler_flags)
+    if cpp_includes:
+        compile_cmd.add(cpp_include_args(ctx))
 
     compile_args = cmd_args()
     compile_args.add("-no-link", "-i")

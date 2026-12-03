@@ -26,6 +26,7 @@
 --   on TemplateHaskell or QuasiQuotes, "module" if the module's own pragmas
 --   do, and "ann" if it has an ANN pragma (or something like one in a
 --   comment);
+-- - "cpp": whether it uses the C preprocessor;
 -- - "programs": the programs that GHC runs for it and finds on PATH, by
 --   name, such as a preprocessor that -F -pgmF names. A program may come
 --   from the module's OPTIONS_GHC pragma or from the target's flags;
@@ -163,6 +164,7 @@ analyse libdir sources flags = defaultErrorHandler defaultFatalMessager defaultF
         , external
         , through
         , thReason
+        , xopt LangExt.Cpp opts || xopt LangExt.Cpp sourceFlags
         , pathPrograms dflags0 sourceFlags
         , splice
         )
@@ -247,14 +249,15 @@ hasAnn text = or [isAnn (dropWhile isSpace (drop 3 t)) | t <- tails text, "{-#" 
   where
     isAnn s = map toLower (take 3 s) == "ann" && all isSpace (take 1 (drop 3 s))
 
-render :: [(String, [String], [(String, String)], [String], Maybe String, [String], Maybe [(String, String)])] -> String
+render :: [(String, [String], [(String, String)], [String], Maybe String, Bool, [String], Maybe [(String, String)])] -> String
 render nodes = "{" ++ intercalate ",\n" (map node nodes) ++ "}\n"
   where
-    node (n, imports, external, through, thReason, programs, splice) =
+    node (n, imports, external, through, thReason, cpp, programs, splice) =
       str n ++ ": {"
         ++ intercalate ", "
           ( ["\"imports\": " ++ list (map str imports), "\"external\": " ++ list [list [str u, str m] | (u, m) <- external], "\"through\": " ++ list (map str through), "\"th\": " ++ bool (isJust thReason)]
               ++ ["\"th_reason\": " ++ str r | Just r <- [thReason]]
+              ++ ["\"cpp\": " ++ bool cpp]
               ++ ["\"programs\": " ++ list (map str programs)]
               ++ ["\"splice\": " ++ list [list [str u, str m] | (u, m) <- sp] | Just sp <- [splice]]
           )
