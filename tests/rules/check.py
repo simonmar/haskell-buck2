@@ -48,7 +48,7 @@ from both_ways import (
     check_toolchain_index,
     check_toolchain_th,
 )
-from cabal import check_cabal_targets, check_cabal_test
+from cabal import check_cabal_include_dirs, check_cabal_targets, check_cabal_test
 from harness import CheckFailed, Skipped, State
 from other_rules import (
     check_data_files,
@@ -186,6 +186,7 @@ CHECKS = [
     check_toolchain_paths,
     check_cabal_targets,
     check_cabal_test,
+    check_cabal_include_dirs,
     check_cache,
 ]
 

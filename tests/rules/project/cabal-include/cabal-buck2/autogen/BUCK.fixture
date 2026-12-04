@@ -1,0 +1,3 @@
+# The macros header of the component, as `cabal buck2` would generate it.
+
+export_file(name = "cabal-include-cabal-macros", src = "cabal_macros.h", visibility = ["PUBLIC"])

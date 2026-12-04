@@ -7,6 +7,7 @@ OVERRIDES = {}
 
 PACKAGES = {
     "cabal-example": "cabal-example",
+    "cabal-include": "cabal-include",
 }
 
 DATA_PACKAGES = {}
