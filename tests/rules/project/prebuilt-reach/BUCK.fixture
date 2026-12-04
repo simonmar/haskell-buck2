@@ -1,0 +1,31 @@
+load("//buck2:haskell.bzl", "haskell_library")
+
+# P.Proc imports from process, and P.Plain only from base, so a change to
+# process's package db compiles P.Proc again and not P.Plain. through's
+# P.Through imports process's System.Process through wrap, which re-exports
+# it, so the change compiles it again too.
+haskell_library(
+    name = "prebuilt-reach",
+    srcs = {
+        "P.Plain": "P/Plain.hs",
+        "P.Proc": "P/Proc.hs",
+    },
+    packages = ["base", "process"],
+    compile_granularity = "module",
+)
+
+haskell_library(
+    name = "wrap",
+    srcs = {"P.Wrap": "P/Wrap.hs"},
+    packages = ["base", "process"],
+    reexported_modules = {"System.Process": ("@third-party-haskell//:process", "System.Process")},
+    compile_granularity = "module",
+)
+
+haskell_library(
+    name = "through",
+    srcs = {"P.Through": "P/Through.hs"},
+    packages = ["base"],
+    deps = [":wrap"],
+    compile_granularity = "module",
+)

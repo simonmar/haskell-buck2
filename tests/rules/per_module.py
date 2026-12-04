@@ -2,6 +2,7 @@
 interfaces of each module's compile, what its dep file lists, and which
 modules compile again after an edit."""
 
+import glob
 import json
 import os
 import re
@@ -286,6 +287,25 @@ def check_transitive_db(st):
            p.returncode != 0 and "Ambiguous module name" in p.stderr)
 
 
+def check_prebuilt_db_change(st):
+    """A change to a prebuilt library's conf, as when a dependency is built
+    again from new sources under the same unit id, compiles again only the
+    modules whose imports reach that library: //prebuilt-reach's P.Proc,
+    which imports from process, and P.Through, which imports a module of
+    process through a library that re-exports it, but not P.Plain."""
+    targets = ["//prebuilt-reach:prebuilt-reach", "//prebuilt-reach:through"]
+    build(*targets)
+    confs = glob.glob("third-party/haskell/confs/process-[0-9]*.conf")
+    expect("there is one conf of process (found {})".format(confs), len(confs) == 1)
+
+    def check():
+        replace(confs[0], "synopsis:", "synopsis: changed")
+        build(*targets)
+        expect_set("compiles after process's conf changes", compiled(what_ran()), {"prebuilt-reach:P.Proc", "through:P.Through"})
+
+    restoring(confs[0], check)
+
+
 def check_cross_package_dep_file(st):
     """B.M's dep file lists only the lib interfaces GHC recorded a usage of:
     A.Mid, which it imports (A.Base reaches it through A.Mid's ABI hash),
@@ -319,13 +339,13 @@ def check_plain_module_uses_early_dbs(st):
       library-less db and p's early db (p is compiled per-module, below
       m)."""
     c = find_compile(st.actions, "lib-user", "B.M")
-    expect_set("B.M's package dbs", c["dbs"], {"lib:early", "ghc:global"})
+    expect_set("B.M's package dbs", c["dbs"], {"lib:early", "prebuilt"})
     expect_set("B.M's interface dirs", c["hidirs"], {"lib:out"})
     c = find_compile(st.actions, "flat-sources", "User")
-    expect_set("User's package dbs", c["dbs"], {"make-lib:nolib", "ghc:global"})
+    expect_set("User's package dbs", c["dbs"], {"make-lib:nolib", "prebuilt"})
     expect_set("User's interface dirs", c["hidirs"], {"make-lib:hi"})
     c = find_compile(st.actions, "t", "Chain.T")
-    expect_set("Chain.T's package dbs", c["dbs"], {"m:nolib", "p:early", "ghc:global"})
+    expect_set("Chain.T's package dbs", c["dbs"], {"m:nolib", "p:early", "prebuilt"})
 
 
 def check_binary_unit(st):
@@ -354,14 +374,14 @@ def check_th_modules_dbs(st):
       splice_depends, compiles against make-lib's final db."""
     for module in ["C.Splice", "C.Ann"]:
         c = find_compile(st.actions, "th-local-splice", module)
-        expect_set("{}'s package dbs".format(module), c["dbs"], {"lib:early", "th-gen:final", "ghc:global"})
+        expect_set("{}'s package dbs".format(module), c["dbs"], {"lib:early", "th-gen:final", "prebuilt"})
         expect_set("{}'s interface dirs".format(module), c["hidirs"], {"lib:out", "th-gen:hi"})
     c = find_compile(st.actions, "th-prebuilt-splice", "D.Splice")
-    expect_set("D.Splice's package dbs", c["dbs"], {"lib:early", "th-gen:early", "ghc:global"})
+    expect_set("D.Splice's package dbs", c["dbs"], {"lib:early", "th-gen:early", "prebuilt"})
     c = find_compile(st.actions, "th-make-dep", "MK.Lit")
-    expect_set("MK.Lit's package dbs", c["dbs"], {"make-lib:nolib", "ghc:global"})
+    expect_set("MK.Lit's package dbs", c["dbs"], {"make-lib:nolib", "prebuilt"})
     c = find_compile(st.actions, "mkrun", "MK.Run")
-    expect_set("MK.Run's package dbs", c["dbs"], {"make-lib:final", "ghc:global"})
+    expect_set("MK.Run's package dbs", c["dbs"], {"make-lib:final", "prebuilt"})
 
 
 def check_static_native_libraries(st):
@@ -487,22 +507,22 @@ def check_explicit_level_imports(st):
     a module of its own target at the splice level, so it compiles against
     the target's whole set."""
     c = find_compile(st.actions, "eli", "E.Gen")
-    expect_set("E.Gen's package dbs", c["dbs"], {"lib:early", "th-gen:final", "make-lib:nolib", "ghc:global"})
+    expect_set("E.Gen's package dbs", c["dbs"], {"lib:early", "th-gen:final", "make-lib:nolib", "prebuilt"})
     c = find_compile(st.actions, "eli", "E.Lib")
-    expect_set("E.Lib's package dbs", c["dbs"], {"lib:early", "th-gen:early", "make-lib:nolib", "ghc:global"})
+    expect_set("E.Lib's package dbs", c["dbs"], {"lib:early", "th-gen:early", "make-lib:nolib", "prebuilt"})
     c = find_compile(st.actions, "eli", "E.Mk")
-    expect_set("E.Mk's package dbs", c["dbs"], {"lib:early", "th-gen:early", "make-lib:final", "ghc:global"})
+    expect_set("E.Mk's package dbs", c["dbs"], {"lib:early", "th-gen:early", "make-lib:final", "prebuilt"})
     c = find_compile(st.actions, "eli-reexport", "ER.M")
-    expect_set("ER.M's package dbs", c["dbs"], {"lib:final", "reexport:final", "ghc:global"})
+    expect_set("ER.M's package dbs", c["dbs"], {"lib:final", "reexport:final", "prebuilt"})
     c = find_compile(st.actions, "eli-persist", "P.Persist")
-    expect_set("P.Persist's package dbs", c["dbs"], {"th-gen:final", "ghc:global"})
+    expect_set("P.Persist's package dbs", c["dbs"], {"th-gen:final", "prebuilt"})
     p = build("//eli:eli-unlisted", keep_going=True)
     expect("//eli:eli-unlisted fails to build", p.returncode != 0)
     expect("its failure names E.Gen's splice import of TH.Gen (got:\n{})".format(tail(p.stderr, 15)),
            "E.Gen's splice import of TH.Gen runs code from" in p.stderr and "but splice_depends doesn't list it" in p.stderr)
     build("//eli-reexport:eli-reexport-wide")
     c = find_compile(what_ran(), "eli-reexport-wide", "ER.M")
-    expect_set("eli-reexport-wide's ER.M's package dbs", c["dbs"], {"lib:final", "reexport:final", "th-gen:final", "ghc:global"})
+    expect_set("eli-reexport-wide's ER.M's package dbs", c["dbs"], {"lib:final", "reexport:final", "th-gen:final", "prebuilt"})
     build("//eli:eli-own")
 
 

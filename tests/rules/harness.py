@@ -220,8 +220,16 @@ SHORT_NAMES = [
     (OWN + r"db-[^/]+(/.*)?$", lambda m: m[1] + ":final"),
     (OWN + r"hi-[^/]+$", lambda m: m[1] + ":hi"),
     (OWN + r"lib-[^/]+/.*$", lambda m: m[1] + ":lib"),
-    (r"third-party/haskell/ghc-[^/]+(/package\.conf\.d)?$", lambda m: "ghc:global"),
+    # A prebuilt library's own package db: prebuilt:base.
+    (r"buck-out/v2/art/third-party-haskell/(?:[0-9a-f]{16}/)?__([^/]+)__/(?:[0-9a-f]{16}/|aquery_placeholder/)?db$", lambda m: "prebuilt:" + m[1]),
 ]
+
+
+def db_names(paths):
+    """The short names of a compile's package dbs, with the prebuilt
+    libraries' dbs as the one name `prebuilt`, since the checks of which
+    dbs a compile gets are about the other libraries."""
+    return {"prebuilt" if n.startswith("prebuilt:") else n for n in map(short, paths)}
 
 
 def short(path):
@@ -244,7 +252,7 @@ def parse_compile(cmd):
     script, rest = args[:sep], args[sep + 1:]
     session = rest[:rest.index("--")]
     hidirs = {short(a[len("--unit-hidir="):].split("=", 1)[1]) for a in script if a.startswith("--unit-hidir=")}
-    dbs = {short(session[n + 1]) for n, a in enumerate(session) if a == "-package-db"}
+    dbs = db_names(session[n + 1] for n, a in enumerate(session) if a == "-package-db")
     units = [session[n + 1] for n, a in enumerate(session) if a == "-this-unit-id"]
     return {"dbs": dbs, "hidirs": hidirs, "unit": units[-1] if units else None}
 
