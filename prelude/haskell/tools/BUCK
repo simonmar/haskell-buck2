@@ -14,6 +14,14 @@ prelude.python_bootstrap_binary(
     visibility = ["PUBLIC"],
 )
 
+# Writes a prebuilt package's conf without its library fields (see
+# _prebuilt_db in prelude/haskell/haskell.bzl).
+prelude.python_bootstrap_binary(
+    name = "library_less_conf",
+    main = "library_less_conf.py",
+    visibility = ["PUBLIC"],
+)
+
 # The tools of the per-module compiles (see compile_per_module in
 # prelude/haskell/compile_per_module.bzl), built with the toolchain's GHC.
 [

@@ -14,7 +14,7 @@ haskell_library(
     },
     packages = ["base", "template-haskell"],
     deps = ["//lib:lib", "//make-lib:make-lib", "//th-gen:th-gen"],
-    splice_depends = ["//make-lib:make-lib", "//th-gen:th-gen"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//make-lib:make-lib", "//th-gen:th-gen"],
     compile_granularity = "module",
     visibility = ["PUBLIC"],
 )
@@ -26,7 +26,7 @@ haskell_library(
     srcs = {"E.Gen": "E/Gen.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//lib:lib", "//th-gen:th-gen"],
-    splice_depends = [],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = "module",
 )
 
@@ -35,5 +35,6 @@ haskell_library(
     name = "eli-own",
     srcs = ["E/Own.hs", "E/OwnGen.hs"],
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = "module",
 )

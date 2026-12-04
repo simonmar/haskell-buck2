@@ -9,7 +9,7 @@ haskell_library(
     srcs = {"ER.M": "ER/M.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//reexport:reexport"],
-    splice_depends = ["//reexport:reexport"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//reexport:reexport"],
     compile_granularity = "module",
     visibility = ["PUBLIC"],
 )
@@ -23,6 +23,6 @@ haskell_library(
     srcs = {"ER.M": "ER/M.hs"},
     packages = ["base", "template-haskell"],
     deps = ["//lib:lib", "//reexport:reexport", "//th-gen:th-gen"],
-    splice_depends = ["//reexport:reexport", "//th-gen:th-gen"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//reexport:reexport", "//th-gen:th-gen"],
     compile_granularity = "module",
 )
