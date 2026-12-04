@@ -8,12 +8,6 @@ source_listing()
 
 prelude = native
 
-prelude.python_bootstrap_binary(
-    name = "script_template_processor",
-    main = "script_template_processor.py",
-    visibility = ["PUBLIC"],
-)
-
 # The tools of the per-module compiles (see compile_per_module in
 # prelude/haskell/compile_per_module.bzl), built with the toolchain's GHC.
 [
@@ -60,12 +54,3 @@ check_per_module_worker_sources(glob(["worker/src/*.hs"]))
     )
     for src in per_module_worker_sources()
 ]
-
-# Type checking target for Python tool scripts
-prelude.python_library(
-    name = "scripts-typing",
-    srcs = [
-        "script_template_processor.py",
-    ],
-    typing = True,
-)
