@@ -4,6 +4,7 @@ module DepFile (writeDepFiles) where
 
 import Control.Monad (filterM, forM, unless)
 import Data.List (isPrefixOf)
+import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
 import System.Directory (canonicalizePath, doesFileExist, getCurrentDirectory)
 import System.FilePath (dropExtension, makeRelative, takeDirectory, takeFileName, (<.>), (</>))
@@ -59,7 +60,7 @@ writeDepFiles r iface = do
     _ | Just m <- usageLoadedModule u -> existing [reqOutDir r </> modFile m <.> "abi"]
     -- Looked up by its unit as well as its name, since a module of another
     -- unit may have the same name.
-    UsagePackageModule{usg_mod = m} -> firstExisting (concat [[d </> modFile (moduleName m) <.> "abi", d </> modFile (moduleName m) <.> reqHisuf r] | (unit, d) <- reqUnitHidirs r, unit == unitString (moduleUnit m)])
+    UsagePackageModule{usg_mod = m} -> firstExisting (concat [[d </> modFile (moduleName m) <.> "abi", d </> modFile (moduleName m) <.> reqHisuf r] | d <- M.findWithDefault [] (unitString (moduleUnit m)) unitHidirs])
     _ | Just path <- usageFile u -> do
       -- Files outside the project (the libraries of GHC's own package db)
       -- aren't inputs of the action.
@@ -73,5 +74,10 @@ writeDepFiles r iface = do
     modName = map (\c -> if c == '/' then '.' else c) (reqModPath r)
     modFile = map (\c -> if c == '.' then '/' else c) . moduleNameString
     existing = filterM doesFileExist
-    firstExisting = fmap (take 1) . existing
+    firstExisting paths = case paths of
+      p : rest -> doesFileExist p >>= \ok -> if ok then pure [p] else firstExisting rest
+      [] -> pure []
+    -- A request can name hundreds of units, and a module can use modules
+    -- of many of them.
+    unitHidirs = M.fromListWith (flip (++)) [(unit, [d]) | (unit, d) <- reqUnitHidirs r]
     isUnder cwd p = (cwd ++ "/") `isPrefixOf` p

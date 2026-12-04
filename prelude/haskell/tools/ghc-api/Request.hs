@@ -80,13 +80,25 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
       | null (reqHidir r) = Left "the request names no interface directory (--hidir)"
       | otherwise =
           let (session, moduleArgs) = break (== "--") rest
-           in Right r{reqCompiler = compiler, reqSessionArgs = session, reqModuleArgs = drop 1 moduleArgs}
+           in Right
+                r
+                  { reqCompiler = compiler
+                  , reqSessionArgs = session
+                  , reqModuleArgs = drop 1 moduleArgs
+                  , reqUnitHidirs = reverse (reqUnitHidirs r)
+                  , reqSrcRoots = reverse (reqSrcRoots r)
+                  , reqMkdirs = reverse (reqMkdirs r)
+                  , reqLoadable = reverse (reqLoadable r)
+                  , reqDataDirs = reverse (reqDataDirs r)
+                  }
+    -- The repeated arguments are collected in reverse, and put in order
+    -- above. There can be hundreds of them.
     go r (x : rest)
-      | Just v <- stripPrefix "--unit-hidir=" x, (unit, '=' : d) <- break (== '=') v = go r{reqUnitHidirs = reqUnitHidirs r ++ [(unit, d)]} rest
-      | Just v <- stripPrefix "--srcroot=" x = go r{reqSrcRoots = reqSrcRoots r ++ [v]} rest
-      | Just v <- stripPrefix "--mkdir=" x = go r{reqMkdirs = reqMkdirs r ++ [v]} rest
-      | Just v <- stripPrefix "--loadable=" x = go r{reqLoadable = reqLoadable r ++ [v]} rest
-      | Just v <- stripPrefix "--data-dir=" x, (var, '=' : d) <- break (== '=') v = go r{reqDataDirs = reqDataDirs r ++ [(var, d)]} rest
+      | Just v <- stripPrefix "--unit-hidir=" x, (unit, '=' : d) <- break (== '=') v = go r{reqUnitHidirs = (unit, d) : reqUnitHidirs r} rest
+      | Just v <- stripPrefix "--srcroot=" x = go r{reqSrcRoots = v : reqSrcRoots r} rest
+      | Just v <- stripPrefix "--mkdir=" x = go r{reqMkdirs = v : reqMkdirs r} rest
+      | Just v <- stripPrefix "--loadable=" x = go r{reqLoadable = v : reqLoadable r} rest
+      | Just v <- stripPrefix "--data-dir=" x, (var, '=' : d) <- break (== '=') v = go r{reqDataDirs = (var, d) : reqDataDirs r} rest
       | otherwise = Left ("unexpected request argument " ++ show x)
     go _ [] = Left "the request has no compiler command"
     empty =
