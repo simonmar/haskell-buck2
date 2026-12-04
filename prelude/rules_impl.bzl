@@ -68,9 +68,7 @@ load("@prelude//go:go_test.bzl", "go_test_impl")
 load("@prelude//go/transitions:defs.bzl", "build_tags_attr", "cgo_enabled_attr", "coverage_mode_attr")
 load("@prelude//go_bootstrap:go_bootstrap.bzl", "go_bootstrap_binary_impl")
 load("@prelude//haskell:haskell.bzl", "haskell_binary_impl", "haskell_library_impl", "haskell_prebuilt_library_impl")
-load("@prelude//haskell:haskell_ghci.bzl", "haskell_ghci_impl")
 load("@prelude//haskell:haskell_haddock.bzl", "haskell_haddock_impl")
-load("@prelude//haskell:haskell_ide.bzl", "haskell_ide_impl")
 load("@prelude//haskell:library_info.bzl", "HaskellLibraryProvider")
 load("@prelude//http_archive:http_archive.bzl", "http_archive_impl")
 load("@prelude//java:java.bzl", _java_implemented_rules = "implemented_rules")
@@ -208,9 +206,7 @@ extra_implemented_rules = struct(
     # haskell
     haskell_library = haskell_library_impl,
     haskell_binary = haskell_binary_impl,
-    haskell_ghci = haskell_ghci_impl,
     haskell_haddock = haskell_haddock_impl,
-    haskell_ide = haskell_ide_impl,
     haskell_prebuilt_library = haskell_prebuilt_library_impl,
     # lua
     cxx_lua_extension = cxx_lua_extension_impl,
@@ -453,17 +449,8 @@ _haskell_extra_attributes = {
         "_cxx_toolchain": toolchains_common.cxx(),
         "_haskell_toolchain": toolchains_common.haskell(),
     },
-    "haskell_ghci": {
-        "template_deps": attrs.list(attrs.exec_dep(providers = [HaskellLibraryProvider]), default = []),
-        "_cxx_toolchain": toolchains_common.cxx(),
-        "_haskell_toolchain": toolchains_common.haskell(),
-    },
     "haskell_haddock": {
         "_cxx_toolchain": toolchains_common.cxx(),
-        "_haskell_toolchain": toolchains_common.haskell(),
-    },
-    "haskell_ide": {
-        "include_projects": attrs.list(attrs.dep(), default = []),
         "_haskell_toolchain": toolchains_common.haskell(),
     },
     "haskell_prebuilt_library": {

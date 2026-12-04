@@ -59,8 +59,6 @@ haskell_binary = prelude_rule(
         | {
             "deps_query": attrs.option(attrs.query(), default = None),
             "enable_profiling": attrs.bool(default = False),
-            "ghci_platform_preload_deps": attrs.list(attrs.tuple(attrs.regex(), attrs.set(attrs.dep(), sorted = True)), default = []),
-            "ghci_preload_deps": attrs.set(attrs.dep(), sorted = True, default = []),
             "link_deps_query_whole": attrs.bool(default = False),
             # See haskell_library's compile_granularity.
             "compile_granularity": attrs.option(attrs.enum(["target", "module"]), default = None),
@@ -69,39 +67,6 @@ haskell_binary = prelude_rule(
             "splice_depends": attrs.list(attrs.dep(), default = []),  # see haskell_library's splice_depends
             "linker_flags": attrs.list(attrs.arg(), default = []),
             "platform": attrs.option(attrs.string(), default = None),
-        }
-        | buck.licenses_arg()
-        | buck.labels_arg()
-        | buck.contacts_arg()
-    ),
-)
-
-haskell_ghci = prelude_rule(
-    name = "haskell_ghci",
-    docs = """
-        A `haskell_ghci()` rule produces a deployable script that
-        launches a GHCi session with the given sources and dependencies
-        preloaded. Building the rule compiles all dependent libraries
-        (including any C++ shared libraries that GHCi needs to load);
-        running the produced script enters the session ready for
-        `:reload`-driven development.
-    """,
-    examples = None,
-    further = None,
-    attrs = (
-        # @unsorted-dict-items
-        {
-            "compiler_flags": attrs.list(attrs.string(), default = []),
-            "deps": attrs.list(attrs.dep(), default = []),
-            "deps_query": attrs.option(attrs.query(), default = None),
-            "enable_profiling": attrs.bool(default = False),
-            "extra_script_templates": attrs.list(attrs.source(), default = []),
-            "ghci_bin_dep": attrs.option(attrs.dep(), default = None),
-            "ghci_init": attrs.option(attrs.source(), default = None),
-            "linker_flags": attrs.list(attrs.arg(), default = []),
-            "platform": attrs.option(attrs.string(), default = None),
-            "preload_deps": attrs.set(attrs.dep(), sorted = True, default = []),
-            "srcs": attrs.named_set(attrs.source(), sorted = True, default = []),
         }
         | buck.licenses_arg()
         | buck.labels_arg()
@@ -125,36 +90,6 @@ haskell_haddock = prelude_rule(
             "deps_query": attrs.option(attrs.query(), default = None),
             "haddock_flags": attrs.list(attrs.arg(), default = []),
             "platform": attrs.option(attrs.string(), default = None),
-        }
-        | buck.licenses_arg()
-        | buck.labels_arg()
-        | buck.contacts_arg()
-    ),
-)
-
-haskell_ide = prelude_rule(
-    name = "haskell_ide",
-    docs = """
-        A `haskell_ide()` rule defines a project set for use with an
-        LSP-based Haskell IDE (such as `ghcide`/HLS). When built, it
-        compiles the dependencies of the listed sources and produces the
-        GHC flags needed to load them as a single multi-component IDE
-        session, which is faster than loading each project individually
-        and avoids `ghcide`'s multi-component limitations.
-    """,
-    examples = None,
-    further = None,
-    attrs = (
-        # @unsorted-dict-items
-        {
-            "compiler_flags": attrs.list(attrs.string(), default = []),
-            "deps": attrs.list(attrs.dep(), default = []),
-            "deps_query": attrs.option(attrs.query(), default = None),
-            "extra_script_templates": attrs.list(attrs.source(), default = []),
-            "link_style": attrs.enum(LinkableDepType),
-            "linker_flags": attrs.list(attrs.arg(), default = []),
-            "platform": attrs.option(attrs.string(), default = None),
-            "srcs": attrs.named_set(attrs.source(), sorted = True, default = []),
         }
         | buck.licenses_arg()
         | buck.labels_arg()
@@ -192,8 +127,6 @@ haskell_library = prelude_rule(
         | native_common.preferred_linkage(preferred_linkage_type = attrs.enum(Linkage.values()))
         | {
             "enable_profiling": attrs.bool(default = False),
-            "ghci_platform_preload_deps": attrs.list(attrs.tuple(attrs.regex(), attrs.set(attrs.dep(), sorted = True)), default = []),
-            "ghci_preload_deps": attrs.set(attrs.dep(), sorted = True, default = []),
             "haddock_flags": attrs.list(attrs.arg(), default = []),
             # How finely the target is compiled: "target", by one `ghc
             # --make` action for the whole target, or "module", by an action
@@ -367,9 +300,7 @@ haskell_prebuilt_library = prelude_rule(
 
 haskell_rules = struct(
     haskell_binary = haskell_binary,
-    haskell_ghci = haskell_ghci,
     haskell_haddock = haskell_haddock,
-    haskell_ide = haskell_ide,
     haskell_library = haskell_library,
     haskell_prebuilt_library = haskell_prebuilt_library,
 )
