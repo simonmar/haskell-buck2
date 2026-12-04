@@ -43,8 +43,10 @@ import GHC.Driver.Make (summariseFile)
 import GHC.Driver.Env (hsc_home_unit)
 import GHC.Driver.Session (PkgDbRef (..))
 import GHC.Types.SourceError (throwErrors)
-#if MIN_VERSION_ghc(10,0,0)
+#if MIN_VERSION_ghc(10,0,0) || MIN_VERSION_ghc(9,14,2)
 import GHC.Data.OsPath (unsafeDecodeUtf)
+#endif
+#if MIN_VERSION_ghc(10,0,0) 
 import GHC.Driver.Env (hsc_dflags)
 #endif
 import qualified Data.Map as M
@@ -54,7 +56,7 @@ import Data.IORef (newIORef)
 #if MIN_VERSION_ghc(9,12,0)
 import GHC.Data.OsPath (unsafeEncodeUtf)
 #endif
-#if MIN_VERSION_ghc(10,1,0)
+#if MIN_VERSION_ghc(10,1,0) || MIN_VERSION_ghc(9,14,2) 
 import GHC.Unit.External.Database (lookupExternalUnitDatabases)
 import GHC.Unit.External.Index (cacheExternalUnitDatabase, readExternalUnitDatabases)
 #else
@@ -207,7 +209,7 @@ useUnitDbs :: [UnitDatabase UnitId] -> UnitEnv -> IO UnitEnv
 -- session's flags were set, if it read all of them.
 unitDbsRead :: [FilePath] -> UnitEnv -> IO (Maybe [UnitDatabase UnitId])
 
-#if MIN_VERSION_ghc(10,1,0)
+#if MIN_VERSION_ghc(10,1,0) || MIN_VERSION_ghc(9,14,2)
 -- From GHC 10.1, a unit environment has a cache of the databases that GHC
 -- has read, keyed by path (ue_uic). GHC looks there before it reads a
 -- database. Each session has a cache of its own, so the worker adds the
@@ -279,7 +281,7 @@ throwDriverErrors _ = throwErrors . fmap GhcDriverMessage
 -- Nothing for the global and the user's databases. From GHC 10.0, the path
 -- is an OsPath.
 pkgDbRefPath :: PkgDbRef -> Maybe FilePath
-#if MIN_VERSION_ghc(10,0,0)
+#if MIN_VERSION_ghc(10,0,0) || MIN_VERSION_ghc(9,14,2)
 pkgDbRefPath (PkgDbPath p) = Just (unsafeDecodeUtf p)
 #else
 pkgDbRefPath (PkgDbPath p) = Just p
