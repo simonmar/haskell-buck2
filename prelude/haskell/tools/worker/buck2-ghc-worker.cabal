@@ -47,6 +47,7 @@ executable buck2-ghc-worker
   build-depends:
     , base
     , bytestring
+    , containers
     , ghc
     , buck2-ghc-worker
     , unix

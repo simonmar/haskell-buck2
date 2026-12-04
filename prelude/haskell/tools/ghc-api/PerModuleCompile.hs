@@ -12,6 +12,7 @@ module Main (main) where
 
 import Control.Exception (SomeException, displayException, fromException, handle, throwIO)
 import Control.Monad (unless, when)
+import GHC.ResponseFile (expandResponse)
 import qualified Data.ByteString as B
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getArgs, getEnvironment)
@@ -28,7 +29,8 @@ import Request
 
 main :: IO ()
 main = handle failed $ do
-  r <- either (\err -> hPutStrLn stderr ("per_module_compile: " ++ err) >> exitWith (ExitFailure 2)) pure . parseRequest =<< getArgs
+  -- The rules pass some of the request's arguments in response files (@file).
+  r <- either (\err -> hPutStrLn stderr ("per_module_compile: " ++ err) >> exitWith (ExitFailure 2)) pure . parseRequest =<< expandResponse =<< getArgs
   mapM_ (createDirectoryIfMissing True) (reqMkdirs r)
   -- GHC's interpreter runs the module's splices in GHC's own process, with
   -- GHC's environment. So GHC gets the variables of the request's data dirs
