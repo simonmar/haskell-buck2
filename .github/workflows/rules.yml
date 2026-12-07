@@ -32,11 +32,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The buck2 release that the prelude was synced to. `nix flake check` tests
-  # with the buck2 of the nixpkgs that flake.lock pins instead, which can be
-  # an older release until nixpkgs has this one. When nixpkgs has it, update
-  # flake.lock too, so that the two test with the same buck2.
-  BUCK2_VERSION: "2026-12-01"
   # The bazel-remote that check_cache runs as a remote cache.
   BAZEL_REMOTE_VERSION: "2.6.3"
 
@@ -72,8 +67,15 @@ jobs:
           # The tests don't use cabal, though the action installs it anyway.
           cabal-update: false
 
+      # The release of buck2 that the prelude is for, which version.bzl
+      # names. `nix flake check` tests with the buck2 of the nixpkgs that
+      # flake.lock pins instead, which can be an older release until nixpkgs
+      # has this one. When nixpkgs has it, update flake.lock too, so that the
+      # two test with the same buck2.
       - name: Install buck2
         run: |
+          BUCK2_VERSION=$(sed -n 's/^BUCK2_RELEASE = "\(.*\)"$/\1/p' version.bzl)
+          echo "buck2 release: $BUCK2_VERSION"
           case "$RUNNER_OS-$RUNNER_ARCH" in
             Linux-X64) target=x86_64-unknown-linux-gnu ;;
             macOS-ARM64) target=aarch64-apple-darwin ;;
