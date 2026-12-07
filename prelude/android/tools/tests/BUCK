@@ -8,9 +8,25 @@ prelude = native
 
 prelude.python_test(
     name = "test_sort_pre_dexed_files",
-    srcs = ["test_sort_pre_dexed_files.py"],
+    srcs = [
+        "generate_mobileconfig_fixture.py",
+        "test_sort_pre_dexed_files.py",
+    ],
+    resources = [
+        "testdata/mobileconfig_definition_lib_ref_count.json",
+        "testdata/mobileconfig_definition_lib_ref_count.txt",
+    ],
     deps = [
+        "prelude//android/tools:filter_dex_lib",
         "prelude//android/tools:sort_pre_dexed_files_lib",
+    ],
+)
+
+prelude.python_test(
+    name = "test_consolidate_class_names",
+    srcs = ["test_consolidate_class_names.py"],
+    deps = [
+        "prelude//android/tools:consolidate_class_names_lib",
     ],
 )
 
@@ -27,5 +43,29 @@ prelude.python_test(
     srcs = ["test_combine_apk_with_relinked_libs.py"],
     deps = [
         "prelude//android/tools:combine_apk_with_relinked_libs_lib",
+    ],
+)
+
+prelude.python_test(
+    name = "test_combine_native_library_dirs",
+    srcs = ["test_combine_native_library_dirs.py"],
+    deps = [
+        "prelude//android/tools:combine_native_library_dirs_lib",
+    ],
+)
+
+prelude.python_test(
+    name = "test_duplicate_class_checker",
+    srcs = ["test_duplicate_class_checker.py"],
+    deps = [
+        "prelude//android/tools:duplicate_class_checker_lib",
+    ],
+)
+
+prelude.python_test(
+    name = "test_merge_sequence",
+    srcs = ["test_merge_sequence.py"],
+    deps = [
+        "prelude//android/tools:merge_sequence_lib",
     ],
 )

@@ -28,6 +28,15 @@ JavaToolchainInfo = provider(
         "class_abi_generator": provider_field(typing.Any, default = None),
         "class_loader_bootstrapper": provider_field(typing.Any, default = None),
         "compile_and_package": provider_field(typing.Any, default = None),
+        # A `java_library` holding one marker annotation class that every library compile of this toolchain
+        # gets on its classpath, its source-only ABI classpath included, and never packages: annotation
+        # classes carry the marker, and a compile that reads them needs its class. The library must not
+        # have deps.
+        "compile_time_read_marker": provider_field(Dependency | None, default = None),
+        "compiler_class_to_source_map": provider_field(typing.Any, default = None),
+        # Tool that extracts the ProGuard consumer rules in the jars of source libraries, such as
+        # those annotation processors generate, so that ProGuard applies them. Unset: none.
+        "consumer_proguard_rules_extractor": provider_field(typing.Any, default = None),
         "cp_snapshot_generator": provider_field(typing.Any, default = None),
         "dep_files": provider_field(typing.Any, default = None),
         "fat_jar": provider_field(typing.Any, default = None),
@@ -49,13 +58,21 @@ JavaToolchainInfo = provider(
         "javac": provider_field(typing.Any, default = None),
         "javac_protocol": provider_field(typing.Any, default = None),
         "javacd": provider_field(typing.Any, default = None),
+        # Java AOT cache for one-shot javacd JVMs, trained with `javacd_launcher_runtime`.
+        "javacd_aot_cache": provider_field(typing.Any, default = None),
+        # Percent of targets whose javacd actions get `javacd_aot_cache`, split by target label hash. None: all.
+        "javacd_aot_cache_target_percent": provider_field(int | None, default = None),
+        "javacd_aot_mode": provider_field(str, default = "on"),
         "javacd_debug_port": provider_field(typing.Any, default = None),
         "javacd_debug_target": provider_field(typing.Any, default = None),
         "javacd_jvm_args": provider_field(typing.Any, default = None),
         "javacd_jvm_args_target": provider_field(typing.Any, default = None),
+        # A `JvmLauncherRuntimeInfo` to start one-shot javacd JVMs from instead of `java -jar <bootstrapper>`.
+        "javacd_launcher_runtime": provider_field(typing.Any, default = None),
         "javacd_main_class": provider_field(typing.Any, default = None),
         "javacd_remote_worker": provider_field(typing.Any, default = None),
         "javacd_worker": provider_field(typing.Any, default = None),
+        "jdk_modules_jar": provider_field(typing.Any, default = None),
         "jlink": provider_field(typing.Any, default = None),
         "jmod": provider_field(typing.Any, default = None),
         "jrt_fs_jar": provider_field(typing.Any, default = None),
@@ -114,6 +131,9 @@ PrebuiltJarToolchainInfo = provider(
     doc = "prebuilt_jar toolchain info",
     fields = {
         "class_abi_generator": provider_field(typing.Any, default = None),
+        # Tool that extracts the ProGuard consumer rules a jar ships (META-INF/proguard,
+        # META-INF/com.android.tools/proguard) so that release builds apply them. Unset: none.
+        "consumer_proguard_rules_extractor": provider_field(typing.Any, default = None),
         "cp_snapshot_generator": provider_field(typing.Any, default = None),
         "global_code_config": provider_field(typing.Any, default = None),
         "is_bootstrap_toolchain": provider_field(typing.Any, default = None),

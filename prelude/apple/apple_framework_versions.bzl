@@ -214,6 +214,12 @@ FRAMEWORK_INTRODUCED_VERSIONS = {
         "maccatalyst": (13, 0, 0),
         "macosx": (10, 11, 0),
     },
+    "CoreAI": {
+        "appletvos": (27, 0, 0),
+        "iphoneos": (27, 0, 0),
+        "macosx": (27, 0, 0),
+        "watchos": (27, 0, 0),
+    },
     "CoreAudio": {
         "appletvos": (9, 0, 0),
         "iphoneos": (2, 0, 0),
@@ -796,6 +802,12 @@ FRAMEWORK_INTRODUCED_VERSIONS = {
         "iphoneos": (15, 0, 0),
         "maccatalyst": (15, 0, 0),
         "macosx": (12, 0, 0),
+    },
+    "PaperKit": {
+        "iphoneos": (26, 0, 0),
+        "maccatalyst": (26, 0, 0),
+        "macosx": (26, 0, 0),
+        "visionos": (26, 0, 0),
     },
     "ParavirtualizedGraphics": {
         "maccatalyst": (14, 0, 0),

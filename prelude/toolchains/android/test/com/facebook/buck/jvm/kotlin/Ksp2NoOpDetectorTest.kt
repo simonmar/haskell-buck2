@@ -11,7 +11,6 @@
 package com.facebook.buck.jvm.kotlin
 
 import com.facebook.buck.jvm.kotlin.ksp.Ksp2NoOpDetector
-import com.facebook.kotlin.ksp.kspadapter.SymbolProcessorBase
 import com.google.devtools.ksp.processing.CodeGenerator
 import com.google.devtools.ksp.processing.Resolver
 import com.google.devtools.ksp.processing.SymbolProcessor
@@ -19,6 +18,7 @@ import com.google.devtools.ksp.processing.SymbolProcessorEnvironment
 import com.google.devtools.ksp.processing.SymbolProcessorProvider
 import com.google.devtools.ksp.symbol.KSAnnotated
 import java.io.File
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Test
@@ -46,7 +46,13 @@ class Ksp2NoOpDetectorTest {
   }
 
   private val codeGenerator = FakeCodeGenerator()
-  private val detector = Ksp2NoOpDetector()
+  private var now = 0L
+  private val detector = Ksp2NoOpDetector { now }
+
+  private fun advance(ms: Long) {
+    now += TimeUnit.MILLISECONDS.toNanos(ms)
+  }
+
   private val deferred = listOf<KSAnnotated>(mock())
 
   private inner class FakeProcessor(
@@ -59,14 +65,6 @@ class Ksp2NoOpDetectorTest {
     }
 
     override fun finish() = finishPaths.forEach(codeGenerator::generate)
-  }
-
-  /** Subclasses the stand-in declared under the adapter's real package name. */
-  private inner class AdapterProcessor : SymbolProcessorBase() {
-    override fun process(resolver: Resolver): List<KSAnnotated> {
-      codeGenerator.generate("adapter.kt")
-      return deferred
-    }
   }
 
   /**
@@ -88,8 +86,36 @@ class Ksp2NoOpDetectorTest {
         FakeProcessor(finishPaths = listOf("late.kt"))
   }
 
-  private inner class AdapterProvider : SymbolProcessorProvider {
-    override fun create(environment: SymbolProcessorEnvironment) = AdapterProcessor()
+  /** Writes the final-round placeholder, as a KSP-run protocol trigger does, besides its output. */
+  private inner class PlaceholderProvider(private val paths: List<String>) :
+      SymbolProcessorProvider {
+    override fun create(environment: SymbolProcessorEnvironment) =
+        FakeProcessor(paths + "/out/ksp/java/com/facebook/Dummy.java")
+  }
+
+  /** A trigger that writes only the placeholder. */
+  private inner class IdleTriggerProvider : SymbolProcessorProvider {
+    override fun create(environment: SymbolProcessorEnvironment) =
+        FakeProcessor(listOf("/out/ksp/java/com/facebook/Dummy.java"))
+  }
+
+  /** Takes the given time, on the fake clock, in `create`, in each `process` and in `finish`. */
+  private inner class TimedProvider(
+      private val createMs: Long,
+      private val processMs: Long,
+      private val finishMs: Long,
+  ) : SymbolProcessorProvider {
+    override fun create(environment: SymbolProcessorEnvironment): SymbolProcessor {
+      advance(createMs)
+      return object : SymbolProcessor {
+        override fun process(resolver: Resolver): List<KSAnnotated> {
+          advance(processMs)
+          return emptyList()
+        }
+
+        override fun finish() = advance(finishMs)
+      }
+    }
   }
 
   private fun wrap(vararg providers: SymbolProcessorProvider): List<SymbolProcessor> {
@@ -158,30 +184,65 @@ class Ksp2NoOpDetectorTest {
   }
 
   /**
-   * `SymbolProcessorBase` emits a placeholder exactly when a round generated nothing, so an
-   * adapter-wrapped processor could never be observed as idle. Excluded rather than counted
-   * wrongly.
+   * Protocol triggers write `com/facebook/Dummy.java` exactly when a round generated nothing, so
+   * counting it would hide the no-op this detector reports.
    */
   @Test
-  fun `adapter-wrapped processors are not counted at all`() {
-    val (native, adapter) = wrap(ProductiveProvider(listOf("a.kt")), AdapterProvider())
+  fun `the final-round placeholder is not counted`() {
+    val (productive, idle) = wrap(PlaceholderProvider(listOf("a.kt")), IdleTriggerProvider())
 
-    native.process(mock())
-    adapter.process(mock())
+    productive.process(mock())
+    idle.process(mock())
 
-    assertEquals(mapOf(ProductiveProvider::class.java.name to 1), detector.countsByProcessor)
+    assertEquals(1, countOf(PlaceholderProvider::class.java))
+    assertEquals(0, countOf(IdleTriggerProvider::class.java))
+  }
+
+  /** Only the exact placeholder path is skipped: a same-named file elsewhere is real output. */
+  @Test
+  fun `a Dummy file outside com facebook is counted`() {
+    val processor =
+        wrap(ProductiveProvider(listOf("/out/ksp/java/org/example/Dummy.java"))).single()
+
+    processor.process(mock())
+
+    assertEquals(1, countOf(ProductiveProvider::class.java))
   }
 
   /**
-   * Tripwire half of the adapter-FQN pin: the fixture must keep the real base class's name. The
-   * other half is `AdapterBaseClassFqnTest` in fbandroid, which pins the real class to this same
-   * literal; `Ksp2NoOpDetector` matches processors against it by name.
+   * KSP runs processors one at a time, so each call's wall time is the processor's own, and the
+   * step splits into the setup before the first `create`, the processors, and KSP's work around
+   * them.
    */
   @Test
-  fun `adapter fixture keeps the real base class name`() {
+  fun `each processor is credited with its own time and the step splits into phases`() {
+    detector.stepStarted()
+    advance(100)
+    val (timed, idle) =
+        wrap(TimedProvider(createMs = 5, processMs = 30, finishMs = 2), IdleProvider())
+    timed.process(mock())
+    idle.process(mock())
+    advance(10)
+    timed.process(mock())
+    timed.finish()
+    detector.stepFinished()
+
     assertEquals(
-        "com.facebook.kotlin.ksp.kspadapter.SymbolProcessorBase",
-        SymbolProcessorBase::class.java.name,
+        Ksp2NoOpDetector.ProcessorTime(createMs = 5, processMs = 60, finishMs = 2, rounds = 2),
+        detector.timesByProcessor.getValue(TimedProvider::class.java.name),
     )
+    assertEquals(
+        Ksp2NoOpDetector.ProcessorTime(createMs = 0, processMs = 0, finishMs = 0, rounds = 1),
+        detector.timesByProcessor.getValue(IdleProvider::class.java.name),
+    )
+    assertEquals(mapOf("setup" to 100L, "processors" to 67L, "other" to 10L), detector.phasesMs)
+  }
+
+  /** Phases need both step bounds; without them the split would be meaningless, so it is empty. */
+  @Test
+  fun `phases are empty when the step was not bracketed`() {
+    wrap(TimedProvider(createMs = 5, processMs = 0, finishMs = 0))
+
+    assertEquals(emptyMap<String, Long>(), detector.phasesMs)
   }
 }

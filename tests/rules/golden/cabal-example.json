@@ -1,7 +1,7 @@
 [
   {
     "buck.package": "root//cabal-example",
-    "buck.type": "prelude//rules.bzl:haskell_library",
+    "buck.type": "prelude//haskell/rules.bzl:haskell_library",
     "compile_granularity": "module",
     "compiler_flags": {
       "__type": "concat",
@@ -56,7 +56,7 @@
   },
   {
     "buck.package": "root//cabal-example",
-    "buck.type": "prelude//rules.bzl:haskell_binary",
+    "buck.type": "prelude//haskell/rules.bzl:haskell_binary",
     "compile_granularity": "module",
     "compiler_flags": {
       "__type": "concat",
@@ -132,7 +132,7 @@
   },
   {
     "buck.package": "root//cabal-example",
-    "buck.type": "prelude//rules.bzl:filegroup",
+    "buck.type": "prelude//core_rules.bzl:filegroup",
     "name": "cabal-example-extra-source-files",
     "srcs": ["root//cabal-example/data/greeting.txt"],
     "visibility": ["PUBLIC"],
@@ -140,7 +140,7 @@
   },
   {
     "buck.package": "root//cabal-example",
-    "buck.type": "prelude//rules.bzl:haskell_library",
+    "buck.type": "prelude//haskell/rules.bzl:haskell_library",
     "compile_granularity": "module",
     "compiler_flags": {
       "__type": "concat",
@@ -194,7 +194,7 @@
   {
     "args": ["cabal-example", "$(exe_target root//cabal-example:tests-bin)", "--quick"],
     "buck.package": "root//cabal-example",
-    "buck.type": "prelude//rules.bzl:sh_test",
+    "buck.type": "prelude//core_rules.bzl:sh_test",
     "env": {
       "LANG": "C.UTF-8"
     },
@@ -206,7 +206,7 @@
   },
   {
     "buck.package": "root//cabal-example",
-    "buck.type": "prelude//rules.bzl:haskell_binary",
+    "buck.type": "prelude//haskell/rules.bzl:haskell_binary",
     "build_tool_depends": ["root//cabal-example:cabal-example-exe"],
     "compile_granularity": "module",
     "compiler_flags": {

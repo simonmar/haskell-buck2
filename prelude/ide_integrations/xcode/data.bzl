@@ -23,6 +23,7 @@ XcodeDataInfoKeys = struct(
     CONTAINS_SWIFT_SOURCES = "contains_swift_sources",
     DEFAULT_TARGET_PLATFORM = "default_target_platform",
     DEPLOYMENT_VERSION = "deployment_version",
+    ENTITLEMENTS_IN_BINARY = "entitlements_in_binary",
     EXPORTED_HEADERS = "exported_headers",
     EXTRA_XCODE_FILES = "extra_xcode_files",
     HEADERS = "headers",
@@ -31,6 +32,7 @@ XcodeDataInfoKeys = struct(
     PROCESSED_INFO_PLIST = "processed_info_plist",
     INFO_PLIST_RELATIVE_PATH = "info_plist_relative_path",
     PRODUCT_NAME = "product_name",
+    RESOURCE_TARGETS = "resource_targets",
     RULE_TYPE = "rule_type",
     SDK = "sdk",
     SRCS = "srcs",
@@ -45,10 +47,11 @@ XcodeDataInfoKeys = struct(
     XCTOOLCHAIN_BUNDLE_ID = "xctoolchain_bundle_id",
     XCTOOLCHAIN_BUNDLE_TARGET = "xctoolchain_bundle_target",
     TEST_TARGET_REFS_IN_CURRENT_TARGET = "test_target_refs_in_current_target",
+    WATCH_APP_DEPENDENCIES = "watch_app_dependencies",
 )
 
 def generate_xcode_data(
-    ctx: AnalysisContext, rule_type: str, output: Artifact | None, populate_rule_specific_attributes_func: [typing.Callable, None] = None, **kwargs
+    ctx: AnalysisContext, rule_type: str, output: Artifact | None, populate_rule_specific_attributes_func: typing.Callable | None = None, **kwargs
 ) -> (list[DefaultInfo], XcodeDataInfo):
     data = {
         XcodeDataInfoKeys.RULE_TYPE: rule_type,

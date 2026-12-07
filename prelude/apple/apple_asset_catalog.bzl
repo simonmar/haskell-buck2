@@ -6,7 +6,6 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@prelude//apple:apple_toolchain_types.bzl", "AppleToolchainInfo")
 load(
     "@prelude//ide_integrations/xcode:data.bzl",
     "XCODE_DATA_SUB_TARGET",
@@ -18,8 +17,14 @@ load(
     ":apple_asset_catalog_compilation_options.bzl", "AppleAssetCatalogsCompilationOptions", "get_apple_asset_catalogs_compilation_options"
 )  # @unused Used as a type
 load(":apple_asset_catalog_types.bzl", "AppleAssetCatalogResult", "AppleAssetCatalogSpec", "StringWithSourceTarget")
-load(":apple_bundle_utility.bzl", "get_bundle_min_target_version", "get_bundle_resource_processing_options")
-load(":apple_sdk.bzl", "get_apple_sdk_name")
+load(
+    ":apple_bundle_utility.bzl",
+    "get_bundle_min_target_version",
+    "get_bundle_resource_processing_options",
+    "get_resources_execution_group",
+    "get_resources_sdk_name",
+    "get_resources_toolchain_info",
+)
 load(":apple_sdk_metadata.bzl", "get_apple_sdk_metadata_for_sdk_name")
 load(":resource_groups.bzl", "create_resource_graph")
 
@@ -63,6 +68,7 @@ def compile_apple_asset_catalog(ctx: AnalysisContext, specs: list[AppleAssetCata
         prefer_local = processing_options.prefer_local,
         prefer_remote = processing_options.prefer_remote,
         allow_cache_upload = processing_options.allow_cache_upload,
+        exec_group = get_resources_execution_group(ctx),
         category = "apple_asset_catalog",
     )
     return AppleAssetCatalogResult(compiled_catalog = catalog, catalog_plist = plist)
@@ -89,14 +95,16 @@ def _get_at_most_one_attribute(ctx: AnalysisContext, xs: list[typing.Any], attr_
 def _get_target(ctx: AnalysisContext) -> str:
     return ctx.label.package + ":" + ctx.label.name
 
-def _get_actool_command(
+def get_actool_flags(ctx: AnalysisContext, specs: list[AppleAssetCatalogSpec]) -> list[typing.Any]:
+    """Returns the flags `compile_apple_asset_catalog` passes to actool for `specs`."""
+    return _actool_flags(ctx, _merge_asset_catalog_specs(ctx, specs), get_apple_asset_catalogs_compilation_options(ctx))
+
+def _actool_flags(
     ctx: AnalysisContext,
     info: AppleAssetCatalogSpec,
-    catalog_output: OutputArtifact,
-    plist_output: OutputArtifact,
     compilation_options: AppleAssetCatalogsCompilationOptions,
-) -> cmd_args:
-    external_name = get_apple_sdk_name(ctx)
+) -> list[typing.Any]:
+    external_name = get_resources_sdk_name(ctx)
     sdk_metadata = get_apple_sdk_metadata_for_sdk_name(external_name)
     target_device = sdk_metadata.target_device_flags
 
@@ -104,20 +112,13 @@ def _get_actool_command(
     if not actool_platform:
         actool_platform = external_name
 
-    actool = ctx.attrs._apple_toolchain[AppleToolchainInfo].actool
-    actool_command = cmd_args(
-        [
-            actool,
-            "--platform",
-            actool_platform,
-            "--minimum-deployment-target",
-            get_bundle_min_target_version(ctx, ctx.attrs.binary),
-            "--compile",
-            '"$TMPDIR"',
-            "--output-partial-info-plist",
-            plist_output,
-        ]
-        + target_device
+    return [
+        "--platform",
+        actool_platform,
+        "--minimum-deployment-target",
+        get_bundle_min_target_version(ctx, ctx.attrs.binary),
+    ] + (
+        target_device
         + (["--app-icon", info.app_icon.value] if info.app_icon else [])
         + (["--launch-image", info.launch_image.value] if info.launch_image else [])
         + (["--notices"] if compilation_options.enable_notices else [])
@@ -127,6 +128,26 @@ def _get_actool_command(
         + ["--optimization", compilation_options.optimization]
         + ["--output-format", compilation_options.output_format]
         + compilation_options.extra_flags
+    )
+
+def _get_actool_command(
+    ctx: AnalysisContext,
+    info: AppleAssetCatalogSpec,
+    catalog_output: OutputArtifact,
+    plist_output: OutputArtifact,
+    compilation_options: AppleAssetCatalogsCompilationOptions,
+) -> cmd_args:
+    flags = _actool_flags(ctx, info, compilation_options)
+    actool = get_resources_toolchain_info(ctx).actool
+    actool_command = cmd_args(
+        [actool]
+        + flags
+        + [
+            "--compile",
+            '"$TMPDIR"',
+            "--output-partial-info-plist",
+            plist_output,
+        ]
         + info.dirs
     )
 
@@ -140,10 +161,11 @@ def _get_actool_command(
             cmd_args('export TMPDIR="$(mktemp -d)"'),
             cmd_args('cd "$TMPDIR"'),
             cmd_args(actool_command, absolute_prefix = "$ACTOOL_INPUT_ROOT/", delimiter = " "),
-            cmd_args(catalog_output, format = 'mkdir -p {} && cp -r "$TMPDIR"/ {}', absolute_prefix = "$ACTOOL_INPUT_ROOT/"),
+            cmd_args(catalog_output, format = 'mkdir -p {} && cp -R "$TMPDIR"/. {}', absolute_prefix = "$ACTOOL_INPUT_ROOT/"),
         ],
         allow_args = True,
         has_content_based_path = False,
+        exec_group = get_resources_execution_group(ctx),
     )
     command = cmd_args(["/bin/sh", wrapper_script], hidden = [actool_command, catalog_output])
     return command

@@ -17,6 +17,8 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -54,16 +56,42 @@ class AndroidDeviceImplTest {
     apkFile.writeText("test apk contents")
   }
 
-  /** Stubs the post-install verification so the on-device apk matches [apkFile]. */
-  private fun stubInstallVerified() {
-    whenever(mockAdbUtils.executeAdbShellCommand("pm path $packageName", serialNumber))
-        .thenReturn("package:$onDeviceApkPath")
-    whenever(mockAdbUtils.executeAdbShellCommand("sha256sum $onDeviceApkPath", serialNumber))
-        .thenReturn("${sha256Hex(apkFile)}  $onDeviceApkPath")
+  /** Stubs the one-call read of the installed apk's path and manifest digest. */
+  private fun stubInstalledApk(vararg outputs: String) {
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            argThat { startsWith(installedApkQueryPrefix) },
+            eq(serialNumber),
+            eq(true),
+        ),
+    )
+        .thenReturn(outputs.first(), *outputs.drop(1).toTypedArray())
   }
 
-  private fun sha256Hex(file: File): String =
-      MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") {
+  private val installedApkQueryPrefix = "for l in \$(pm path $packageName);"
+
+  /** Stubs the post-install verification so the on-device apk matches [apkFile]. */
+  private fun stubInstallVerified(sdk: String = "34") {
+    stubInstalledApk("path:$onDeviceApkPath")
+    whenever(mockAdbUtils.executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber))
+        .thenReturn("${md5Hex(apkFile)}  $onDeviceApkPath")
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            "dumpsys package queries $packageName",
+            serialNumber,
+        ),
+    )
+        .thenReturn(
+            if (sdk in listOf("30", "31", "32")) {
+              "Queries:\n  system apps queryable: false\n  forceQueryable:\n    $packageName\n  queries via package name:\n"
+            } else {
+              "Queries:\n  queries via forceQueryable:\n    forceQueryable:\n      $packageName\n  queries via package name:\n"
+            },
+        )
+  }
+
+  private fun md5Hex(file: File): String =
+      MessageDigest.getInstance("MD5").digest(file.readBytes()).joinToString("") {
         "%02x".format(it.toInt() and 0xFF)
       }
 
@@ -112,6 +140,456 @@ class AndroidDeviceImplTest {
   }
 
   @Test
+  fun testForceQueryableOnApi30() {
+    assertForceQueryableInstall("30", " --force-queryable")
+  }
+
+  @Test
+  fun testForceQueryableOnApi34() {
+    assertForceQueryableInstall("34", " --force-queryable")
+  }
+
+  @Test
+  fun testForceQueryableOmittedOnApi29() {
+    assertForceQueryableInstall("29", "")
+  }
+
+  private fun assertForceQueryableInstall(sdk: String, queryableArg: String) {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn(sdk)
+    val command = "install -r -d$queryableArg --fastdeploy ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(any(), eq(serialNumber), any())).thenReturn("Success")
+    whenever(mockAdbUtils.executeAdbCommand(command, serialNumber)).thenReturn("Success")
+    stubInstallVerified(sdk)
+
+    assertTrue(
+        androidDevice.installApkOnDevice(
+            apkFile,
+            false,
+            false,
+            false,
+            false,
+            null,
+            true,
+            packageName,
+            true,
+        ),
+    )
+
+    verify(mockAdbUtils).executeAdbCommand(command, serialNumber)
+  }
+
+  @Test
+  fun testForceQueryableWithStagedInstallAndUser() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    val command = "install -r -d --force-queryable --staged --user 10 ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(command, serialNumber)).thenReturn("Success")
+
+    assertTrue(
+        androidDevice.installApkOnDevice(
+            apkFile,
+            false,
+            false,
+            false,
+            true,
+            "10",
+            true,
+            packageName,
+            true,
+        ),
+    )
+
+    verify(mockAdbUtils).executeAdbCommand(command, serialNumber)
+  }
+
+  @Test
+  fun testForceQueryableRetainedOnSignatureMismatchRetry() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    val command = "install -r -d --force-queryable ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(command, serialNumber))
+        .thenReturn(
+            "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package $packageName " +
+                "signatures do not match newer version]",
+        )
+        .thenReturn("Success")
+    stubInstallVerified()
+
+    assertTrue(
+        androidDevice.installApkOnDevice(
+            apkFile,
+            false,
+            false,
+            false,
+            false,
+            null,
+            false,
+            packageName,
+            true,
+        ),
+    )
+
+    verify(mockAdbUtils, times(2)).executeAdbCommand(command, serialNumber)
+    verify(mockAdbUtils).executeAdbCommand("uninstall $packageName", serialNumber)
+  }
+
+  @Test
+  fun testForceQueryableFailsBeforeInstallingWhenSdkIsUnknown() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("invalid")
+    try {
+      androidDevice.installApkOnDevice(
+          apkFile,
+          false,
+          false,
+          false,
+          false,
+          null,
+          true,
+          packageName,
+          true,
+      )
+      fail("Expected unknown SDK to fail an explicit force-queryable install")
+    } catch (e: AndroidInstallException) {
+      assertTrue(e.message!!.contains("Unable to determine SDK version for --force-queryable"))
+    }
+    verify(mockAdbUtils, never()).executeAdbCommand(any(), eq(serialNumber), any())
+  }
+
+  @Test
+  fun testForceQueryableFallsBackWhenFastdeployLeavesOnlyTheMatchingApk() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    val fast = "install -r -d --force-queryable --fastdeploy ${apkFile.absolutePath}"
+    val plain = "install -r -d --force-queryable ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(fast, serialNumber))
+        .thenReturn("PM Create Session Failed")
+    whenever(mockAdbUtils.executeAdbCommand(plain, serialNumber)).thenReturn("Success")
+    stubInstallVerified()
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            "dumpsys package queries $packageName",
+            serialNumber,
+        ),
+    )
+        .thenReturn("Queries:\n  queries via forceQueryable:\n  queries via package name:\n")
+        .thenReturn(
+            "Queries:\n  queries via forceQueryable:\n    forceQueryable:\n      $packageName\n  queries via package name:\n",
+        )
+
+    assertTrue(
+        androidDevice.installApkOnDevice(
+            apkFile,
+            false,
+            false,
+            false,
+            false,
+            null,
+            true,
+            packageName,
+            true,
+        ),
+    )
+
+    verify(mockAdbUtils).executeAdbCommand(fast, serialNumber)
+    verify(mockAdbUtils).executeAdbCommand(plain, serialNumber)
+    verify(mockAdbUtils, times(2))
+        .executeAdbShellCommand("dumpsys package queries $packageName", serialNumber)
+  }
+
+  @Test
+  fun testForceQueryableFallsBackWhenFastdeployVisibilityIsUnreadable() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    val fast = "install -r -d --force-queryable --fastdeploy ${apkFile.absolutePath}"
+    val plain = "install -r -d --force-queryable ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(fast, serialNumber)).thenReturn("Success")
+    whenever(mockAdbUtils.executeAdbCommand(plain, serialNumber)).thenReturn("Success")
+    stubInstallVerified()
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            "dumpsys package queries $packageName",
+            serialNumber,
+        ),
+    )
+        .thenReturn("Permission Denial")
+        .thenReturn(
+            "Queries:\n  queries via forceQueryable:\n    forceQueryable:\n      $packageName\n  queries via package name:\n",
+        )
+
+    assertTrue(
+        androidDevice.installApkOnDevice(
+            apkFile,
+            false,
+            false,
+            false,
+            false,
+            null,
+            true,
+            packageName,
+            true,
+        ),
+    )
+
+    verify(mockAdbUtils).executeAdbCommand(fast, serialNumber)
+    verify(mockAdbUtils).executeAdbCommand(plain, serialNumber)
+  }
+
+  @Test
+  fun testForceQueryableFailsIfPlainInstallDoesNotApplyVisibility() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    val plain = "install -r -d --force-queryable ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(plain, serialNumber)).thenReturn("Success")
+    stubInstallVerified()
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            "dumpsys package queries $packageName",
+            serialNumber,
+        ),
+    )
+        .thenReturn("Queries:\n  queries via forceQueryable:\n  queries via package name:\n")
+
+    try {
+      androidDevice.installApkOnDevice(
+          apkFile,
+          false,
+          false,
+          false,
+          false,
+          null,
+          false,
+          packageName,
+          true,
+      )
+      fail("Expected missing queryability to fail")
+    } catch (e: AndroidInstallException) {
+      assertTrue(e.message!!.contains("did not make $packageName queryable"))
+    }
+  }
+
+  @Test
+  fun testForceQueryableFailsIfVisibilityCannotBeVerified() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    val plain = "install -r -d --force-queryable ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(plain, serialNumber)).thenReturn("Success")
+    stubInstallVerified()
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            "dumpsys package queries $packageName",
+            serialNumber,
+        ),
+    )
+        .thenReturn("Permission Denial")
+
+    try {
+      androidDevice.installApkOnDevice(
+          apkFile,
+          false,
+          false,
+          false,
+          false,
+          null,
+          false,
+          packageName,
+          true,
+      )
+      fail("Expected unreadable queryability to fail")
+    } catch (e: AndroidInstallException) {
+      assertTrue(e.message!!.contains("Could not verify package queryability"))
+    }
+  }
+
+  @Test
+  fun testPackageQueryableUsesTheEffectiveSet() {
+    stubQueryableOutput("    $packageName\n")
+    assertTrue(androidDevice.isPackageQueryable(packageName))
+  }
+
+  @Test
+  fun testApi30LegacyQueryDumpFindsQueryablePackage() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("30")
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            "dumpsys package queries $packageName",
+            serialNumber,
+        ),
+    )
+        .thenReturn(
+            "Queries:\n  system apps queryable: false\n  forceQueryable:\n    $packageName\n  queries via package name:\n",
+        )
+    assertTrue(androidDevice.isPackageQueryable(packageName))
+  }
+
+  @Test
+  fun testApi30LegacyEmptyQuerySetNeedsAnOverride() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("30")
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            "dumpsys package queries $packageName",
+            serialNumber,
+        ),
+    )
+        .thenReturn("Queries:\n  system apps queryable: false\n  queries via package name:\n")
+    assertFalse(androidDevice.isPackageQueryable(packageName))
+  }
+
+  @Test
+  fun testPackageQueryableRecognizesSharedUidMembers() {
+    stubQueryableOutput("    [com.other.app,$packageName]\n")
+    assertTrue(androidDevice.isPackageQueryable(packageName))
+  }
+
+  @Test
+  fun testPackageQueryableDoesNotMatchPackagePrefixes() {
+    stubQueryableOutput("    $packageName.extra\n")
+    assertFalse(androidDevice.isPackageQueryable(packageName))
+  }
+
+  @Test
+  fun testPackageQueryableDoesNotMatchAnotherQueriesSection() {
+    stubQueryableOutput("", "    com.other.app:\n      $packageName\n")
+    assertFalse(androidDevice.isPackageQueryable(packageName))
+  }
+
+  @Test
+  fun testEmptyForceQueryableSetIsNotQueryable() {
+    stubQueryableOutput("")
+    assertFalse(androidDevice.isPackageQueryable(packageName))
+  }
+
+  @Test
+  fun testPackageQueryabilityIsNotCachedAcrossInstalls() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            "dumpsys package queries $packageName",
+            serialNumber,
+        ),
+    )
+        .thenReturn("Queries:\n  queries via forceQueryable:\n  queries via package name:\n")
+        .thenReturn(
+            "Queries:\n  queries via forceQueryable:\n    forceQueryable:\n      $packageName\n  queries via package name:\n",
+        )
+    assertFalse(androidDevice.isPackageQueryable(packageName))
+    assertTrue(androidDevice.isPackageQueryable(packageName))
+  }
+
+  @Test
+  fun testApi29DoesNotNeedQueryableMetadata() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("29")
+    assertTrue(androidDevice.isPackageQueryable(packageName))
+    verify(mockAdbUtils, never())
+        .executeAdbShellCommand(argThat { startsWith("dumpsys") }, eq(serialNumber), any())
+  }
+
+  @Test
+  fun testDisabledPackageFilteringIsQueryable() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            "dumpsys package queries $packageName",
+            serialNumber,
+        ),
+    )
+        .thenReturn("Queries:\n  DISABLED\n")
+    assertTrue(androidDevice.isPackageQueryable(packageName))
+  }
+
+  @Test
+  fun testMalformedQueryableOutputIsNotSuccessfulVisibility() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    for (output in
+        listOf(
+            "",
+            "Permission Denial",
+            "queries via forceQueryable:\n    $packageName\n  queries via package name:\n",
+            "Queries:\n  queries via forceQueryable:\n    $packageName",
+        )) {
+      whenever(
+          mockAdbUtils.executeAdbShellCommand(
+              "dumpsys package queries $packageName",
+              serialNumber,
+          ),
+      )
+          .thenReturn(output)
+      try {
+        androidDevice.isPackageQueryable(packageName)
+        fail("Expected malformed queryability output to fail")
+      } catch (e: AdbCommandFailedException) {
+        assertTrue(e.message!!.contains("Could not read the forceQueryable set"))
+      }
+    }
+  }
+
+  @Test
+  fun testQueryableTransportFailureIsPropagated() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    doAnswer { throw AdbCommandFailedException("transport failed") }
+        .whenever(mockAdbUtils)
+        .executeAdbShellCommand("dumpsys package queries $packageName", serialNumber)
+    try {
+      androidDevice.isPackageQueryable(packageName)
+      fail("Expected transport failure")
+    } catch (e: AdbCommandFailedException) {
+      assertEquals("transport failed", e.message)
+    }
+  }
+
+  @Test
+  fun testQueryablePackageNameRejectsShellCharacters() {
+    try {
+      androidDevice.isPackageQueryable("com.test.app; touch /tmp/invalid")
+      fail("Expected invalid package name")
+    } catch (e: IllegalArgumentException) {
+      assertTrue(e.message!!.contains("Invalid package name"))
+    }
+    verify(mockAdbUtils, never()).executeAdbShellCommand(any(), eq(serialNumber), any())
+  }
+
+  private fun stubQueryableOutput(forceQueryableRows: String, packageQueries: String = "") {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    whenever(
+        mockAdbUtils.executeAdbShellCommand(
+            "dumpsys package queries $packageName",
+            serialNumber,
+        ),
+    )
+        .thenReturn(
+            "Queries:\n  queries via forceQueryable:\n    forceQueryable:\n$forceQueryableRows  queries via package name:\n$packageQueries",
+        )
+  }
+
+  @Test
+  fun testDefaultApi34InstallStillUsesFastDeployWithoutForceQueryable() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("34")
+    val command = "install -r -d --fastdeploy ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(command, serialNumber)).thenReturn("Success")
+    stubInstallVerified()
+
+    assertTrue(androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName))
+
+    verify(mockAdbUtils).executeAdbCommand(command, serialNumber)
+    verify(mockAdbUtils, never())
+        .executeAdbCommand(
+            argThat { contains("--force-queryable") },
+            eq(serialNumber),
+            any(),
+        )
+  }
+
+  @Test
   fun testInstallApexOnDeviceWithRestart() {
     val apexFile = mock<File>()
     whenever(apexFile.absolutePath).thenReturn("/path/to/test.apex")
@@ -134,6 +612,13 @@ class AndroidDeviceImplTest {
     )
         .thenReturn("Android\nDownload\nPictures")
 
+    whenever(
+        mockAdbUtils.executeAdbCommand(
+            "install --apex --force-non-staged /path/to/test.apex",
+            serialNumber,
+        ),
+    )
+        .thenReturn("Success")
     val result = androidDevice.installApexOnDevice(apexFile, false, true, true, true)
 
     verify(mockAdbUtils)
@@ -161,6 +646,13 @@ class AndroidDeviceImplTest {
     whenever(apexFile.name).thenReturn("test.apex")
     whenever(apexFile.length()).thenReturn(1024L)
 
+    whenever(
+        mockAdbUtils.executeAdbCommand(
+            "install --apex --force-non-staged /path/to/test.apex",
+            serialNumber,
+        ),
+    )
+        .thenReturn("Success")
     val result = androidDevice.installApexOnDevice(apexFile, false, true, true, false)
 
     verify(mockAdbUtils)
@@ -189,6 +681,13 @@ class AndroidDeviceImplTest {
     whenever(apexFile.name).thenReturn("test.apex")
     whenever(apexFile.length()).thenReturn(1024L)
 
+    whenever(
+        mockAdbUtils.executeAdbCommand(
+            "install --apex --force-non-staged /path/to/test.apex",
+            serialNumber,
+        ),
+    )
+        .thenReturn("Success")
     val result = androidDevice.installApexOnDevice(apexFile, false, false, true, false)
 
     verify(mockAdbUtils)
@@ -211,15 +710,185 @@ class AndroidDeviceImplTest {
     verify(mockAdbUtils).executeAdbShellCommand("am force-stop com.test.app", serialNumber)
   }
 
+  private val debugAppQuery = "settings get global debug_app"
+  private val waitForDebuggerQuery = "settings get global wait_for_debugger"
+  private val setDebugApp = "am set-debug-app --persistent com.test.app "
+
+  private fun stubDebugAppSettings(debugApp: String, waitForDebugger: String) {
+    whenever(mockAdbUtils.getAmSetDebugAppCommand("com.test.app")).thenReturn(setDebugApp)
+    whenever(mockAdbUtils.executeAdbShellCommand(debugAppQuery, serialNumber)).thenReturn(debugApp)
+    whenever(mockAdbUtils.executeAdbShellCommand(waitForDebuggerQuery, serialNumber))
+        .thenReturn(waitForDebugger)
+  }
+
   @Test
-  fun testGetPackageInfo() {
-    whenever(mockAdbUtils.executeAdbShellCommand("pm path com.test.app", serialNumber))
-        .thenReturn("package:/data/app/com.test.app-1/base.apk")
+  fun testSetDebugAppSkippedWhenAlreadyTheDebugApp() {
+    stubDebugAppSettings("com.test.app\n", "0\n")
 
-    val result = androidDevice.getPackageInfo("com.test.app")
+    androidDevice.setDebugAppPackageName("com.test.app")
 
-    assertTrue(result.isPresent)
-    assertEquals("/data/app/com.test.app-1/base.apk", result.get().apkPath)
+    verify(mockAdbUtils, never()).executeAdbShellCommand(setDebugApp, serialNumber)
+  }
+
+  @Test
+  fun testSetDebugAppRunsWhenTheSettingOutputIsUnexpected() {
+    stubDebugAppSettings("\ncom.test.app\n0\n", "0\n")
+
+    androidDevice.setDebugAppPackageName("com.test.app")
+
+    verify(mockAdbUtils).executeAdbShellCommand(setDebugApp, serialNumber)
+  }
+
+  @Test
+  fun testSetDebugAppRunsWhenAnotherAppIsTheDebugApp() {
+    stubDebugAppSettings("com.other.app\n", "0\n")
+
+    androidDevice.setDebugAppPackageName("com.test.app")
+
+    verify(mockAdbUtils).executeAdbShellCommand(setDebugApp, serialNumber)
+    verify(mockAdbUtils, never()).executeAdbShellCommand(waitForDebuggerQuery, serialNumber)
+  }
+
+  @Test
+  fun testSetDebugAppRunsWhenWaitingForADebugger() {
+    stubDebugAppSettings("com.test.app\n", "1\n")
+
+    androidDevice.setDebugAppPackageName("com.test.app")
+
+    verify(mockAdbUtils).executeAdbShellCommand(setDebugApp, serialNumber)
+  }
+
+  @Test
+  fun testSetDebugAppRunsWhenTheSettingsCannotBeRead() {
+    stubDebugAppSettings("", "")
+    doAnswer { throw AdbCommandFailedException("settings: not found") }
+        .whenever(mockAdbUtils)
+        .executeAdbShellCommand(debugAppQuery, serialNumber)
+
+    androidDevice.setDebugAppPackageName("com.test.app")
+
+    verify(mockAdbUtils).executeAdbShellCommand(setDebugApp, serialNumber)
+  }
+
+  @Test
+  fun testCompareInstalledApkReportsAnAbsentPackage() {
+    stubInstalledApk("path:")
+
+    assertEquals(
+        AndroidDevice.InstalledApk.ABSENT,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+  }
+
+  /** Without the `path:` line the shell never ran: a read failure, not an absent package. */
+  @Test
+  fun testCompareInstalledApkFailsWhenTheReadDidNotRun() {
+    stubInstalledApk("")
+
+    try {
+      androidDevice.compareInstalledApk(packageName, apkFile)
+      fail("Expected AdbCommandFailedException")
+    } catch (e: AdbCommandFailedException) {
+      assertTrue(e.message!!.contains(packageName))
+    }
+  }
+
+  @Test
+  fun testCompareInstalledApkFallsBackToContentHashWhenTheLocalApkHasNoSignatureFile() {
+    stubInstallVerified()
+    stubInstalledApk("path:$onDeviceApkPath\nSHA-256-Digest-Manifest: aGFzaA==")
+
+    assertEquals(
+        AndroidDevice.InstalledApk.SAME,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+  }
+
+  @Test
+  fun testCompareInstalledApkFallsBackToContentHashWithoutUnzip() {
+    stubInstalledApk("path:$onDeviceApkPath\n/system/bin/sh: unzip: not found")
+    whenever(mockAdbUtils.executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber))
+        .thenReturn("${"0".repeat(32)}  $onDeviceApkPath")
+
+    assertEquals(
+        AndroidDevice.InstalledApk.DIFFERENT,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+  }
+
+  /**
+   * Replaces [apkFile] with a zip whose v1 signature file names [digest] as its manifest digest.
+   */
+  private fun writeApkWithManifestDigest(digest: String) =
+      writeApkWithSignatureFile("Signature-Version: 1.0\nSHA-256-Digest-Manifest: $digest\n")
+
+  /** Replaces [apkFile] with a zip whose v1 signature file is [contents]. */
+  private fun writeApkWithSignatureFile(contents: String) {
+    ZipOutputStream(apkFile.outputStream()).use {
+      it.putNextEntry(ZipEntry("META-INF/CERT.SF"))
+      it.write(contents.toByteArray())
+      it.closeEntry()
+    }
+  }
+
+  @Test
+  fun testCompareInstalledApkReadsThePathAndDigestInOneCall() {
+    writeApkWithManifestDigest("bG9jYWw=")
+    stubInstalledApk("path:$onDeviceApkPath\nSHA-256-Digest-Manifest: bG9jYWw=")
+
+    assertEquals(
+        AndroidDevice.InstalledApk.SAME,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+    verify(mockAdbUtils, times(1))
+        .executeAdbShellCommand(argThat { startsWith(installedApkQueryPrefix) }, any(), any())
+    verify(mockAdbUtils, never()).executeAdbShellCommand(eq("pm path $packageName"), any(), any())
+    verify(mockAdbUtils, never())
+        .executeAdbShellCommand(argThat { startsWith("md5sum") }, any(), any())
+  }
+
+  @Test
+  fun testCompareInstalledApkReportsADifferentManifestDigest() {
+    writeApkWithManifestDigest("bG9jYWw=")
+    stubInstalledApk("path:$onDeviceApkPath\nSHA-256-Digest-Manifest: b2xk")
+
+    assertEquals(
+        AndroidDevice.InstalledApk.DIFFERENT,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+    verify(mockAdbUtils, never())
+        .executeAdbShellCommand(argThat { startsWith("md5sum") }, any(), any())
+  }
+
+  @Test
+  fun testInstallIsVerifiedByManifestDigestWithoutReadingTheApkBack() {
+    writeApkWithManifestDigest("bG9jYWw=")
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("28")
+    whenever(mockAdbUtils.executeAdbCommand("install -r -d ${apkFile.absolutePath}", serialNumber))
+        .thenReturn("Success")
+    stubInstalledApk("path:$onDeviceApkPath\nSHA-256-Digest-Manifest: bG9jYWw=")
+
+    assertTrue(androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName))
+    verify(mockAdbUtils, never())
+        .executeAdbShellCommand(argThat { startsWith("md5sum") }, any(), any())
+  }
+
+  @Test
+  fun testInstallFailsWhenTheInstalledManifestDigestDiffers() {
+    writeApkWithManifestDigest("bG9jYWw=")
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
+        .thenReturn("28")
+    whenever(mockAdbUtils.executeAdbCommand("install -r -d ${apkFile.absolutePath}", serialNumber))
+        .thenReturn("Success")
+    stubInstalledApk("path:$onDeviceApkPath\nSHA-256-Digest-Manifest: b2xk")
+
+    try {
+      androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName)
+      fail("Expected AndroidInstallException")
+    } catch (e: AndroidInstallException) {
+      assertEquals(setOf(AndroidInstallErrorTag.INSTALLED_APK_MISMATCH), e.installError.tags)
+    }
   }
 
   @Test
@@ -229,27 +898,132 @@ class AndroidDeviceImplTest {
     verify(mockAdbUtils).executeAdbCommand("uninstall com.test.app", serialNumber)
   }
 
+  /** The first digest counts, on the device as in `ContentDigests.getJarManifestDigest`. */
   @Test
-  fun testGetApkManifestDigest() {
-    val packagePath = "/data/app/com.test.app-1/base.apk"
+  fun testCompareInstalledApkUsesTheFirstManifestDigest() {
+    writeApkWithSignatureFile(
+        "Signature-Version: 1.0\nSHA1-Digest-Manifest: abcd1234=\n" +
+            "SHA-256-Digest-Manifest: efgh5678+/==\n",
+    )
+    stubInstalledApk(
+        "path:$onDeviceApkPath\nSHA1-Digest-Manifest: abcd1234=\n" +
+            "SHA-256-Digest-Manifest: efgh5678+/==",
+    )
+
+    assertEquals(
+        AndroidDevice.InstalledApk.SAME,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+  }
+
+  /**
+   * Answers the one-call read by running the exact command the device gets under `sh`, after
+   * [functions], which stand in for the device's `pm` and `unzip`. Stderr goes into the output, as
+   * adb puts it there on devices without the shell protocol.
+   */
+  private fun runInstalledApkQueryWith(functions: String) {
     whenever(
         mockAdbUtils.executeAdbShellCommand(
-            "unzip -l $packagePath | grep -E -o 'META-INF/[A-Z]+\\.SF'",
-            serialNumber,
+            argThat { startsWith(installedApkQueryPrefix) },
+            eq(serialNumber),
+            eq(true),
         ),
     )
-        .thenReturn("META-INF/CERT.SF")
-    whenever(
-        mockAdbUtils.executeAdbShellCommand(
-            "unzip -p $packagePath META-INF/CERT.SF | grep -E 'SHA1-Digest-Manifest:|SHA-256-Digest-Manifest:'",
-            serialNumber,
-        ),
+        .thenAnswer { invocation ->
+          val command = invocation.getArgument<String>(0)
+          val process =
+              ProcessBuilder("sh", "-c", "$functions\n$command").redirectErrorStream(true).start()
+          val output = process.inputStream.bufferedReader().readText()
+          process.waitFor()
+          output
+        }
+  }
+
+  /** `pm path` for an installed package, base apk first, then any [splits]. */
+  private fun pmListing(vararg splits: String): String =
+      "pm() { printf '%s\\n' package:$onDeviceApkPath ${splits.joinToString(" ") { "package:$it" }}; }"
+
+  /**
+   * `unzip` that knows one apk, [onDeviceApkPath], whose v1 signature file is [signatureFile]. Any
+   * other apk is not found.
+   */
+  private fun unzipWithSignatureFile(signatureFile: String): String =
+      """
+      unzip() {
+        if [ "${'$'}2" != $onDeviceApkPath ]; then echo "unzip: cannot find ${'$'}2" >&2; return 9; fi
+        case "${'$'}1" in
+          -l) printf '  Length  Name\n      120  META-INF/MANIFEST.MF\n      230  META-INF/CERT.SF\n' ;;
+          -p) [ "${'$'}3" = META-INF/CERT.SF ] && printf '$signatureFile' ;;
+        esac
+      }
+      """
+          .trimIndent()
+
+  @Test
+  fun testInstalledApkQueryPicksTheBaseApkOfASplitInstall() {
+    writeApkWithManifestDigest("bG9jYWw=")
+    runInstalledApkQueryWith(
+        pmListing("/data/app/com.test.app-1/split_config.x86_64.apk") +
+            "\n" +
+            unzipWithSignatureFile("Signature-Version: 1.0\\nSHA-256-Digest-Manifest: bG9jYWw=\\n"),
     )
-        .thenReturn("SHA1-Digest-Manifest: abcdef1234567890")
 
-    val result = androidDevice.getApkManifestDigest(packagePath)
+    assertEquals(
+        AndroidDevice.InstalledApk.SAME,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+    verify(mockAdbUtils, never())
+        .executeAdbShellCommand(argThat { startsWith("md5sum") }, any(), any())
+  }
 
-    assertEquals("abcdef1234567890", result)
+  @Test
+  fun testInstalledApkQueryReportsAnAbsentPackage() {
+    // `pm path` prints no `package:` line for a package that is not installed.
+    runInstalledApkQueryWith("pm() { echo 'Error: package not found' >&2; return 1; }")
+
+    assertEquals(
+        AndroidDevice.InstalledApk.ABSENT,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+  }
+
+  /** API 27 and below ship no `unzip`: the digest is missing, and the comparison falls back. */
+  @Test
+  fun testInstalledApkQueryWithoutUnzipFallsBackToTheContentHash() {
+    runInstalledApkQueryWith(
+        pmListing() + "\nunzip() { echo '/system/bin/sh: unzip: not found' >&2; return 127; }",
+    )
+    whenever(mockAdbUtils.executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber))
+        .thenReturn("${md5Hex(apkFile)}  $onDeviceApkPath")
+
+    assertEquals(
+        AndroidDevice.InstalledApk.SAME,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+    verify(mockAdbUtils).executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber)
+  }
+
+  @Test
+  fun testInstalledApkQueryTakesTheFirstDigest() {
+    writeApkWithSignatureFile(
+        "Signature-Version: 1.0\nSHA1-Digest-Manifest: abcd1234=\n" +
+            "SHA-256-Digest-Manifest: efgh5678+/==\n",
+    )
+    runInstalledApkQueryWith(
+        pmListing() +
+            "\n" +
+            unzipWithSignatureFile(
+                "Signature-Version: 1.0\\nSHA1-Digest-Manifest: abcd1234=\\n" +
+                    "SHA-256-Digest-Manifest: efgh5678+/==\\n",
+            ),
+    )
+
+    assertEquals(
+        AndroidDevice.InstalledApk.SAME,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+    verify(mockAdbUtils, never())
+        .executeAdbShellCommand(argThat { startsWith("md5sum") }, any(), any())
   }
 
   @Test
@@ -315,34 +1089,63 @@ class AndroidDeviceImplTest {
   }
 
   @Test
+  fun testGetDeviceAbisTrimsTheAbiList() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.product.cpu.abilist", serialNumber))
+        .thenReturn("arm64-v8a, armeabi-v7a, armeabi")
+
+    assertEquals(listOf("arm64-v8a", "armeabi-v7a", "armeabi"), androidDevice.getDeviceAbis())
+  }
+
+  @Test
+  fun testGetDeviceAbisWithoutAbiListThrows() {
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.product.cpu.abilist", serialNumber))
+        .thenReturn("")
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.product.cpu.abi", serialNumber))
+        .thenReturn("x86")
+    whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.product.cpu.abi2", serialNumber))
+        .thenReturn("")
+
+    try {
+      androidDevice.getDeviceAbis()
+      fail("Expected AndroidInstallException")
+    } catch (e: AndroidInstallException) {
+      assertEquals(setOf(AndroidInstallErrorTag.UNKNOWN_DEVICE_ABI), e.installError.tags)
+    }
+    verify(mockAdbUtils, never()).executeAdbShellCommand("getprop ro.product.cpu.abi", serialNumber)
+  }
+
+  @Test
   fun testGetDiskSpace() {
     whenever(
         mockAdbUtils.executeAdbShellCommand(
-            "df -h /data | awk '{print $2, $3, $4}'",
+            "df -h /data",
             serialNumber,
         ),
     )
-        .thenReturn("Size Used Available\n64G 32G 32G")
+        .thenReturn(
+            "Filesystem Size Used Avail Use% Mounted on\n/dev/block/dm-0 64G 32G 32G 50% /data",
+        )
 
-    val result = androidDevice.getDiskSpace(humanReadable = true)
+    val result = androidDevice.getDiskSpace()
 
     assertEquals(listOf("64G", "32G", "32G"), result)
   }
 
-  /** Unsuffixed, the values are 1K blocks and can be used as numbers. */
+  /**
+   * Toolbox `df` of API 23 and below treats `-h` as a path and prints an error ahead of the row.
+   */
   @Test
-  fun testGetDiskSpaceUnsuffixed() {
-    whenever(
-        mockAdbUtils.executeAdbShellCommand(
-            "df -k /data | awk '{print $2, $3, $4}'",
-            serialNumber,
-        ),
-    )
-        .thenReturn("1K-blocks Used Available\n32911312 14799512 17964344")
+  fun testGetDiskSpaceToolboxDf() {
+    whenever(mockAdbUtils.executeAdbShellCommand("df -h /data", serialNumber))
+        .thenReturn(
+            "Filesystem Size Used Free Blksize\n" +
+                "-h: No such file or directory\n" +
+                "/data 3.9G 187.5M 3.7G 4096\n",
+        )
 
-    val result = androidDevice.getDiskSpace(humanReadable = false)
+    val result = androidDevice.getDiskSpace()
 
-    assertEquals(listOf("32911312", "14799512", "17964344"), result)
+    assertEquals(listOf("3.9G", "187.5M", "3.7G"), result)
   }
 
   @Test
@@ -519,6 +1322,96 @@ class AndroidDeviceImplTest {
   }
 
   @Test
+  fun testInstallApkFailsWhenThePackageManagerReportsFailureButAdbExitsZero() {
+    val installCommand = "install -r -d ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(installCommand, serialNumber))
+        .thenReturn(
+            "Performing Streamed Install\nFailure [INSTALL_FAILED_INSUFFICIENT_STORAGE]\n",
+        )
+
+    try {
+      androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName)
+      fail("Expected AndroidInstallException")
+    } catch (e: AndroidInstallException) {
+      assertTrue(e.message!!.contains("Failed to install test.apk"))
+      assertEquals(setOf(AndroidInstallErrorTag.NO_SPACE_LEFT_ON_DEVICE), e.installError.tags)
+    }
+    verify(mockAdbUtils, never()).executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber)
+    verify(mockAdbUtils, never())
+        .executeAdbCommand(argThat { startsWith("uninstall") }, eq(serialNumber), any())
+  }
+
+  @Test
+  fun testInstallApkSucceedsWhenAdbFallsBackFromARefusedIncrementalInstall() {
+    val installCommand = "install -r -d ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(installCommand, serialNumber))
+        .thenReturn(
+            "Serving...\nPerforming Incremental Install\n" +
+                "Failure [INSTALL_FAILED_SESSION_INVALID: Incremental installation of this " +
+                "package is not allowed.]\nPerforming Streamed Install\nSuccess\n",
+        )
+    stubInstallVerified()
+
+    assertTrue(
+        androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName),
+    )
+  }
+
+  @Test
+  fun testInstallApkFailsWhenTheStreamedFallbackAlsoFails() {
+    val installCommand = "install -r -d ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(installCommand, serialNumber))
+        .thenReturn(
+            "Performing Incremental Install\n" +
+                "Failure [INSTALL_FAILED_SESSION_INVALID: Incremental installation of this " +
+                "package is not allowed.]\nPerforming Streamed Install\n" +
+                "Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]\n",
+        )
+
+    try {
+      androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName)
+      fail("Expected AndroidInstallException")
+    } catch (e: AndroidInstallException) {
+      assertEquals(setOf(AndroidInstallErrorTag.NO_SPACE_LEFT_ON_DEVICE), e.installError.tags)
+    }
+  }
+
+  @Test
+  fun testInstallApkRecoversFromSignatureMismatchReportedWithExitZero() {
+    val installCommand = "install -r -d ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(installCommand, serialNumber))
+        .thenReturn(
+            "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package com.meta.ar.helixserver " +
+                "signatures do not match previously installed version; ignoring!]",
+            "Success",
+        )
+    doReturn("Success")
+        .whenever(mockAdbUtils)
+        .executeAdbCommand(eq("uninstall com.meta.ar.helixserver"), eq(serialNumber), any())
+    stubInstallVerified()
+
+    assertTrue(
+        androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName),
+    )
+    verify(mockAdbUtils)
+        .executeAdbCommand(eq("uninstall com.meta.ar.helixserver"), eq(serialNumber), any())
+  }
+
+  @Test
+  fun testInstallApkWithoutAVerdictLineIsCheckedByVerification() {
+    val installCommand = "install -r -d ${apkFile.absolutePath}"
+    whenever(mockAdbUtils.executeAdbCommand(installCommand, serialNumber))
+        .thenReturn(
+            "pkg: /data/local/tmp/Failure [not a verdict].apk\nPerforming Streamed Install\n",
+        )
+    stubInstallVerified()
+
+    assertTrue(
+        androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName),
+    )
+  }
+
+  @Test
   fun testInstallApkRecoversFromSignatureMismatch() {
     val installCommand = "install -r -d ${apkFile.absolutePath}"
 
@@ -592,6 +1485,18 @@ class AndroidDeviceImplTest {
   }
 
   @Test
+  fun testClassifiesQuotaExceededAsInsufficientStorage() {
+    val error =
+        AndroidInstallErrorClassifier.fromErrorMessage(
+            "ADB_COMMAND_FAILED: Failed to create dir /data/local/tmp/exopackage/com.whatsapp..\n" +
+                "mkdir: '/data/local/tmp/exopackage/com.whatsapp': Quota exceeded",
+        )
+
+    assertEquals(setOf(AndroidInstallErrorTag.NO_SPACE_LEFT_ON_DEVICE), error.tags)
+    assertTrue(error.message.contains("/data/local/tmp/exopackage"))
+  }
+
+  @Test
   fun testInstallApkUsesFastdeployOnModernSdk() {
     whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
         .thenReturn("29")
@@ -626,12 +1531,11 @@ class AndroidDeviceImplTest {
         .thenReturn("Success")
     whenever(mockAdbUtils.executeAdbCommand("install -r -d ${apkFile.absolutePath}", serialNumber))
         .thenReturn("Success")
-    whenever(mockAdbUtils.executeAdbShellCommand("pm path $packageName", serialNumber))
-        .thenReturn("package:$onDeviceApkPath")
+    stubInstalledApk("path:$onDeviceApkPath")
     // First read (after --fastdeploy) is stale; second read (after plain install) matches.
-    whenever(mockAdbUtils.executeAdbShellCommand("sha256sum $onDeviceApkPath", serialNumber))
+    whenever(mockAdbUtils.executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber))
         .thenReturn("stalehash  $onDeviceApkPath")
-        .thenReturn("${sha256Hex(apkFile)}  $onDeviceApkPath")
+        .thenReturn("${md5Hex(apkFile)}  $onDeviceApkPath")
 
     val result = androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName)
     assertTrue(result)
@@ -652,11 +1556,10 @@ class AndroidDeviceImplTest {
     whenever(mockAdbUtils.executeAdbCommand("install -r -d ${apkFile.absolutePath}", serialNumber))
         .thenReturn("Success")
     // adb reports success but the on-device apk never matches the local apk.
-    whenever(mockAdbUtils.executeAdbShellCommand("pm path $packageName", serialNumber))
-        .thenReturn("package:$onDeviceApkPath")
-    whenever(mockAdbUtils.executeAdbShellCommand("sha256sum $onDeviceApkPath", serialNumber))
+    stubInstalledApk("path:$onDeviceApkPath")
+    whenever(mockAdbUtils.executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber))
         .thenReturn(
-            "0000000000000000000000000000000000000000000000000000000000000000  $onDeviceApkPath",
+            "00000000000000000000000000000000  $onDeviceApkPath",
         )
 
     try {
@@ -675,8 +1578,7 @@ class AndroidDeviceImplTest {
     whenever(mockAdbUtils.executeAdbCommand("install -r -d ${apkFile.absolutePath}", serialNumber))
         .thenReturn("Success")
     // `pm path` prints nothing for a package that is not installed.
-    whenever(mockAdbUtils.executeAdbShellCommand("pm path $packageName", serialNumber))
-        .thenReturn("")
+    stubInstalledApk("path:")
 
     try {
       androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName)
@@ -688,21 +1590,20 @@ class AndroidDeviceImplTest {
   }
 
   @Test
-  fun testInstallVerifiesBaseApkWhenPmPathReturnsSplits() {
+  fun testInstallFailsWithAdbErrorWhenTheInstalledApkCannotBeRead() {
     whenever(mockAdbUtils.executeAdbShellCommand("getprop ro.build.version.sdk", serialNumber))
         .thenReturn("28")
     whenever(mockAdbUtils.executeAdbCommand("install -r -d ${apkFile.absolutePath}", serialNumber))
         .thenReturn("Success")
-    // Split install: `pm path` returns the base apk plus config splits, one per line. Verification
-    // must hash the base apk (first line) and not choke on the multi-line output.
-    whenever(mockAdbUtils.executeAdbShellCommand("pm path $packageName", serialNumber))
-        .thenReturn(
-            "package:$onDeviceApkPath\npackage:/data/app/com.test.app-1/split_config.arm64_v8a.apk",
-        )
-    whenever(mockAdbUtils.executeAdbShellCommand("sha256sum $onDeviceApkPath", serialNumber))
-        .thenReturn("${sha256Hex(apkFile)}  $onDeviceApkPath")
+    // adb could not reach the device, so the shell printed nothing.
+    stubInstalledApk("")
 
-    assertTrue(androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName))
+    try {
+      androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName)
+      fail("Expected AndroidInstallException")
+    } catch (e: AndroidInstallException) {
+      assertEquals(setOf(AndroidInstallErrorTag.ADB_COMMAND_FAILED), e.installError.tags)
+    }
   }
 
   @Test
@@ -711,12 +1612,11 @@ class AndroidDeviceImplTest {
         .thenReturn("28")
     whenever(mockAdbUtils.executeAdbCommand("install -r -d ${apkFile.absolutePath}", serialNumber))
         .thenReturn("Success")
-    whenever(mockAdbUtils.executeAdbShellCommand("pm path $packageName", serialNumber))
-        .thenReturn("package:$onDeviceApkPath")
-    // sha256sum reports an error on stdout while adb still exits 0, so the first token is not a
+    stubInstalledApk("path:$onDeviceApkPath")
+    // md5sum reports an error on stdout while adb still exits 0, so the first token is not a
     // digest. This must be classified as a read failure, not an apk mismatch.
-    whenever(mockAdbUtils.executeAdbShellCommand("sha256sum $onDeviceApkPath", serialNumber))
-        .thenReturn("sha256sum: $onDeviceApkPath: No such file or directory")
+    whenever(mockAdbUtils.executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber))
+        .thenReturn("md5sum: $onDeviceApkPath: No such file or directory")
 
     try {
       androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName)
@@ -785,9 +1685,8 @@ class AndroidDeviceImplTest {
     val plainInstall = "install -r -d ${apkFile.absolutePath}"
     whenever(mockAdbUtils.executeAdbCommand(fastInstall, serialNumber))
         .thenReturn("Performing Streamed Install")
-    whenever(mockAdbUtils.executeAdbShellCommand("pm path $packageName", serialNumber))
-        .thenReturn("package:$onDeviceApkPath")
-    whenever(mockAdbUtils.executeAdbShellCommand("sha256sum $onDeviceApkPath", serialNumber))
+    stubInstalledApk("path:$onDeviceApkPath")
+    whenever(mockAdbUtils.executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber))
         .thenReturn("stalehash  $onDeviceApkPath")
     doAnswer {
           throw AdbCommandFailedException(
@@ -843,12 +1742,11 @@ class AndroidDeviceImplTest {
     doReturn("Success")
         .whenever(mockAdbUtils)
         .executeAdbCommand(eq("uninstall com.meta.ar.helixserver"), eq(serialNumber), any())
-    whenever(mockAdbUtils.executeAdbShellCommand("pm path $packageName", serialNumber))
-        .thenReturn("package:$onDeviceApkPath")
+    stubInstalledApk("path:$onDeviceApkPath")
     // Stale after --fastdeploy (triggers fallback); matches after the plain reinstall.
-    whenever(mockAdbUtils.executeAdbShellCommand("sha256sum $onDeviceApkPath", serialNumber))
+    whenever(mockAdbUtils.executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber))
         .thenReturn("stalehash  $onDeviceApkPath")
-        .thenReturn("${sha256Hex(apkFile)}  $onDeviceApkPath")
+        .thenReturn("${md5Hex(apkFile)}  $onDeviceApkPath")
 
     val result = androidDevice.installApkOnDevice(apkFile, false, false, false, false, packageName)
     assertTrue(result)

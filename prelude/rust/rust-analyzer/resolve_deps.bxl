@@ -6,9 +6,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@prelude//linking:link_info.bzl", "LinkStrategy")
-load("@prelude//rust:build_params.bzl", "MetadataKind")
-load("@prelude//rust:link_info.bzl", "RustLinkInfo")
+load("@prelude//rust:link_info.bzl", "RustProcMacroInfo")
 load("@prelude//rust/rust-analyzer:provider.bzl", "RustAnalyzerInfo")
 load("@prelude//utils:type_defs.bzl", "is_list")
 
@@ -20,6 +18,7 @@ MacroOutput = record(
 )
 
 ExpandedAndResolved = record(
+    aliases = dict[TargetLabel, TargetLabel],
     expanded_targets = list[TargetLabel],
     queried_proc_macros = dict[TargetLabel, MacroOutput],
     resolved_deps = dict[TargetLabel, TargetInfo],
@@ -104,20 +103,33 @@ def _process_target_config(ctx: bxl.Context, target: bxl.ConfiguredTargetNode, a
 
 def _select_assume_default(value):
     """Unwrap select() values, assuming the DEFAULT value is always used."""
+    # A SelectConcat comes from `["a"] + select({"DEFAULT": ["b"], ...})`, or
+    # `{"K": "v"} + select(...)` for a dict attribute such as `env`.
     if isinstance(value, bxl.SelectConcat):
+        parts = [_select_assume_default(item) for item in value.select_iter()]
+        if parts and isinstance(parts[0], dict):
+            merged = {}
+            for part in parts:
+                merged.update(part)
+            return merged
+
         items = []
-        for raw_item in value.select_iter():
-            if isinstance(raw_item, list):
-                items.extend(raw_item)
-            else:
-                unwrapped = _select_assume_default(raw_item)
-                if isinstance(unwrapped, list):
-                    items.extend(unwrapped)
+        for part in parts:
+            if isinstance(part, list):
+                items.extend(part)
 
         return items
 
     if isinstance(value, bxl.SelectDict):
-        return value.get_select_entry("DEFAULT")
+        return _select_assume_default(value.get_select_entry("DEFAULT"))
+
+    if isinstance(value, list):
+        return [_select_assume_default(item) for item in value]
+
+    if isinstance(value, dict):
+        # A select() with no DEFAULT has no value here, so its key is unset.
+        resolved = {k: _select_assume_default(v) for k, v in value.items()}
+        return {k: v for k, v in resolved.items() if v != None}
 
     return value
 
@@ -145,7 +157,14 @@ def gather_unconfigured_deps(ctx: bxl.Context, targets: list[TargetLabel]) -> di
         raw_env = _get_attr_no_select(target, "env") or {}
         env = {k: cmd_args(v, delimiter = "") for k, v in raw_env.items()}
 
-        srcs = [src.short_path for src in _get_attr_no_select(target, "srcs") or []]
+        # `short_path` is relative to the package.
+        package_dir = ctx.root() + "/" + str(ctx.fs.project_rel_path(target.buildfile_path)).rpartition("/")[0]
+
+        srcs = []
+        for src in _get_attr_no_select(target, "srcs") or []:
+            # Generated srcs are target labels, and have no path until they're built.
+            if not hasattr(src, "raw_target"):
+                srcs.append(package_dir + "/" + src.short_path)
 
         mapped_srcs = {}
         raw_mapped_srcs = _get_attr_no_select(target, "mapped_srcs") or {}
@@ -156,10 +175,7 @@ def gather_unconfigured_deps(ctx: bxl.Context, targets: list[TargetLabel]) -> di
             if hasattr(src, "raw_target"):
                 mapped_srcs[src.raw_target()] = dst
             else:
-                mapped_srcs[src.short_path] = dst
-
-        abs_buildfile_path = ctx.root() + "/" + target.buildfile_path.cell + "/" + target.buildfile_path.path
-        source_folder = abs_buildfile_path.removesuffix("/TARGETS").removesuffix("/BUCK")
+                mapped_srcs[package_dir + "/" + src.short_path] = dst
 
         crate_root = _get_attr_no_select(target, "crate_root")
         if not crate_root:
@@ -182,7 +198,7 @@ def gather_unconfigured_deps(ctx: bxl.Context, targets: list[TargetLabel]) -> di
             "deps": deps,
             "edition": _get_attr_no_select(target, "edition"),
             "env": env,
-            "features": _get_attr_no_select(target, "features"),
+            "features": _get_attr_no_select(target, "features") or [],
             "in_workspace": False,
             "kind": _get_attr_no_select(target, "_rust_analyzer_target_kind"),
             "label": target.label,
@@ -193,7 +209,7 @@ def gather_unconfigured_deps(ctx: bxl.Context, targets: list[TargetLabel]) -> di
             "proc_macro": _get_attr_no_select(target, "proc_macro"),
             "project_relative_buildfile": ctx.fs.project_rel_path(target.buildfile_path),
             "rustc_flags": _get_attr_no_select(target, "rustc_flags"),
-            "source_folder": source_folder,
+            "source_folder": package_dir,
             "srcs": srcs,
             "tests": tests,
         }
@@ -202,7 +218,9 @@ def gather_unconfigured_deps(ctx: bxl.Context, targets: list[TargetLabel]) -> di
 
     return out
 
-def gather_deps(ctx: bxl.Context, target_analysis: dict[Label, bxl.AnalysisResult], workspaces: list[TargetLabel]) -> dict[TargetLabel, TargetInfo]:
+def gather_deps(
+    ctx: bxl.Context, target_analysis: dict[Label, bxl.AnalysisResult], workspaces: list[TargetLabel], exclude_workspaces: bool
+) -> dict[TargetLabel, TargetInfo]:
     targets = set()
     for _target, analysis in target_analysis.items():
         info = analysis.providers().get(RustAnalyzerInfo)
@@ -221,13 +239,25 @@ def gather_deps(ctx: bxl.Context, target_analysis: dict[Label, bxl.AnalysisResul
         attrs = target.attrs_lazy()
         label = target.label.with_sub_target()
 
+        # The explicitly requested target is in the workspace.
         in_workspace = label in target_analysis
+
+        # Targets from with_rust_workspace().
         candidate_workspaces = attrs.get("_workspaces")
         if candidate_workspaces:
             for candidate_workspace in candidate_workspaces.value():
                 if candidate_workspace.raw_target() in workspaces:
                     in_workspace = True
                     break
+
+        target_labels = attrs.get("labels")
+        is_generated = target_labels != None and "generated" in target_labels.value()
+
+        # We want generated code to be included in the workspace too. This ensures that
+        # rust-analyzer watches the files for changes even if they aren't open in the IDE,
+        # which is common for generated files.
+        if is_generated and not exclude_workspaces:
+            in_workspace = True
 
         target_info = _process_target_config(
             ctx = ctx,
@@ -250,17 +280,35 @@ def expand_proc_macros(ctx: bxl.Context, target_analysis: dict[Label, bxl.Analys
     proc_macro_analysis = ctx.analysis(list(macros))
     out = {}
     for target, analysis in proc_macro_analysis.items():
-        rlib = analysis.providers()[RustLinkInfo].strategies[LinkStrategy("shared")].outputs[MetadataKind("link")]
         label = target.raw_target()
         out[label] = MacroOutput(
             actual = label,
-            dylib = rlib,
+            dylib = analysis.providers()[RustProcMacroInfo].dylib,
         )
+    return out
+
+def resolve_aliases(ctx: bxl.Context, target_analysis: dict[Label, bxl.AnalysisResult]) -> dict[TargetLabel, TargetLabel]:
+    targets = [label.configured_target() for label in target_analysis]
+    actual_of = {}
+    for alias in ctx.cquery().kind("^alias$", ctx.cquery().deps(targets)):
+        actual = alias.attrs_lazy().get("actual").value()
+        actual_of[alias.label.raw_target()] = actual.raw_target() if actual != None else None
+
+    out = {}
+    for label in actual_of:
+        actual = actual_of[label]
+        for _ in range(len(actual_of)):
+            if actual not in actual_of:
+                break
+            actual = actual_of[actual]
+        if actual != None and actual not in actual_of:
+            out[label] = actual
     return out
 
 # Returns a list of all the expanded targets including any workspaces, followed by just the workspaces
 def expand_targets(ctx: bxl.Context, targets: list[TargetLabel], exclude_workspaces: bool) -> (dict[Label, bxl.AnalysisResult], list[TargetLabel]):
-    target_universe = ctx.target_universe(targets).target_set()
+    # keep_going skips targets that can't be configured here, such as one with an Apple-only toolchain dep on Linux.
+    target_universe = ctx.target_universe(targets, keep_going = True).target_set()
     # Pick up any rule that sets RustAnalyzerTargetKind and so exposes RustAnalyzerInfo, regardless of its rule name.
     # Custom rules that wrap/override our rust_* builtins but don't use the same names will be picked up here.
     attr_target_list = ctx.cquery().attrregexfilter("_rust_analyzer_target_kind", "^(bin|lib|test)$", target_universe)
@@ -275,6 +323,11 @@ def expand_targets(ctx: bxl.Context, targets: list[TargetLabel], exclude_workspa
 
     # Map of potential workspaces to a list of the targets that name these as potential workspaces
     possible_workspaces = {}
+
+    # We want to also include targets in the same buck workspace, i.e. targets listed with
+    # with_rust_workspace(). This ensures that if e.g. foo-lib is only used by foo-bin, but
+    # the user has opened foo-lib, we automatically include foo-bin so find-all-references
+    # is useful.
     if not exclude_workspaces:
         for label, t in expanded_targets.items():
             workspaces = t.attrs_lazy().get("_workspaces")
@@ -320,22 +373,28 @@ def resolve_targets_impl(ctx: bxl.Context) -> None:
 
     target_analysis, workspaces = expand_targets(ctx, targets, ctx.cli_args.exclude_workspaces)
     queried_proc_macros = expand_proc_macros(ctx, target_analysis)
-    resolved_deps = gather_deps(ctx, target_analysis, workspaces)
+    resolved_deps = gather_deps(ctx, target_analysis, workspaces, ctx.cli_args.exclude_workspaces)
+    aliases = resolve_aliases(ctx, target_analysis)
 
-    expanded_targets = sorted([t.raw_target() for t in target_analysis.keys()])
-    if not expanded_targets:
-        # ctx.analysis() drops targets that are incompatible with the current buck
-        # configuration (see the `skip_incompatible` keyword argument).
-        #
-        # If we have no expanded targets at all, try to find sufficient metadata about
-        # the requested targets using unconfigured buck targets.
-        expanded_targets = targets
-        resolved_deps = gather_unconfigured_deps(ctx, targets)
+    expanded_targets = [t.raw_target() for t in target_analysis.keys()]
+
+    # Targets that can't be configured here are silently dropped by ctx.analysis() or keep_going, so build their metadata from unconfigured target nodes.
+    configured = set(expanded_targets)
+    configured.update(resolved_deps.keys())
+    dropped = [t for t in targets if t not in configured]
+
+    if dropped:
+        unconfigured_deps = gather_unconfigured_deps(ctx, dropped)
+        resolved_deps.update(unconfigured_deps)
+        expanded_targets.extend(unconfigured_deps.keys())
+
+    expanded_targets = sorted(expanded_targets)
 
     artifact = actions.declare_output("resolve_targets.json", has_content_based_path = False)
     artifacts = actions.write_json(
         artifact,
         ExpandedAndResolved(
+            aliases = aliases,
             expanded_targets = expanded_targets,
             queried_proc_macros = queried_proc_macros,
             resolved_deps = resolved_deps,
@@ -365,7 +424,7 @@ def _short_version(version: str) -> str:
         return "{}.{}".format(major, minor)
     return version
 
-def _resolve_vendor_rust_libraries(ctx: bxl.Context, targets: bxl.UnconfiguredTargetSet) -> bxl.UnconfiguredTargetSet:
+def _resolve_vendor_rust_libraries(ctx: bxl.Context, targets: bxl.TargetSet[bxl.UnconfiguredTargetNode]) -> bxl.TargetSet[bxl.UnconfiguredTargetNode]:
     """Rust files in third-party/rust/vendor/ are owned by rust_filegroup targets,
     but a rust_filegroup is just a set of files, without any information about
     the crate.

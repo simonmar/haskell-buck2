@@ -7,7 +7,6 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-# pyre-strict
 
 """
 This file contains the main module code for buck python test programs.
@@ -20,6 +19,7 @@ any of its code to help implement your main module.
 
 import contextlib
 import ctypes
+import faulthandler
 import fnmatch
 import json
 import logging
@@ -27,6 +27,7 @@ import optparse
 import os
 import platform
 import re
+import signal
 import sys
 import time
 import traceback
@@ -177,6 +178,11 @@ class CallbackStream:
         return self._fileno
 
 
+def _is_subtest(test):
+    # `unittest.case._SubTest` wraps the running test case for `subTest` blocks.
+    return hasattr(test, "test_case") and hasattr(test, "params")
+
+
 class BuckTestResult(unittest.TextTestResult):
     """
     Our own TestResult class that outputs data in a format that can be easily
@@ -213,6 +219,7 @@ class BuckTestResult(unittest.TextTestResult):
         self._current_test = test
         self._test_start_time = time.time()
         self._current_status = TestStatus.ABORTED
+        self._failed = False
         self._messages = []
         self._stacktrace = None
         self._stdout = ""
@@ -287,8 +294,13 @@ class BuckTestResult(unittest.TextTestResult):
 
     def _setStatus(self, test, status, message=None, stacktrace=None):
         assert test == self._current_test
-        self._current_status = status
-        self._stacktrace = stacktrace
+        # A skip after a failed subtest (a later subtest skipped, or `skipTest`
+        # called after the subtests) keeps the failure: unittest counts both.
+        if not (self._failed and status in (TestStatus.PASSED, TestStatus.SKIPPED)):
+            self._current_status = status
+            self._stacktrace = stacktrace
+        if status in (TestStatus.FAILED, TestStatus.ABORTED):
+            self._failed = True
         if message is not None:
             if message.endswith(os.linesep):
                 message = message[:-1]
@@ -329,7 +341,22 @@ class BuckTestResult(unittest.TextTestResult):
 
     def addSkip(self, test, reason):
         super(BuckTestResult, self).addSkip(test, reason)
+        if _is_subtest(test):
+            # unittest reports the skip for the subtest only; the enclosing test
+            # keeps running and is not failed by it.
+            self.setStatus(test.test_case, TestStatus.PASSED, "Skipped: %s" % (reason,))
+            return
         self.setStatus(test, TestStatus.SKIPPED, "Skipped: %s" % (reason,))
+
+    def addSubTest(self, test, subtest, err):
+        super(BuckTestResult, self).addSubTest(test, subtest, err)
+        if err is None:
+            return
+        if issubclass(err[0], test.failureException):
+            status = TestStatus.FAILED
+        else:
+            status = TestStatus.ABORTED
+        self.setException(test, status, err)
 
     def addExpectedFailure(self, test, err):
         super(BuckTestResult, self).addExpectedFailure(test, err)
@@ -375,6 +402,28 @@ class BuckTestRunner(unittest.TextTestRunner):
             self.show_output,
             self._main_program,
             self._suite,
+        )
+
+
+def print_stacks_on_sigterm(file=None) -> None:
+    """
+    Makes `SIGTERM`, which a test runner may send to a test that timed out before it kills it,
+    print every thread's stack to `file` (`sys.stderr` by default) before the process dies of it
+    as without a handler. No effect where `faulthandler` cannot register signal handlers
+    (Windows) or the file has no file descriptor. Not in forked children, such as
+    `multiprocessing` workers, which their parent may stop with `SIGTERM` in a passing test.
+    """
+    if not hasattr(faulthandler, "register"):
+        return
+    with contextlib.suppress(ValueError, OSError, AttributeError):
+        faulthandler.register(
+            signal.SIGTERM,
+            file=file if file is not None else sys.stderr,
+            all_threads=True,
+            chain=True,
+        )
+        os.register_at_fork(
+            after_in_child=lambda: faulthandler.unregister(signal.SIGTERM)
         )
 
 
@@ -711,6 +760,8 @@ class MainProgram:
     def run_tests(self, test_suite):
         # Install a signal handler to catch Ctrl-C and display the results
         unittest.installHandler()
+
+        print_stacks_on_sigterm()
 
         # Run the tests
         runner = BuckTestRunner(

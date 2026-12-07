@@ -14,7 +14,7 @@
 
 -export([node_main/1, get_domain_type/0]).
 
--export_type([config/0]).
+-export_type([config/0, opt/0]).
 
 -include_lib("kernel/include/logger.hrl").
 
@@ -31,7 +31,7 @@
 
 -type opt() ::
     {multiply_timetraps, number() | infinity}
-    | {ct_hooks, [atom() | {atom(), [term()]}]}
+    | {ct_hooks, [atom() | {atom(), [term()]} | {atom(), [term()], integer()}]}
     | {output_dir, file:filename_all()}.
 
 -doc """
@@ -225,8 +225,10 @@ ensure_distribution(Type, RandomName, Cookie) ->
             ok;
         _ ->
             %% check that the domain is correct
-            Type = get_domain_type(),
-            ok
+            case get_domain_type() of
+                Type -> ok;
+                Other -> error({distribution_type_mismatch, Type, Other})
+            end
     end,
     true = erlang:set_cookie(Cookie),
     ok.

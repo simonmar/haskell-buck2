@@ -6,9 +6,25 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@prelude//cxx:cxx_apple_linker_flags.bzl", "apple_extra_darwin_linker_flags", "apple_format_target_triple", "is_valid_apple_platform_name")
+load(
+    "@prelude//cxx:cxx_apple_linker_flags.bzl",
+    "apple_extra_darwin_linker_flags",
+    "apple_format_target_triple",
+    "apple_target_triple_flags",
+    "is_valid_apple_platform_name",
+)
 load("@prelude//cxx:debug.bzl", "SplitDebugMode")
 load("@prelude//target_stats:target_stats_tools.bzl", "TargetStatsToolsInfo")
+
+# The named execution group that carries C/C++ compile actions onto an
+# alternate execution platform with an alternate C++ toolchain. `cxx_library`
+# and `cxx_binary` declare this group alongside the default group;
+# `compile.bzl` assigns only `cxx_compile` actions to it when the build defs
+# selected a group toolchain for the target. Every other action class stays
+# in the default group on the ordinary platform. The group itself is just a
+# name: which toolchain backs it and which targets opt in are chosen by the
+# build defs, not the prelude.
+MultiArchFatCompile = exec_group()
 
 CXX_COMPILER_TYPES = ["clang", "clang_cl", "clang_windows", "gcc", "windows", "windows_ml64"]
 
@@ -84,7 +100,6 @@ LinkerInfo = provider(
         "requires_objects": provider_field(typing.Any, default = None),
         "supports_distributed_thinlto": provider_field(typing.Any, default = None),
         "independent_shlib_interface_linker_flags": provider_field(typing.Any, default = None),
-        "thin_lto_premerger_enabled": provider_field(bool, default = False),
         "thin_lto_double_codegen_enabled": provider_field(bool, default = False),
         "type": LinkerType,
         "use_archiver_flags": provider_field(typing.Any, default = None),
@@ -210,11 +225,13 @@ CxxInternalTools = provider(
         concatenate_diagnostics = RunInfo,
         dep_file_processor = RunInfo,
         dist_lto = DistLtoToolsInfo,
+        script_language = str,
         filter_argsfile = RunInfo,
         hmap_wrapper = RunInfo,
         make_comp_db = RunInfo,
         remap_cwd = RunInfo,
         serialized_diagnostics_to_json_wrapper = RunInfo,
+        shlib_interface_link_wrapper = RunInfo,
         stderr_to_file = RunInfo,
         stub_header_unit = RunInfo,
     )
@@ -266,6 +283,9 @@ RuntimeDependencyHandling = enum(
 # only depend on the compilers it actually needs.
 CxxToolchainInfo = provider(
     fields = {
+        # Upload remote dep-file cache entries for compile actions that declare
+        # dep files (and look them up on a regular action-cache miss).
+        "allow_dep_file_cache_upload": provider_field(bool, default = False),
         "as_compiler_info": provider_field(typing.Any, default = None),
         "asm_compiler_info": provider_field(typing.Any, default = None),
         "binary_utilities_info": provider_field(typing.Any, default = None),
@@ -281,6 +301,10 @@ CxxToolchainInfo = provider(
         # Produce a time profiler JSON report by calling clang with `-ftime-trace`.
         "clang_trace": provider_field(bool, default = False),
         "compiler_flavor_flags": provider_field(typing.Any, default = {}),
+        # Per-language compile-flavor flags: flavor -> `lang_compiler` key
+        # (e.g. "c_cpp_output") -> flags. Unlike `compiler_flavor_flags`,
+        # these apply only to matching languages.
+        "compiler_flavor_lang_compiler_flags": provider_field(typing.Any, default = {}),
         "cpp_dep_tracking_mode": provider_field(typing.Any, default = None),
         "cuda_compiler_info": provider_field(typing.Any, default = None),
         "cuda_dep_tracking_mode": provider_field(typing.Any, default = None),
@@ -367,6 +391,7 @@ def cxx_toolchain_infos(
     object_format = CxxObjectFormat("native"),
     use_distributed_thinlto = False,
     use_dep_files = False,
+    allow_dep_file_cache_upload = False,
     clang_remarks = None,
     clang_llvm_statistics = False,
     gcno_files = None,
@@ -388,6 +413,7 @@ def cxx_toolchain_infos(
     lipo = None,
     remap_cwd = False,
     compiler_flavor_flags = {},
+    compiler_flavor_lang_compiler_flags = {},
     supported_compile_flavors = ["pic"],
     objc_compiler_info = None,
     objcxx_compiler_info = None,
@@ -418,7 +444,9 @@ def cxx_toolchain_infos(
         as_compiler_info = as_compiler_info,
         asm_compiler_info = asm_compiler_info,
         binary_utilities_info = binary_utilities_info,
-        bolt_enabled = bolt_enabled,
+        # Normalize at this funnel: every Starlark toolchain constructor goes
+        # through here, so bolt_enabled must imply a configured BOLT tool.
+        bolt_enabled = bolt_enabled and binary_utilities_info != None and binary_utilities_info.bolt != None,
         cell_to_path_prefix_map = cell_to_path_prefix_map,
         c_compiler_info = c_compiler_info,
         clang_remarks = clang_remarks,
@@ -449,6 +477,7 @@ def cxx_toolchain_infos(
         object_format = object_format,
         pass_plugin = pass_plugin,
         compiler_flavor_flags = compiler_flavor_flags,
+        compiler_flavor_lang_compiler_flags = compiler_flavor_lang_compiler_flags,
         pic_behavior = pic_behavior,
         raw_headers_as_headers_mode = raw_headers_as_headers_mode,
         rc_compiler_info = rc_compiler_info,
@@ -458,6 +487,7 @@ def cxx_toolchain_infos(
         strip_flags_info = strip_flags_info,
         minimum_os_version = minimum_os_version,
         use_dep_files = use_dep_files,
+        allow_dep_file_cache_upload = allow_dep_file_cache_upload,
         use_distributed_thinlto = use_distributed_thinlto,
         cxx_error_handler = cxx_error_handler,
         supported_compile_flavors = supported_compile_flavors,
@@ -465,7 +495,7 @@ def cxx_toolchain_infos(
         target_stats_tools = target_stats_tools,
     )
 
-    ldflags_shared_extra = None
+    ldflags_shared_extra, ldflags_static_extra = None, None
     if linker_info.type == LinkerType("darwin") and is_valid_apple_platform_name(platform_name):
         # These flags are used in `cxx_genrule()`, using the toolchain's target sdk version is
         # the best we can do, as there's no target sdk on the rule itself.
@@ -474,6 +504,7 @@ def cxx_toolchain_infos(
         # which is almost always incorrect.
         apple_target_triple = apple_format_target_triple(platform_name, minimum_os_version or "")
         ldflags_shared_extra = apple_extra_darwin_linker_flags(apple_target_triple)
+        ldflags_static_extra = apple_target_triple_flags(apple_target_triple)
 
     # Provide placeholder mappings, used primarily by cxx_genrule.
     # We don't support these buck1 placeholders since we can't take an argument.
@@ -493,8 +524,8 @@ def cxx_toolchain_infos(
         # identical, and are just separate to match v1's behavior (ideally,
         # we just have a single `ldflags` macro for this case).
         "ldflags-shared": _shell_quote(linker_info.linker_flags or [], ldflags_shared_extra),
-        "ldflags-static": _shell_quote(linker_info.linker_flags or []),
-        "ldflags-static-pic": _shell_quote(linker_info.linker_flags or []),
+        "ldflags-static": _shell_quote(linker_info.linker_flags or [], ldflags_static_extra),
+        "ldflags-static-pic": _shell_quote(linker_info.linker_flags or [], ldflags_static_extra),
         "objcopy": binary_utilities_info.objcopy,
     }
 

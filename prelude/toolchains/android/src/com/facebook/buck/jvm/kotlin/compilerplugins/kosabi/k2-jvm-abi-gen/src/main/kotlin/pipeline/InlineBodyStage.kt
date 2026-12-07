@@ -1,0 +1,1318 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+@file:SuppressWarnings("PackageLocationMismatch")
+@file:OptIn(
+    com.facebook.DeprecatedForRemovalCompilerApiCompat::class,
+    org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess::class,
+    org.jetbrains.kotlin.fir.symbols.SymbolInternals::class,
+)
+
+package com.facebook
+
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.InlineBodyKeepability
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.foldableConstLiteral
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.isFoldableConst
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.isStub
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Modifier
+import java.util.Collections
+import java.util.IdentityHashMap
+import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
+import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
+import org.jetbrains.kotlin.cli.common.messages.MessageCollector
+import org.jetbrains.kotlin.config.KotlinCompilerVersion
+import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
+import org.jetbrains.kotlin.descriptors.Visibilities
+import org.jetbrains.kotlin.fir.FirElement
+import org.jetbrains.kotlin.fir.backend.Fir2IrComponentsStorage
+import org.jetbrains.kotlin.fir.backend.Fir2IrConfiguration
+import org.jetbrains.kotlin.fir.backend.Fir2IrConversionScope
+import org.jetbrains.kotlin.fir.backend.Fir2IrDeclarationStorage
+import org.jetbrains.kotlin.fir.backend.Fir2IrPluginContext
+import org.jetbrains.kotlin.fir.backend.Fir2IrSymbolsMappingForLazyClasses
+import org.jetbrains.kotlin.fir.backend.Fir2IrVisitor
+import org.jetbrains.kotlin.fir.backend.FirMetadataSource
+import org.jetbrains.kotlin.fir.declarations.FirDeclaration
+import org.jetbrains.kotlin.fir.declarations.FirFile
+import org.jetbrains.kotlin.fir.declarations.FirFunction
+import org.jetbrains.kotlin.fir.declarations.FirMemberDeclaration
+import org.jetbrains.kotlin.fir.declarations.FirProperty
+import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
+import org.jetbrains.kotlin.fir.declarations.FirRegularClass
+import org.jetbrains.kotlin.fir.expressions.FirAnnotation
+import org.jetbrains.kotlin.fir.expressions.FirBlock
+import org.jetbrains.kotlin.fir.expressions.FirExpression
+import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
+import org.jetbrains.kotlin.fir.expressions.FirLiteralExpression
+import org.jetbrains.kotlin.fir.references.FirNamedReference
+import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirPropertyAccessorSymbol
+import org.jetbrains.kotlin.fir.types.ConeClassLikeType
+import org.jetbrains.kotlin.fir.types.ConeKotlinType
+import org.jetbrains.kotlin.fir.types.FirResolvedTypeRef
+import org.jetbrains.kotlin.fir.types.coneType
+import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
+import org.jetbrains.kotlin.ir.IrBuiltIns
+import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.declarations.IrClass
+import org.jetbrains.kotlin.ir.declarations.IrDeclaration
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationParent
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithVisibility
+import org.jetbrains.kotlin.ir.declarations.IrFile
+import org.jetbrains.kotlin.ir.declarations.IrFunction
+import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrProperty
+import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.expressions.IrBlockBody
+import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrErrorExpression
+import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFieldAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetField
+import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
+import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
+import org.jetbrains.kotlin.ir.symbols.IrTypeParameterSymbol
+import org.jetbrains.kotlin.ir.types.IrSimpleType
+import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.util.kotlinFqName
+import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
+import org.jetbrains.kotlin.psi.KtFile
+
+/**
+ * Keeps the bodies of non-private inline functions that resolve without Kosabi stubs and that the
+ * ABI can carry as plain method bodies (see [InlineBodyKeepability]).
+ *
+ * Callers inline the body they find in the ABI jar. A kept body is converted to IR after the
+ * body-skipping conversion, left alone by the IR stripper and generated as real code. Any other
+ * non-private inline body fails the compilation; see [skipBody]. When no function is kept, every
+ * later phase runs exactly as before.
+ */
+internal class InlineBodyStage : AbiGenStage {
+  override val name = "InlineBodies"
+
+  val keptFirFunctions: MutableSet<FirFunction> = Collections.newSetFromMap(IdentityHashMap())
+
+  /** The IR functions whose bodies were restored; the IR stripper leaves exactly these alone. */
+  val restoredIrFunctions: MutableSet<IrSimpleFunction> =
+      Collections.newSetFromMap(IdentityHashMap())
+
+  /**
+   * Kept functions deferred on numbering donors: each kept body restores only once all of its
+   * donors have converted for the numbering side effect. Keyed by the kept function.
+   */
+  private val numberingDonors =
+      IdentityHashMap<FirFunction, List<InlineBodyKeepability.TransitiveDonor>>()
+
+  /** Each donor declaration with the (kept function, keep-rejection) pairs waiting on it. */
+  private val donorConsumers =
+      IdentityHashMap<FirFunction, MutableList<Pair<FirFunction, String>>>()
+
+  /** Whether each visited donor converted cleanly. Absent until the donor's own visit. */
+  private val donorConverted = IdentityHashMap<FirFunction, Boolean>()
+
+  /** Each donor declaration with its exact post-codegen identity for the stubber. */
+  private val donorMethods = IdentityHashMap<FirFunction, DonorMethod>()
+
+  /**
+   * Donor methods to stub post-codegen: real through codegen for the numbering side effect, then
+   * replaced with throwing stubs. Read by the bytecode sanitizer.
+   */
+  val numberingDonorMethods = LinkedHashSet<DonorMethod>()
+
+  /** Runs the rule on every own source file. Must run before any FIR cleanup. */
+  fun decide(
+      analysisResults: FrontendOutputCompat,
+      sourceFiles: List<KtFile>,
+      messageCollector: MessageCollector,
+      pluginTriggerAnnotations: Set<String> = emptySet(),
+  ) {
+    val stubPaths =
+        sourceFiles.filter { it.isStub() }.map { it.viewProvider.virtualFile.path }.toSet()
+    for (output in analysisResults.outputs) {
+      // Stub declarations stand in for dependencies with guessed signatures, so they never count.
+      val rule = InlineBodyKeepability(
+          output.session,
+          lowerableOnly = true,
+          isStubFile = { it.sourceFile?.path in stubPaths },
+          isLibraryDeclarationAllowed = { _, _ -> true },
+          pluginTriggerAnnotations = pluginTriggerAnnotations,
+      )
+      for (firFile in output.fir) {
+        if (firFile.sourceFile?.path in stubPaths) continue
+        forEachFunction(firFile.declarations) {
+          when {
+            !rule.isCandidate(it) -> {}
+            rule.isKeepable(it) -> {
+              when (val scan = rule.transitiveNumberingDonors(it)) {
+                is InlineBodyKeepability.NumberingDonorScan.None -> keptFirFunctions += it
+                is InlineBodyKeepability.NumberingDonorScan.Unmappable ->
+                    skipBody(messageCollector, functionDisplayName(it), scan.reason)
+                is InlineBodyKeepability.NumberingDonorScan.Found -> {
+                  val methods =
+                      scan.donors.mapNotNull { donor ->
+                        donorMethod(donor, firFile)?.let { donor to it }
+                      }
+                  if (methods.size != scan.donors.size) {
+                    // A donor without an exact descriptor, owner or JVM name cannot be stubbed
+                    // post-codegen: nothing can be reconstructed, so the consumer is rejected
+                    // now, with the failing donor's own reason (not the first donor's).
+                    val resolved = methods.mapTo(HashSet()) { it.first }
+                    val culprit = scan.donors.firstOrNull { it !in resolved } ?: scan.donors.first()
+                    skipBody(
+                        messageCollector,
+                        functionDisplayName(it),
+                        culprit.reason,
+                    )
+                  } else {
+                    keptFirFunctions += it
+                    numberingDonors[it] = scan.donors
+                    for ((donor, method) in methods) {
+                      donorMethods[donor.donor] = method
+                      val waiting = donorConsumers.getOrPut(donor.donor) { mutableListOf() }
+                      waiting += it to donor.reason
+                    }
+                  }
+                }
+              }
+            }
+            else ->
+                skipBody(
+                    messageCollector,
+                    functionDisplayName(it),
+                    rule.keepRejectReason(it) ?: "unresolved or not lowerable",
+                )
+          }
+        }
+      }
+    }
+  }
+
+  private fun forEachFunction(declarations: List<FirDeclaration>, action: (FirFunction) -> Unit) {
+    for (declaration in declarations) {
+      when (declaration) {
+        is FirFunction -> action(declaration)
+        // Property accessors are functions in FIR but not members of the declaration list:
+        // without this, inline accessors are silently stripped to default stubs.
+        is FirProperty -> {
+          declaration.getter?.let(action)
+          declaration.setter?.let(action)
+        }
+        is FirRegularClass -> forEachFunction(declaration.declarations, action)
+        else -> {}
+      }
+    }
+  }
+
+  // Accessor symbols carry no callable id; name them through their property.
+  private fun functionDisplayName(function: FirFunction): String {
+    function.symbol.callableId?.let {
+      return "$it"
+    }
+    val property =
+        (function as? FirPropertyAccessor)?.propertySymbol?.callableId ?: return "<anonymous>"
+    val accessor =
+        if ((function.symbol as? FirPropertyAccessorSymbol)?.isGetter != false) ".get" else ".set"
+    return "$property$accessor"
+  }
+
+  fun createExtension(messageCollector: MessageCollector): IrGenerationExtension =
+      object : IrGenerationExtension {
+        override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+          moduleFragment.acceptChildren(
+              object : IrElementVisitorVoidCompat() {
+                override fun visitElement(element: IrElement) {
+                  element.acceptChildren(this, null)
+                }
+
+                override fun visitSimpleFunction(declaration: IrSimpleFunction) {
+                  restore(declaration, pluginContext, messageCollector)
+                }
+              },
+              null,
+          )
+          buildLocalClassFakeOverrides(restoredIrFunctions, pluginContext)
+          resolveFakeOverrideSymbols(restoredIrFunctions)
+          // Module-scope bodies can carry calls whose callee is an unbound fake override
+          // (inherited member): nothing downstream can resolve the owner and the JVM
+          // backend crashes reading it. Rebind such callees to the matching declared
+          // member of the receiver's class, grounded by the enclosing function's FIR.
+          // Anything still unbound afterwards keeps the previous behavior.
+          val funStack = ArrayDeque<IrSimpleFunction>()
+          moduleFragment.acceptChildren(
+              object : IrElementVisitorVoidCompat() {
+                override fun visitElement(element: IrElement) {
+                  if (element is IrSimpleFunction) funStack.addLast(element)
+                  if (element is IrCall) {
+                    try {
+                      element.symbol.owner
+                    } catch (_: IllegalStateException) {
+                      funStack
+                          .lastOrNull()
+                          ?.let { firFunctionOf(it)?.body }
+                          ?.let { firBody ->
+                            bindCallee(element, firBody, pluginContext)
+                          }
+                    }
+                  }
+                  element.acceptChildren(this, null)
+                  if (element is IrSimpleFunction) funStack.removeLast()
+                }
+              },
+              null,
+          )
+        }
+      }
+
+  /**
+   * Restored bodies are converted after fir2ir built the fake overrides of the module's classes, so
+   * an anonymous object of a kept body has none, and a call to one of its inherited members cannot
+   * be resolved. Builds them as fir2ir does (`Fir2IrPipeline.buildFakeOverrides`), each object
+   * before the objects nested in it. Reflective like [resolveFakeOverrideSymbols]; an object it
+   * cannot handle is left to the backend, which fails loud.
+   */
+  private fun buildLocalClassFakeOverrides(
+      functions: Collection<IrSimpleFunction>,
+      pluginContext: IrPluginContext,
+  ) {
+    val localClasses = mutableListOf<IrClass>()
+    for (function in functions) {
+      function.body?.acceptChildren(
+          object : IrElementVisitorVoidCompat() {
+            override fun visitElement(element: IrElement) {
+              if (element is IrClass) localClasses += element
+              element.acceptChildren(this, null)
+            }
+          },
+          null,
+      )
+    }
+    if (localClasses.isEmpty()) return
+    reflectiveOrNull {
+      val storage =
+          Fir2IrPluginContext::class.java.declaredField("c").get(pluginContext)
+              as Fir2IrComponentsStorage
+      // A constructor this compiler version does not have leaves the objects to the backend, as a
+      // missing class does (`firstOrNull`: `single` would throw past [reflectiveOrNull]).
+      val delegatedStrategyConstructor =
+          Class.forName("org.jetbrains.kotlin.fir.backend.Fir2IrDelegatedMembersGenerationStrategy")
+              .constructors
+              .firstOrNull { it.parameterCount == 5 } ?: return
+      // No delegation info: the keepability check rejects objects with delegated supertypes.
+      val delegatedStrategy =
+          delegatedStrategyConstructor.newInstance(
+              pluginContext.irFactory,
+              pluginContext.irBuiltIns,
+              storage.extensions,
+              emptyMap<Any, Any>(),
+              null,
+          )
+      // JVM: generic clashes from one supertype are allowed, and published API overrides from
+      // other modules are not.
+      val strategyConstructor =
+          Class.forName("org.jetbrains.kotlin.fir.backend.Fir2IrFakeOverrideStrategy")
+              .constructors
+              .firstOrNull { it.parameterCount == 3 } ?: return
+      val strategy = strategyConstructor.newInstance(true, true, delegatedStrategy)
+      val typeSystem =
+          Class.forName("org.jetbrains.kotlin.backend.jvm.JvmIrTypeSystemContext")
+              .getConstructor(IrBuiltIns::class.java)
+              .newInstance(pluginContext.irBuiltIns)
+      val builderClass = Class.forName("org.jetbrains.kotlin.ir.overrides.IrFakeOverrideBuilder")
+      val builderConstructor =
+          builderClass.constructors.firstOrNull { it.parameterCount == 3 } ?: return
+      val builder =
+          builderConstructor.newInstance(
+              typeSystem,
+              strategy,
+              storage.extensions.externalOverridabilityConditions,
+          )
+      val build =
+          builderClass.getMethod(
+              "buildFakeOverridesForClass",
+              IrClass::class.java,
+              Boolean::class.javaPrimitiveType,
+          )
+      for (irClass in localClasses) build.invoke(builder, irClass, false)
+      strategy.javaClass.methods
+          .firstOrNull { it.name == "clearFakeOverrideFields" }
+          ?.invoke(strategy)
+    }
+  }
+
+  /**
+   * Restored bodies are converted after fir2ir resolved its special fake-override symbols, so a
+   * call to an inherited member (a fake override of a library class, for example) still names an
+   * unbound [org.jetbrains.kotlin.ir.symbols.impl.IrFakeOverrideSymbolBase], and the JVM backend
+   * crashes reading its owner. Runs the compiler's own resolver over those bodies, as fir2ir does
+   * for the rest of the module. Reflective because its constructor differs across compiler
+   * versions; anything it cannot resolve is left to [bindCallee].
+   */
+  private fun resolveFakeOverrideSymbols(functions: Collection<IrSimpleFunction>) {
+    if (functions.isEmpty()) return
+    val visitor =
+        try {
+          val resolverClass =
+              Class.forName(
+                  "org.jetbrains.kotlin.backend.common.actualizer.SpecialFakeOverrideSymbolsResolver",
+              )
+          val visitorClass =
+              Class.forName(
+                  "org.jetbrains.kotlin.backend.common.actualizer.SpecialFakeOverrideSymbolsResolverVisitor",
+              )
+          val constructor =
+              resolverClass.constructors.firstOrNull { it.parameterCount == 0 } ?: return
+          visitorClass.getConstructor(resolverClass).newInstance(constructor.newInstance())
+              as IrElementVisitorVoidCompat
+        } catch (_: ReflectiveOperationException) {
+          return
+        } catch (_: ClassCastException) {
+          return
+        }
+    for (function in functions) {
+      try {
+        function.accept(visitor, null)
+      } catch (_: IllegalStateException) {
+        // No override found for some symbol: bindCallee gets the remaining ones.
+      }
+    }
+  }
+
+  private fun restore(
+      function: IrSimpleFunction,
+      pluginContext: IrPluginContext,
+      messageCollector: MessageCollector,
+  ) {
+    val firFunction = firFunctionOf(function) ?: return
+    // A numbering donor converts at its own visit, before any consumer needs its side effect.
+    if (convertNumberingDonor(function, firFunction, pluginContext, messageCollector)) return
+    if (firFunction !in keptFirFunctions) return
+    // A deferred consumer restores only once all of its donors converted cleanly behind kept
+    // callees: every in-module symbol on every consumption path must be present for the IR-time
+    // inlining to reproduce the full compilation's numbering (library reified terminals regenerate
+    // from the dependency in every compilation, so they need no keeping).
+    numberingDonors[firFunction]?.let { donors ->
+      fun isDonorReady(donor: InlineBodyKeepability.TransitiveDonor): Boolean =
+          donorConverted[donor.donor] == true &&
+              donor.callees.all { callee ->
+                donor.terminals.any { it === callee } ||
+                    keptFirFunctions.any { it.symbol === callee }
+              }
+      if (!donors.all(::isDonorReady)) {
+        if (firFunction in keptFirFunctions) {
+          keptFirFunctions -= firFunction
+          skipBody(
+              messageCollector,
+              functionDisplayName(firFunction),
+              (donors.firstOrNull { !isDonorReady(it) } ?: donors.first()).reason,
+          )
+        }
+        return
+      }
+    }
+    val name = "${firFunction.symbol.callableId}"
+    val body =
+        try {
+          convertBody(pluginContext, function, firFunction)
+        } catch (e: Throwable) {
+          val cause = (e as? InvocationTargetException)?.targetException ?: e
+          when {
+            isKosabiCompilerInternalsFailure(e) ->
+                reportCompilerInternalsFailure(messageCollector, cause)
+            e is Exception -> skipBody(messageCollector, name, "converting it to IR failed: $cause")
+            else -> throw e
+          }
+          return
+        }
+    var hasError = false
+    body.acceptChildren(
+        object : IrElementVisitorVoidCompat() {
+          override fun visitElement(element: IrElement) {
+            if (element is IrErrorExpression) hasError = true
+            element.acceptChildren(this, null)
+          }
+        },
+        null,
+    )
+    if (hasError) {
+      skipBody(messageCollector, name, "its IR contains error expressions")
+      return
+    }
+    foldOwnConsts(body)
+    function.body = body
+    if (!restoreDefaultValues(pluginContext, function, firFunction, messageCollector, name)) return
+    restoredIrFunctions += function
+  }
+
+  // Converts a numbering donor for its IR-time side effect: the donor method lowers real so the
+  // kept consumers behind it number their local classes exactly as in a full compile, and the
+  // bytecode sanitizer stubs it post-codegen. Returns true when [firFunction] is a donor. Any
+  // failure strips every waiting consumer with the transitive reason. Donor defaults are not
+  // restored: the stubbed method is discarded.
+  private fun convertNumberingDonor(
+      function: IrSimpleFunction,
+      firFunction: FirFunction,
+      pluginContext: IrPluginContext,
+      messageCollector: MessageCollector,
+  ): Boolean {
+    val consumers = donorConsumers[firFunction] ?: return false
+    val identity = donorMethods[firFunction]
+    if (identity == null) {
+      for ((kept, reason) in consumers) {
+        keptFirFunctions -= kept
+        skipBody(messageCollector, functionDisplayName(kept), reason)
+      }
+      donorConverted[firFunction] = false
+      return true
+    }
+    val body =
+        try {
+          convertBody(pluginContext, function, firFunction)
+        } catch (e: Throwable) {
+          val cause = (e as? InvocationTargetException)?.targetException ?: e
+          if (isKosabiCompilerInternalsFailure(e)) {
+            reportCompilerInternalsFailure(messageCollector, cause)
+            for ((kept, _) in consumers) keptFirFunctions -= kept
+          } else if (e is Exception) {
+            for ((kept, reason) in consumers) {
+              if (keptFirFunctions.remove(kept)) {
+                skipBody(messageCollector, functionDisplayName(kept), reason)
+              }
+            }
+          } else {
+            throw e
+          }
+          donorConverted[firFunction] = false
+          return true
+        }
+    var hasError = false
+    body.acceptChildren(
+        object : IrElementVisitorVoidCompat() {
+          override fun visitElement(element: IrElement) {
+            if (element is IrErrorExpression) hasError = true
+            element.acceptChildren(this, null)
+          }
+        },
+        null,
+    )
+    if (hasError) {
+      for ((kept, reason) in consumers) {
+        if (keptFirFunctions.remove(kept)) {
+          skipBody(messageCollector, functionDisplayName(kept), reason)
+        }
+      }
+      donorConverted[firFunction] = false
+      return true
+    }
+    foldOwnConsts(body)
+    function.body = body
+    restoredIrFunctions += function
+    numberingDonorMethods += identity
+    donorConverted[firFunction] = true
+    return true
+  }
+
+  // The JVM internal name of the class owning [donor]: package segments joined with `/`,
+  // nested classes with `$`. A top-level donor lives in the file facade. Null when it cannot
+  // be established exactly (fail closed: without the owner the donor cannot be stubbed
+  // post-codegen, so its consumers are rejected instead).
+  private fun donorOwnerInternalName(donor: FirFunction, firFile: FirFile): String? {
+    donor.symbol.callableId?.classId?.let { classId ->
+      if (classId.isLocal) return null
+      val pkg = classId.packageFqName.asString()
+      val pkgPrefix = if (pkg.isEmpty()) "" else pkg.replace('.', '/') + "/"
+      return pkgPrefix + classId.relativeClassName.asString().replace('.', '$')
+    }
+    val pkg = firFile.packageDirective.packageFqName.asString()
+    val pkgPrefix = if (pkg.isEmpty()) "" else pkg.replace('.', '/') + "/"
+    return fileFacadeInternalName(firFile)
+  }
+
+  /**
+   * The exact post-codegen identity of [donor] for the stubber, or null when it cannot be
+   * established. Only public donors are reconstructed: private declarations never reach codegen,
+   * and internal JVM names carry module mangling the descriptor cannot name.
+   */
+  private fun donorMethod(
+      donor: InlineBodyKeepability.TransitiveDonor,
+      firFile: FirFile,
+  ): DonorMethod? {
+    val desc = donor.donorDesc ?: return null
+    val (owner, name) = donorMethodIdentity(donor.donor, firFile) ?: return null
+    return DonorMethod(owner, name, desc)
+  }
+
+  private fun donorMethodIdentity(donor: FirFunction, firFile: FirFile): Pair<String, String>? {
+    // Public donors stub by source name. Top-level `internal fun` keeps its source name on JVM
+    // (driver-verified on master: `public static final` with no suffix), so internal donors with
+    // no class owner stub the same way. Internal class/object/companion members mangle and stay
+    // Tier-2, as do private declarations (never reach codegen).
+    val visibility = (donor as? FirMemberDeclaration)?.status?.visibility ?: return null
+    val callableId = donor.symbol.callableId ?: return null
+    if (
+        visibility != Visibilities.Public &&
+            (visibility != Visibilities.Internal || callableId.classId != null)
+    ) {
+      return null
+    }
+    val name = donorJvmName(donor) ?: return null
+    val owner = donorOwnerInternalName(donor, firFile) ?: return null
+    return owner to name
+  }
+
+  // The donor's JVM name: its `@JvmName`, or its source name. The donor is always public or
+  // top-level internal here (see [donorMethodIdentity]), so the source name is exact.
+  // Value-class/unsigned-param donors are excluded via a null descriptor before this runs.
+  private fun donorJvmName(donor: FirFunction): String? {
+    jvmNameAnnotationValue(donor.annotations)?.let {
+      return it
+    }
+    return (donor.symbol as? FirNamedFunctionSymbol)?.name?.asString()
+  }
+
+  // The internal name of the file facade for [firFile]: its `@JvmName` (a dotted name carries its
+  // own package), or the capitalized file stem with `Kt` (non-identifier ASCII characters become
+  // `_`, as the backend sanitizes them; anything exotic fails closed below). A
+  // `@JvmMultifileClass` part is named `<facade>__<File>Kt`; without `@JvmName` there is no exact
+  // part name.
+  private fun fileFacadeInternalName(firFile: FirFile): String? {
+    val pkg = firFile.packageDirective.packageFqName.asString()
+    val pkgPrefix = if (pkg.isEmpty()) "" else pkg.replace('.', '/') + "/"
+    // Backend identifier sanitization, ASCII-only and provably exact: anything else fails
+    // closed. A leading digit or a `$` has no proven mapping either.
+    val raw = firFile.name.substringAfterLast('/').substringBeforeLast('.')
+    if (raw.isEmpty() || raw.first().isDigit() || raw.any { it.code > 127 || it == '$' }) {
+      return null
+    }
+    val stem =
+        raw.map { if (it.isLetterOrDigit() || it == '_') it else '_' }
+            .joinToString("")
+            .replaceFirstChar {
+              it.uppercase()
+            }
+    val jvmName = jvmNameAnnotationValue(firFile.annotations)
+    if (hasJvmAnnotation(firFile.annotations, "JvmMultifileClass")) {
+      val facade = jvmName ?: return null
+      return if ('.' in facade) facade.replace('.', '/') + "__" + stem + "Kt"
+      else pkgPrefix + facade + "__" + stem + "Kt"
+    }
+    if (jvmName != null) {
+      return if ('.' in jvmName) jvmName.replace('.', '/') else pkgPrefix + jvmName
+    }
+    return pkgPrefix + stem + "Kt"
+  }
+
+  private fun jvmNameAnnotationValue(annotations: List<FirAnnotation>): String? {
+    for (annotation in annotations) {
+      val classId =
+          (annotation.annotationTypeRef.coneTypeOrNull as? ConeClassLikeType)?.lookupTag?.classId
+              ?: continue
+      if (
+          classId.packageFqName.asString() == "kotlin.jvm" &&
+              classId.shortClassName.asString() == "JvmName"
+      ) {
+        val name =
+            (annotation.argumentMapping.mapping.values.firstOrNull() as? FirLiteralExpression)
+                ?.value as? String
+        if (name != null) return name
+      }
+    }
+    return null
+  }
+
+  private fun hasJvmAnnotation(annotations: List<FirAnnotation>, short: String): Boolean =
+      annotations.any { annotation ->
+        val classId =
+            (annotation.annotationTypeRef.coneTypeOrNull as? ConeClassLikeType)?.lookupTag?.classId
+                ?: return@any false
+        classId.packageFqName.asString() == "kotlin.jvm" &&
+            classId.shortClassName.asString() == short
+      }
+
+  private val FirElement.coneTypeOrNull: ConeKotlinType?
+    get() = (this as? FirResolvedTypeRef)?.coneType
+
+  private fun firFunctionOf(function: IrSimpleFunction): FirFunction? =
+      (function.metadata as? FirMetadataSource.Function)?.fir
+
+  // Restores the parameter defaults the body-skipping conversion stubbed: the backend builds the
+  // `$default` bridge from them. Anything unconvertible keeps the old behavior: a loud skip.
+  @Suppress(
+      "OPT_IN_USAGE_ERROR",
+  ) // compatValueParameters carries a removal deprecation on the 2.3 bucket.
+  private fun restoreDefaultValues(
+      pluginContext: IrPluginContext,
+      function: IrFunction,
+      firFunction: FirFunction,
+      messageCollector: MessageCollector,
+      name: String,
+  ): Boolean {
+    val firDefaults = firFunction.valueParameters.map { it.defaultValue }
+    if (firDefaults.all { it == null }) {
+      // No defaults in FIR: clear any skip-stubs so a plain function results.
+      function.compatValueParameters.forEach { it.defaultValue = null }
+      return true
+    }
+    if (firDefaults.size != regularParameters(function, firFunction).size) {
+      skipBody(messageCollector, name, "its parameter list changed shape during conversion")
+      return false
+    }
+    val converter =
+        defaultExpressionConverter()
+            ?: run {
+              skipBody(messageCollector, name, "its default values need a newer fir2ir bridge")
+              return false
+            }
+    val restored =
+        try {
+          convertDefaults(pluginContext, function, firFunction, firDefaults, converter)
+        } catch (e: Throwable) {
+          val cause = (e as? InvocationTargetException)?.targetException ?: e
+          if (isKosabiCompilerInternalsFailure(e)) {
+            reportCompilerInternalsFailure(messageCollector, cause)
+          } else if (e is Exception) {
+            skipBody(messageCollector, name, "converting a default value to IR failed: $cause")
+          } else {
+            throw e
+          }
+          return false
+        }
+    if (!restored) {
+      skipBody(messageCollector, name, "a default value did not convert cleanly")
+      return false
+    }
+    return true
+  }
+
+  // The IR counterparts of FIR's `valueParameters`: [compatValueParameters] also holds the context
+  // parameters, first, which FIR keeps apart.
+  private fun regularParameters(function: IrFunction, firFunction: FirFunction) =
+      function.compatValueParameters.drop(firFunction.contextParameters.size)
+
+  // Entry to fir2ir's expression converter across compiler versions (via its `$default` bridge
+  // when it has trailing defaulted parameters). Null keeps the old behavior: a loud skip. The third
+  // argument is the expected type, which fir2ir passes for a default value (the parameter's type):
+  // it inserts the implicit not-null check of a platform-typed value. Dropped where the converter
+  // takes none.
+  private fun defaultExpressionConverter(): ((Any, Any, ConeKotlinType?) -> IrExpression?)? {
+    val visitorClass = Fir2IrVisitor::class.java
+    val instance =
+        visitorClass.methods.singleOrNull {
+          it.name.startsWith("convertToIrExpression\$") &&
+              !it.name.endsWith("\$default") &&
+              !Modifier.isStatic(it.modifiers) &&
+              it.returnType == IrExpression::class.java &&
+              it.parameterTypes.isNotEmpty() &&
+              it.parameterTypes[0] == FirExpression::class.java
+        } ?: return null
+    if (instance.parameterTypes.size == 1) {
+      return { visitor, expression, _ -> instance.invoke(visitor, expression) as? IrExpression }
+    }
+    val bridge =
+        visitorClass.methods.singleOrNull {
+          it.name == instance.name + "\$default" &&
+              Modifier.isStatic(it.modifiers) &&
+              it.returnType == IrExpression::class.java &&
+              it.parameterTypes.size == instance.parameterTypes.size + 3 &&
+              it.parameterTypes[0] == visitorClass &&
+              it.parameterTypes.drop(1).dropLast(2) == instance.parameterTypes.toList() &&
+              it.parameterTypes[instance.parameterTypes.size + 1] == Int::class.javaPrimitiveType &&
+              it.parameterTypes[instance.parameterTypes.size + 2] == Any::class.java
+        } ?: return null
+    // Mask out every trailing parameter so the bridge substitutes its own defaults; the dummy
+    // arguments are never read, they only satisfy the JVM signature (primitives need real zeros).
+    val mask = ((1 shl instance.parameterTypes.size) - 1) xor 1
+    val dummies: List<Any?> =
+        instance.parameterTypes.drop(1).map {
+          when (it) {
+            Boolean::class.javaPrimitiveType -> false
+            Int::class.javaPrimitiveType -> 0
+            Long::class.javaPrimitiveType -> 0L
+            else -> null
+          }
+        }
+    val expectedTypeIndex = instance.parameterTypes.indexOf(ConeKotlinType::class.java)
+    return { visitor, expression, expectedType ->
+      val arguments = dummies.toMutableList()
+      var argumentMask = mask
+      if (expectedType != null && expectedTypeIndex > 0) {
+        arguments[expectedTypeIndex - 1] = expectedType
+        argumentMask = argumentMask and (1 shl expectedTypeIndex).inv()
+      }
+      bridge.invoke(null, visitor, expression, *arguments.toTypedArray(), argumentMask, null)
+          as? IrExpression
+    }
+  }
+
+  @Suppress("OPT_IN_USAGE_ERROR") // See restoreDefaultValues.
+  private fun convertDefaults(
+      pluginContext: IrPluginContext,
+      irFunction: IrFunction,
+      firFunction: FirFunction,
+      firDefaults: List<org.jetbrains.kotlin.fir.expressions.FirExpression?>,
+      converter: (Any, Any, ConeKotlinType?) -> IrExpression?,
+  ): Boolean {
+    val storage =
+        Fir2IrPluginContext::class.java.declaredField("c").get(pluginContext)
+            as Fir2IrComponentsStorage
+    val scope =
+        Fir2IrComponentsStorage::class.java.declaredField("conversionScope").get(storage)
+            as Fir2IrConversionScope
+    val skipBodies = Fir2IrConfiguration::class.java.declaredField("skipBodies")
+    val remapperEnabled = remapperEnabledField()
+    val parents =
+        generateSequence(irFunction.parent) { (it as? IrDeclaration)?.parent }.toList().asReversed()
+    return withParents(scope, parents, 0) {
+      scope.withParent(irFunction) {
+        scope.withFunction(irFunction) {
+          val declarations = storage.declarationStorage
+          val configuration = storage.configuration
+          val remapping = storage.symbolsMappingForLazyClasses
+          val remapped = remapperEnabled.getBoolean(remapping)
+          val skipped = skipBodies.getBoolean(configuration)
+          skipBodies.setBoolean(configuration, false)
+          remapperEnabled.setBoolean(remapping, false)
+          try {
+            declarations.enterScope(irFunction.symbol)
+            Fir2IrDeclarationStorage::class
+                .java
+                .getMethod("putParametersInScope", IrFunction::class.java, FirFunction::class.java)
+                .invoke(declarations, irFunction, firFunction)
+            var ok = true
+            for ((index, firDefault) in firDefaults.withIndex()) {
+              val irParameter = regularParameters(irFunction, firFunction)[index]
+              if (firDefault == null) {
+                irParameter.defaultValue = null
+                continue
+              }
+              val converted =
+                  converter.invoke(
+                      storage.fir2IrVisitor,
+                      firDefault,
+                      firFunction.valueParameters[index].returnTypeRef.coneType,
+                  )
+              if (converted == null) {
+                ok = false
+                break
+              }
+              var hasError = converted is IrErrorExpression
+              converted.acceptChildren(
+                  object : IrElementVisitorVoidCompat() {
+                    override fun visitElement(element: IrElement) {
+                      if (element is IrErrorExpression) hasError = true
+                      element.acceptChildren(this, null)
+                    }
+                  },
+                  null,
+              )
+              if (hasError) {
+                ok = false
+                break
+              }
+              irParameter.defaultValue =
+                  pluginContext.irFactory.createExpressionBody(-1, -1, converted)
+            }
+            ok
+          } finally {
+            skipBodies.setBoolean(configuration, skipped)
+            remapperEnabled.setBoolean(remapping, remapped)
+            declarations.leaveScope(irFunction.symbol)
+          }
+        }
+      }
+    }
+  }
+
+  // Pre-folds reads of healthy same-module consts to literals in a restored kept body.
+  // Without this, stock ConstEvaluationLowering misfires on a const-read feeding an
+  // interpreted call whose callee abi-gen stubbed to an empty body: the call looks
+  // trivially evaluable, execution yields a non-const, and the evaluated-const tracker
+  // throws "Cannot convert IrExpression to ConstantValue". The literal form compiles
+  // cleanly, and callers inlining this body would fold the const themselves. Reads of
+  // non-literal-initialized consts are left alone (the keep rule already scoped them).
+  private fun foldOwnConsts(body: IrBlockBody) {
+    body.transformChildren(
+        object : IrElementTransformerVoid() {
+          override fun visitGetField(expression: IrGetField): IrExpression {
+            return foldConstRead(expression) ?: super.visitGetField(expression)
+          }
+
+          override fun visitCall(expression: IrCall): IrExpression {
+            return foldConstRead(expression) ?: super.visitCall(expression)
+          }
+        },
+        null,
+    )
+  }
+
+  // Reads of a `const val` usually reach IR as a getter call; field-initializer
+  // positions may carry them as direct field reads instead. Fold either shape.
+  // A healthy const's initializer can reference another healthy const
+  // (`const val DERIVED = BASE`): resolve the chain to its literal, mirroring
+  // the keep gate, or the kept body reaches stock ConstEvaluationLowering with
+  // an unfoldable read and misfires on the stubbed callee.
+  private fun foldConstLiteral(property: FirProperty): Any? = foldableConstLiteral(property)?.value
+
+  private fun foldConstRead(expression: IrCall): IrExpression? {
+    // An unresolvable owner (notably a fake-override callee for an inherited member,
+    // whose owner throws) can never be a same-module const read; leave such calls alone.
+    val callee =
+        try {
+          expression.symbol.owner
+        } catch (_: IllegalStateException) {
+          return null
+        }
+    // The corresponding property's owner throws the same way for fake overrides (2.4 binds
+    // them lazily); a const read is always a plain declared property.
+    val property =
+        try {
+          callee.correspondingPropertySymbol?.owner
+        } catch (_: IllegalStateException) {
+          null
+        }
+            as? IrProperty ?: return null
+    val fir = (property.metadata as? FirMetadataSource.Property)?.fir ?: return null
+    if (!isFoldableConst(fir)) return null
+    val value = foldConstLiteral(fir) ?: return null
+    return irConstFor(
+        value,
+        expression.type,
+        expression.startOffset,
+        expression.endOffset,
+    )
+  }
+
+  private fun foldConstRead(expression: IrGetField): IrExpression? {
+    // Field reads resolve the same way: a fake-override field (inherited const) has no
+    // owner in 2.4 and is never a foldable same-module const read.
+    val field =
+        try {
+          expression.symbol.owner
+        } catch (_: IllegalStateException) {
+          return null
+        }
+    val property =
+        try {
+          field.correspondingPropertySymbol?.owner
+        } catch (_: IllegalStateException) {
+          null
+        }
+            as? IrProperty ?: return null
+    val fir = (property.metadata as? FirMetadataSource.Property)?.fir ?: return null
+    if (!isFoldableConst(fir)) return null
+    val value = foldConstLiteral(fir) ?: return null
+    return irConstFor(
+        value,
+        expression.type,
+        expression.startOffset,
+        expression.endOffset,
+    )
+  }
+
+  private fun irConstFor(
+      value: Any?,
+      type: IrType,
+      startOffset: Int,
+      endOffset: Int,
+  ): IrExpression? =
+      when (value) {
+        is String -> IrConstImpl.string(startOffset, endOffset, type, value)
+        is Int -> IrConstImpl.int(startOffset, endOffset, type, value)
+        is Long -> {
+          // Raw FIR keeps integer literals as the parsed Long even for Int/Short/Byte
+          // consts; narrow by the const's type like fir2ir toIrConst, or the backend
+          // emits a long where an int is consumed.
+          when (((type as? IrSimpleType)?.classifier as? IrClassSymbol)?.owner?.name?.asString()) {
+            "Int",
+            "UInt" -> IrConstImpl.int(startOffset, endOffset, type, value.toInt())
+            "Short",
+            "UShort" -> IrConstImpl.short(startOffset, endOffset, type, value.toShort())
+            "Byte",
+            "UByte" -> IrConstImpl.byte(startOffset, endOffset, type, value.toByte())
+            else -> IrConstImpl.long(startOffset, endOffset, type, value)
+          }
+        }
+        is Short -> IrConstImpl.short(startOffset, endOffset, type, value)
+        is Byte -> IrConstImpl.byte(startOffset, endOffset, type, value)
+        is Char -> IrConstImpl.char(startOffset, endOffset, type, value)
+        is Boolean -> IrConstImpl.boolean(startOffset, endOffset, type, value)
+        is Float -> IrConstImpl.float(startOffset, endOffset, type, value)
+        is Double -> IrConstImpl.double(startOffset, endOffset, type, value)
+        else -> null
+      }
+
+  /**
+   * Converts the FIR body of [irFunction] with the components of the module's fir2ir run, so it
+   * refers to exactly the IR declarations the rest of the module was converted to. fir2ir ran with
+   * `skipBodies`, which has no per-function exemption, and the members used here are not public
+   * API; a member that a compiler version lacks fails the compilation (see
+   * [isKosabiCompilerInternalsFailure]).
+   */
+  private fun convertBody(
+      pluginContext: IrPluginContext,
+      irFunction: IrSimpleFunction,
+      firFunction: FirFunction,
+  ): IrBlockBody {
+    val storage =
+        Fir2IrPluginContext::class.java.declaredField("c").get(pluginContext)
+            as Fir2IrComponentsStorage
+    val scope =
+        Fir2IrComponentsStorage::class.java.declaredField("conversionScope").get(storage)
+            as Fir2IrConversionScope
+    val skipBodies = Fir2IrConfiguration::class.java.declaredField("skipBodies")
+    val remapperEnabled = remapperEnabledField()
+    val firBody = firFunction.body ?: error("no FIR body")
+    val parents =
+        generateSequence(irFunction.parent) { (it as? IrDeclaration)?.parent }.toList().asReversed()
+    return withParents(scope, parents, 0) {
+      scope.withParent(irFunction) {
+        scope.withFunction(irFunction) {
+          val declarations = storage.declarationStorage
+          // Lambdas in the body are converted through the member generator, which reads skipBodies.
+          val configuration = storage.configuration
+          val remapping = storage.symbolsMappingForLazyClasses
+          val remapped = remapperEnabled.getBoolean(remapping)
+          val skipped = skipBodies.getBoolean(configuration)
+          skipBodies.setBoolean(configuration, false)
+          remapperEnabled.setBoolean(remapping, false)
+          try {
+            declarations.enterScope(irFunction.symbol)
+            Fir2IrDeclarationStorage::class
+                .java
+                .getMethod("putParametersInScope", IrFunction::class.java, FirFunction::class.java)
+                .invoke(declarations, irFunction, firFunction)
+            val converter = convertToIrBlockBodyMethod()
+            val body =
+                (if (converter.parameterCount == 1) {
+                  converter.invoke(storage.fir2IrVisitor, firBody)
+                } else {
+                  // The newer API's null prologue is the ordinary block-conversion default.
+                  converter.invoke(storage.fir2IrVisitor, firBody, null)
+                })
+                    as IrBlockBody
+            body
+          } finally {
+            skipBodies.setBoolean(configuration, skipped)
+            remapperEnabled.setBoolean(remapping, remapped)
+            declarations.leaveScope(irFunction.symbol)
+          }
+        }
+      }
+    }
+  }
+
+  // A separately converted body can carry calls whose callee is an unbound fake override
+  // (inherited member): module-scope fake-override binding already ran, so nothing downstream
+  // can resolve the owner and the JVM backend crashes reading it. Rebind such callees to the
+  // matching declared member of the receiver's class, resolved through the plugin context.
+  // Anything still unbound afterwards keeps the previous behavior.
+  // Collects the (declaring class, name) of every resolved function call in a FIR body.
+  // Lowering changes the call count, so IR calls never pair positionally with these;
+  // matching runs by name instead. FIR resolution sees through fake overrides to the
+  // real declaration, so the class only scopes nothing: names match across the set.
+  private fun collectFirCallNames(element: FirElement, out: MutableSet<String>) {
+    if (element is FirFunctionCall) {
+      (element.calleeReference as? FirNamedReference)?.name?.asString()?.let(out::add)
+    }
+    element.acceptChildren(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            collectFirCallNames(element, out)
+          }
+        },
+        null,
+    )
+  }
+
+  private fun bindCallee(
+      call: IrCall,
+      firBody: FirBlock,
+      pluginContext: IrPluginContext,
+  ) {
+    val names = mutableSetOf<String>()
+    collectFirCallNames(firBody, names)
+    if (names.isEmpty()) return
+    // The receiver's class as converted at module scope carries bound declarations,
+    // including its own (bound) fake overrides, which preserve virtual dispatch. Require
+    // a unique name match so overloads never rebind to the wrong target.
+    // (dispatchReceiver.type is an IR type: ConeClassLikeType never matches here.)
+    val receiverType = call.dispatchReceiver?.type as? IrSimpleType ?: return
+    val irClass =
+        try {
+          (receiverType.classifier as? IrClassSymbol)?.owner
+        } catch (_: IllegalStateException) {
+          return
+        } ?: return
+    val sameNamed =
+        irClass.declarations
+            .filterIsInstance<IrSimpleFunction>()
+            .filter { it.name.asString() in names }
+            .filter {
+              try {
+                it.symbol.owner
+                true
+              } catch (_: IllegalStateException) {
+                false
+              }
+            }
+    // A single same-named bound member rebinds exactly (no overload, no wrong target).
+    if (sameNamed.size <= 1) {
+      val target = sameNamed.singleOrNull() ?: return
+      call.symbol = target.symbol
+      return
+    }
+    // Overloads share the name: match the call's arity and argument types against the
+    // candidates, then prefer the fake override, whose overridden chain preserves virtual
+    // dispatch through the receiver's class. The unbound original cannot supply its own
+    // chain, so matching runs candidate-side; anything still ambiguous keeps the previous
+    // behavior (no rebind).
+    val target = matchBySignature(call, sameNamed) ?: return
+    call.symbol = target.symbol
+  }
+
+  @Suppress("OPT_IN_USAGE_ERROR")
+  private fun matchBySignature(
+      call: IrCall,
+      candidates: List<IrSimpleFunction>,
+  ): IrSimpleFunction? {
+    val argCount = call.valueArgumentsCountCompat
+    val arityOk = candidates.filter { fn ->
+      val params = fn.compatValueParameters
+      argCount <= params.size &&
+          (argCount == params.size || params.drop(argCount).all { it.defaultValue != null })
+    }
+    if (arityOk.isEmpty()) return null
+    val argTypes = (0 until argCount).map { call.getValueArgumentCompat(it)?.type }
+    val typeOk = arityOk.filter { fn ->
+      (0 until argCount).all { i -> isApplicable(argTypes[i], fn.compatValueParameters[i].type) }
+    }
+    if (typeOk.size == 1) return typeOk[0]
+    if (typeOk.isEmpty()) return null
+    // Several overloads share the erased signature: keep virtual dispatch by taking the
+    // unique fake override, which routes through the receiver's overridden chain.
+    return typeOk.filter { it.isFakeOverride }.singleOrNull()
+  }
+
+  private fun isApplicable(argType: IrType?, paramType: IrType?): Boolean {
+    if (argType == null || paramType == null) return false
+    if (argType == paramType) return true
+    val paramClassifier = (paramType as? IrSimpleType)?.classifier
+    if (paramClassifier is IrTypeParameterSymbol) {
+      return try {
+        val upperBounds = paramClassifier.owner.superTypes
+        upperBounds.isNotEmpty() && upperBounds.all { isSubtypeOf(argType, it) }
+      } catch (_: IllegalStateException) {
+        false
+      }
+    }
+    return isSubtypeOf(argType, paramType)
+  }
+
+  private fun isSubtypeOf(argType: IrType, targetType: IrType): Boolean {
+    if (argType == targetType) return true
+    val target = erasedName(targetType) ?: return false
+    if (erasedName(argType) == target) return true
+    // Transitive supertype walk, depth-capped; an unreadable owner declines to match.
+    val seen = mutableSetOf<String>()
+    var frontier = supertypesOf(argType)
+    repeat(8) {
+      if (frontier.isEmpty()) return false
+      val next = mutableListOf<IrType>()
+      for (superType in frontier) {
+        val name = erasedName(superType) ?: continue
+        if (name == target) return true
+        if (seen.add(name)) next.addAll(supertypesOf(superType))
+      }
+      frontier = next
+    }
+    return false
+  }
+
+  private fun supertypesOf(type: IrType): List<IrType> =
+      try {
+        val classifier = (type as? IrSimpleType)?.classifier as? IrClassSymbol ?: return emptyList()
+        classifier.owner.superTypes
+      } catch (_: IllegalStateException) {
+        emptyList()
+      }
+
+  private fun erasedName(type: IrType): String? {
+    val classifier = (type as? IrSimpleType)?.classifier as? IrClassSymbol ?: return null
+    // The classifier owner may be unbound; a throwing read just declines to match.
+    return try {
+      classifier.owner.kotlinFqName.asString()
+    } catch (_: IllegalStateException) {
+      null
+    }
+  }
+
+  /**
+   * fir2ir converts every body before it builds the fake overrides and turns on its lazy-class
+   * symbol remapper; restored bodies are converted after that. With the remapper on, the
+   * declaration storage returns a fake-override property that it already cached as the built fake
+   * override, but it finds getters and backing fields by the symbol it cached, so every read of an
+   * inherited member property after the first one in the module converts to an error expression
+   * ("No getter or backing field found"). The conversion of restored bodies and defaults turns the
+   * remapper off, as fir2ir's own conversion runs, and [resolveFakeOverrideSymbols] binds the
+   * fake-override symbols afterwards.
+   */
+  private fun remapperEnabledField() =
+      Fir2IrSymbolsMappingForLazyClasses::class.java.declaredField("isRemapperEnabled")
+
+  private fun Class<*>.declaredField(name: String) =
+      getDeclaredField(name).apply { isAccessible = true }
+
+  // An `internal` member, so its JVM name ends in the compiler module's name: `fir2ir` up to Kotlin
+  // 2.3, `org_jetbrains_kotlin_fir2ir` from 2.4.
+  private fun convertToIrBlockBodyMethod() =
+      Fir2IrVisitor::class.java.methods.singleOrNull {
+        it.name.startsWith("convertToIrBlockBody\$") &&
+            !Modifier.isStatic(it.modifiers) &&
+            it.returnType == IrBlockBody::class.java &&
+            (it.parameterTypes.contentEquals(arrayOf(FirBlock::class.java)) ||
+                it.parameterTypes.contentEquals(arrayOf(FirBlock::class.java, List::class.java)))
+      }
+          ?: throw NoSuchMethodException(
+              "${Fir2IrVisitor::class.java.name}.convertToIrBlockBody(${FirBlock::class.java.name})",
+          )
+
+  // Recreates the conversion scope that fir2ir had at the function: the file, then each enclosing
+  // class from the outermost in.
+  private fun <R> withParents(
+      scope: Fir2IrConversionScope,
+      parents: List<IrDeclarationParent>,
+      index: Int,
+      body: () -> R,
+  ): R {
+    if (index == parents.size) return body()
+    val parent = parents[index]
+    if (parent !is IrClass) {
+      return scope.withParent(parent) { withParents(scope, parents, index + 1, body) }
+    }
+    return scope.withParent(parent) {
+      scope.withClass(parent) {
+        val firClass = (parent.metadata as? FirMetadataSource.Class)?.fir
+        if (firClass == null) {
+          withParents(scope, parents, index + 1, body)
+        } else {
+          var result: Result<R>? = null
+          scope.withContainingFirClass(firClass) {
+            result = runCatching { withParents(scope, parents, index + 1, body) }
+          }
+          result!!.getOrThrow()
+        }
+      }
+    }
+  }
+
+  /**
+   * The one decision for a body that cannot be kept: an empty body would miscompile every caller,
+   * so the compilation fails.
+   */
+  private fun skipBody(messageCollector: MessageCollector, name: String, reason: String) {
+    messageCollector.report(
+        CompilerMessageSeverity.ERROR,
+        "Kosabi inline bodies: the body of inline function `$name` cannot be kept in the " +
+            "source-only ABI: $reason. Its callers would inline an empty body. Remove `inline`, " +
+            "make the function private, or change its body; or set abi_generation_mode = \"class\".",
+    )
+  }
+}
+
+/**
+ * Whether [e] means that the compiler internals k2-jvm-abi-gen reaches by reflection do not exist
+ * in this Kotlin compiler (a renamed or changed member, or a value of an unexpected type), as
+ * opposed to a failure while converting one particular body. A Kotlin upgrade that breaks them
+ * would otherwise leave every kept body empty, so this fails the compilation instead of skipping
+ * the body.
+ */
+fun isKosabiCompilerInternalsFailure(e: Throwable): Boolean {
+  if (e is InvocationTargetException) return e.targetException is LinkageError
+  return e is ReflectiveOperationException || e is LinkageError || e is ClassCastException
+}
+
+internal fun reportCompilerInternalsFailure(messageCollector: MessageCollector, cause: Throwable) {
+  messageCollector.report(
+      CompilerMessageSeverity.ERROR,
+      "Kosabi inline bodies: the Kotlin compiler internals that k2-jvm-abi-gen uses to keep inline " +
+          "function bodies are missing in Kotlin ${KotlinCompilerVersion.VERSION} ($cause). " +
+          "k2-jvm-abi-gen must be updated for this compiler.",
+  )
+}
+
+/**
+ * Runs [block], a reflective use of compiler internals that differ across compiler versions: null
+ * when this version lacks or reshapes what [block] uses (a missing class or member, a member of the
+ * same arity with other parameter types or another result type, or a member that links against what
+ * is missing). Any other error that a member [block] invokes throws is rethrown: it is a real
+ * failure, not a version difference.
+ */
+inline fun <T> reflectiveOrNull(block: () -> T): T? =
+    try {
+      block()
+    } catch (e: InvocationTargetException) {
+      if (e.targetException is LinkageError) null else throw e.targetException
+    } catch (_: ReflectiveOperationException) {
+      null
+    } catch (_: LinkageError) {
+      null
+    } catch (_: IllegalArgumentException) {
+      null
+    } catch (_: ClassCastException) {
+      null
+    }
+
+/**
+ * The private top-level functions and properties that [keptBodies] (with their parameter defaults)
+ * call or read. The backend reaches them through synthetic `access$` accessors that it generates in
+ * the file facade, and it moves only the declarations still in their file into the facade, so the
+ * IR stripper keeps these, with stub bodies; a private class member needs no such exemption.
+ */
+internal fun privateFileMembersReachedFrom(
+    keptBodies: Collection<IrSimpleFunction>,
+): Set<IrDeclaration> {
+  val reached: MutableSet<IrDeclaration> = Collections.newSetFromMap(IdentityHashMap())
+  fun add(declaration: IrDeclaration?) {
+    if (
+        declaration is IrDeclarationWithVisibility &&
+            declaration.visibility == DescriptorVisibilities.PRIVATE &&
+            declaration.parent is IrFile
+    ) {
+      reached += declaration
+    }
+  }
+  val visitor =
+      object : IrElementVisitorVoidCompat() {
+        override fun visitElement(element: IrElement) {
+          // An unbound owner (a fake override, which 2.4 binds lazily) is never a top-level one.
+          when (element) {
+            is IrCall ->
+                runCatching {
+                      element.symbol.owner.let { it.correspondingPropertySymbol?.owner ?: it }
+                    }
+                    .getOrNull()
+                    ?.let(::add)
+            is IrFieldAccessExpression ->
+                runCatching {
+                      element.symbol.owner.let { it.correspondingPropertySymbol?.owner ?: it }
+                    }
+                    .getOrNull()
+                    ?.let(::add)
+          }
+          element.acceptChildren(this, null)
+        }
+      }
+  for (function in keptBodies) {
+    function.body?.accept(visitor, null)
+    function.compatValueParameters.forEach { it.defaultValue?.accept(visitor, null) }
+  }
+  return reached
+}

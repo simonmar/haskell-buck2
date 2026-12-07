@@ -6,14 +6,14 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//cxx:attrs.bzl", "BUILD_INFO_ATTR")
 load(
     "@prelude//cxx:link_groups_types.bzl",
     "LINK_GROUP_MAP_ATTR",
 )
 load("@prelude//cxx:transformation_spec.bzl", "TransformationResultProvider")
-load("@prelude//decls:cxx_rules.bzl", "BUILD_INFO_ATTR")
 load("@prelude//python:internal_tools.bzl", "PythonInternalToolsInfo")
-load("@prelude//python:toolchain.bzl", "PythonToolchainInfo")
+load("@prelude//python:toolchain.bzl", "PackageStyle", "PythonToolchainInfo")
 load("@prelude//python/linking:native.bzl", "process_native_linking")
 
 LinkProviders = provider(
@@ -63,6 +63,7 @@ cxx_implicit_attrs = {
     "preprocessor_flags": attrs.any(default = []),
     "raw_headers": attrs.set(attrs.source(), sorted = True, default = []),
     "_gen_build_info": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
+    "_gen_build_info_no_config": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
     "_generated_build_info_enabled": attrs.bool(default = False),
     "_generated_build_info_mode": attrs.enum(["full", "stable"], default = "stable"),
     "_generated_build_info_spec": BUILD_INFO_ATTR,
@@ -84,7 +85,7 @@ def _process_native_linking_rule_impl(ctx):
             raw_deps,
             python_toolchain,
             python_internal_tools,
-            ctx.attrs.package_style,
+            PackageStyle(ctx.attrs.package_style),
             ctx.attrs.allow_cache_upload,
             generated_build_info_invalidation_deps = ctx.attrs.generated_build_info_invalidation_deps,
             generated_build_info_invalidation_sources = ctx.attrs.generated_build_info_invalidation_sources,
@@ -112,7 +113,7 @@ process_native_linking_rule = rule(
         "dlopen_deps": attrs.list(attrs.dep(), default = []),
         "generated_build_info_invalidation_deps": attrs.list(attrs.dep(), default = []),
         "generated_build_info_invalidation_sources": attrs.list(attrs.source(), default = []),
-        "package_style": attrs.any(),
+        "package_style": attrs.string(),
         "rpath": attrs.string(),
         "shared_only_deps": attrs.list(attrs.dep(), default = []),
         "static_extension_utils": attrs.source(),
@@ -122,6 +123,7 @@ process_native_linking_rule = rule(
         ),
         "use_anon_target_for_analysis": attrs.bool(default = True),
         "_cxx_toolchain": attrs.dep(),
+        "_generate_build_info_after_link": attrs.bool(default = False),
         "_python_internal_tools": attrs.dep(),
         "_python_toolchain": attrs.dep(),
     }

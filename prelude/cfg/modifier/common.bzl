@@ -7,6 +7,7 @@
 # above-listed licenses.
 
 load("@prelude//:asserts.bzl", "asserts")
+load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
 load("@prelude//utils:graph_utils.bzl", "post_order_traversal")
 load(":asserts.bzl", "verify_normalized_modifier")
 load(":name.bzl", "cfg_name")
@@ -103,20 +104,9 @@ def get_modifier_info(refs: dict[str, ProviderCollection], modifier: Modifier, l
                     default = None
             elif key != "_type":
                 cfg_info = refs[key][ConfigurationInfo]
-                root_values = cfg_info.root_values
-                if cfg_info.values or root_values:
-                    buckconfig_values = cfg_info.values | root_values
-                    soft_error(
-                        "starlark_config_setting_non_empty_buckconfig_values_in_conditional_modifier",
-                        "config_setting `{}` defines buckconfig values {} which are NOT supported in conditional modifiers.\n".format(key, buckconfig_values)
-                        + "These buckconfig values are being IGNORED.\n\n"
-                        + "Action required: Remove the `values` and `root_values` parameters from this config_setting {} and use only `constraint_values` instead.\n".format(
-                            key
-                        )
-                        + "Note: This may become a hard error in the future to prevent silent misconfiguration.",
-                        quiet = True,
-                        stack = False,
-                    )
+
+                # FIXME(nero): A `config_setting` with `values` or `root_values` should be rejected
+                # here; conditional modifiers silently ignore them.
                 if sub_modifier:
                     sub_constraint_setting, sub_modifier_info = get_modifier_info(refs, sub_modifier, location)
                     constraint_settings.add(sub_constraint_setting)
@@ -253,6 +243,8 @@ def _json_to_location(j: dict[str, str]) -> ModifierLocation:
         return ModifierTargetLocation()
     fail("Internal error: cannot deserialize location `{}`".format(j))
 
+_ALIASES_LOCATION = "buck2/cfg/experimental/alias.bzl" if is_full_meta_repo() else "the `aliases` of the `set_cfg_constructor` call in the root `PACKAGE` file"
+
 def resolve_alias(modifier: Modifier, aliases: struct) -> list[Modifier]:
     if isinstance(modifier, ModifiersMatchInfo):
         fail("It should not be possible to specify a conditional modifier from command line")
@@ -262,7 +254,7 @@ def resolve_alias(modifier: Modifier, aliases: struct) -> list[Modifier]:
     resolved = getattr(aliases, modifier, None)
     if resolved:
         return resolved if isinstance(resolved, list) else [resolved]
-    fail("Found invalid modifier alias `{}`. A list of valid modifier aliases is in buck2/cfg/experimental/alias.bzl".format(modifier))
+    fail("Found invalid modifier alias `{}`. A list of valid modifier aliases is in {}".format(modifier, _ALIASES_LOCATION))
 
 def _get_constraint_setting_deps(modifier_info: ModifierInfo) -> list[TargetLabel]:
     deps = []

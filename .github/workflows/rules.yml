@@ -32,9 +32,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The version of buck2 in the nixpkgs that flake.lock pins, so that CI and
-  # `nix flake check` test with the same buck2. Update the two together.
-  BUCK2_VERSION: "2026-10-15"
+  # The buck2 release that the prelude was synced to. `nix flake check` tests
+  # with the buck2 of the nixpkgs that flake.lock pins instead, which can be
+  # an older release until nixpkgs has this one. When nixpkgs has it, update
+  # flake.lock too, so that the two test with the same buck2.
+  BUCK2_VERSION: "2026-12-01"
   # The bazel-remote that check_cache runs as a remote cache.
   BAZEL_REMOTE_VERSION: "2.6.3"
 

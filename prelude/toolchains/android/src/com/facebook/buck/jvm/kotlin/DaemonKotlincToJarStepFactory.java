@@ -40,19 +40,21 @@ import com.facebook.buck.step.isolatedsteps.common.CopyIsolatedStep;
 import com.facebook.buck.step.isolatedsteps.common.MakeCleanDirectoryIsolatedStep;
 import com.facebook.buck.step.isolatedsteps.common.MkdirIsolatedStep;
 import com.facebook.buck.step.isolatedsteps.java.JarDirectoryStep;
+import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import java.nio.file.Path;
-import java.util.Optional;
+import java.util.Objects;
 import java.util.stream.Collectors;
-import javax.annotation.Nullable;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Factory that creates Kotlin related compile build steps, but doesn't depend on any internal build
  * graph data structured. Intended to be used from the Daemon worker.
  */
+@Nullsafe(Nullsafe.Mode.LOCAL)
 public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<KotlinExtraParams> {
   static final PathMatcher KOTLIN_PATH_MATCHER = FileExtensionMatcher.of("kt");
   static final PathMatcher SRC_ZIP_MATCHER = GlobPatternMatcher.of("**.src.zip");
@@ -165,36 +167,37 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
 
       ImmutableList<AbsPath> kotlinHomeLibraries = extraParams.getKotlinHomeLibraries();
 
-      KaptStepsBuilder.prepareKaptProcessorsIfNeeded(
-          invokingRule,
-          buildCellRootPath,
-          steps,
-          buildTargetValueExtraParams,
-          extraParams.getJvmTarget(),
-          extraParams.getStandardLibraryClassPath(),
-          extraParams.getAnnotationProcessingClassPath(),
-          outputDirectory,
-          annotationGenFolder,
-          javacSourceBuilder,
-          reportsOutput,
-          parameters.getShouldTrackClassUsage(),
-          postKotlinCompilationSteps,
-          annotationProcessorParams,
-          extraParams.getExtraKotlincArguments(),
-          sourceFilePaths,
-          pathToSrcsList,
-          allClasspaths,
-          kotlinHomeLibraries,
-          kotlinc,
-          compilerOutputPaths,
-          buckOut,
-          extraParams.getKotlinCompilerPlugins(),
-          kotlinPluginGeneratedFullPath,
-          moduleName,
-          kotlinCDAnalytics,
-          sourceWithStubsAndKaptAndKspOutputBuilder,
-          sourceWithStubsAndKaptOutputBuilder,
-          extraParams.getLanguageVersion());
+      ImmutableList<AbsPath> kaptClasspaths =
+          KaptStepsBuilder.prepareKaptProcessorsIfNeeded(
+              invokingRule,
+              buildCellRootPath,
+              steps,
+              buildTargetValueExtraParams,
+              extraParams.getJvmTarget(),
+              extraParams.getStandardLibraryClassPath(),
+              extraParams.getAnnotationProcessingClassPath(),
+              outputDirectory,
+              annotationGenFolder,
+              javacSourceBuilder,
+              reportsOutput,
+              parameters.getShouldTrackClassUsage(),
+              postKotlinCompilationSteps,
+              annotationProcessorParams,
+              extraParams.getExtraKotlincArguments(),
+              sourceFilePaths,
+              pathToSrcsList,
+              allClasspaths,
+              kotlinHomeLibraries,
+              kotlinc,
+              compilerOutputPaths,
+              buckOut,
+              extraParams.getKotlinCompilerPlugins(),
+              kotlinPluginGeneratedFullPath,
+              moduleName,
+              kotlinCDAnalytics,
+              sourceWithStubsAndKaptAndKspOutputBuilder,
+              sourceWithStubsAndKaptOutputBuilder,
+              extraParams.getLanguageVersion());
       ImmutableList.Builder<AbsPath> compilationClasspathBuilder =
           buildCompilationClasspath(parameters, extraParams);
 
@@ -220,39 +223,41 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
           kotlinCDAnalytics,
           extraParams.getLanguageVersion());
 
-      prepareKspProcessorsIfNeeded(
-          Optional.ofNullable(actionMetadata),
-          extraParams,
-          invokingRule,
-          buildCellRootPath,
-          steps,
-          postKotlinCompilationSteps,
-          buildTargetValueExtraParams,
-          outputDirectory,
-          annotationGenFolder,
-          javacSourceBuilder,
-          reportsOutput,
-          parameters.getShouldTrackClassUsage(),
-          allClasspaths,
-          kotlinPluginGeneratedFullPath,
-          buildTargetValueExtraParams.getCellRelativeBasePath(),
-          annotationProcessorParams,
-          sourceWithStubsAndKaptOutputBuilder.build(),
-          pathToSrcsList,
-          kotlinHomeLibraries,
-          kotlinc,
-          compilerOutputPaths,
-          buckOut,
-          kosabiPluginOptions.getKosabiPlugins(),
-          sourceWithStubsAndKaptAndKspOutputBuilder,
-          compilationClasspathBuilder.build(),
-          moduleName,
-          kotlinCDAnalytics);
+      ImmutableList<AbsPath> kspClasspaths =
+          prepareKspProcessorsIfNeeded(
+                  extraParams,
+                  invokingRule,
+                  buildCellRootPath,
+                  steps,
+                  postKotlinCompilationSteps,
+                  buildTargetValueExtraParams,
+                  outputDirectory,
+                  annotationGenFolder,
+                  javacSourceBuilder,
+                  reportsOutput,
+                  parameters.getShouldTrackClassUsage(),
+                  allClasspaths,
+                  kotlinPluginGeneratedFullPath,
+                  annotationProcessorParams,
+                  sourceWithStubsAndKaptOutputBuilder.build(),
+                  compilerOutputPaths,
+                  sourceWithStubsAndKaptAndKspOutputBuilder,
+                  compilationClasspathBuilder.build(),
+                  moduleName,
+                  kotlinCDAnalytics)
+              .map(ImmutableList::of)
+              .orElse(ImmutableList.of());
 
       // Reduced SO-ABI classpath for the applicability plugin (rfsoa +
       // source_only_abi_deps only). Distinct from compilationClasspath which
-      // contains the full dep set during library builds.
-      ImmutableList<AbsPath> applicabilityClasspath = extraParams.getApplicabilityClasspath();
+      // contains the full dep set during library builds. KSP and KAPT classes are
+      // the rule's own output.
+      ImmutableList<AbsPath> applicabilityClasspath =
+          ImmutableList.<AbsPath>builder()
+              .addAll(kspClasspaths)
+              .addAll(kaptClasspaths)
+              .addAll(extraParams.getApplicabilityClasspath())
+              .build();
 
       KotlinCStepsBuilder.prepareKotlinCompilation(
           buckOut,
@@ -268,11 +273,19 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
           kotlinOutputDirectory,
           sourceWithStubsAndKaptAndKspOutputBuilder,
           pathToSrcsList,
-          allClasspaths,
+          ImmutableList.<AbsPath>builder()
+              .addAll(kspClasspaths)
+              .addAll(kaptClasspaths)
+              .addAll(allClasspaths)
+              .build(),
           reportsOutput,
           kotlinc,
           kosabiPluginOptions,
-          compilationClasspathBuilder.build(),
+          ImmutableList.<AbsPath>builder()
+              .addAll(kspClasspaths)
+              .addAll(kaptClasspaths)
+              .addAll(compilationClasspathBuilder.build())
+              .build(),
           applicabilityClasspath,
           postKotlinCompilationFailureSteps,
           classpathSnapshots,
@@ -300,6 +313,7 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
         resolvedJavacOptions,
         parameters.getClasspathEntries(),
         extraParams.getExtraClassPaths(),
+        extraParams.getApplicabilityClasspath(),
         hasKotlinSources
             ? ImmutableList.of(kotlinOutputDirectory, outputDirectory)
             : ImmutableList.of(outputDirectory),
@@ -335,7 +349,8 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
         true);
     steps.add(
         new JarDirectoryStep(
-            abiJarParameters == null ? libraryJarParameters : abiJarParameters,
+            Objects.requireNonNull(
+                abiJarParameters == null ? libraryJarParameters : abiJarParameters),
             ImmutableSet.of(extraParams.getKotlinClassesDir())));
   }
 
