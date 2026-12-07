@@ -26,8 +26,9 @@ rm -rf "$project"
 mkdir -p "$work"
 echo "project: $project"
 cp -r "$here/project" "$project"
-# An absolute path: buck2 doesn't accept a symlink with ".." in it.
-ln -s "$repo" "$project/buck2"
+# buck2 refuses to load a cell, a package or a .bzl file through a symlink,
+# so the project gets a copy of the repository rather than a link to it.
+rsync -a --exclude=.git --exclude=/tests --exclude=__pycache__ "$repo/" "$project/buck2/"
 worker=${PER_MODULE_WORKER:-none}
 case "$worker" in
   builtin | none) ;;

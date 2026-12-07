@@ -16,14 +16,16 @@ import com.facebook.buck.core.util.log.Logger;
 import com.facebook.buck.jvm.core.BuildTargetValue;
 import com.facebook.buck.jvm.java.abi.AbiGenerationModeUtils;
 import com.facebook.buck.step.isolatedsteps.IsolatedStep;
+import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
-import javax.annotation.Nullable;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Java implementation of compile to jar steps factory that doesn't depend on an internal build
  * graph datastructures, intended to be used from the Daemon worker.
  */
+@Nullsafe(Nullsafe.Mode.LOCAL)
 public class DaemonJavacToJarStepFactory extends BaseJavacToJarStepFactory {
 
   private static final Logger LOG = Logger.get(DaemonJavacToJarStepFactory.class);
@@ -55,7 +57,7 @@ public class DaemonJavacToJarStepFactory extends BaseJavacToJarStepFactory {
     // (3) Tha compile API must be JSR 199.
     boolean isSpoolingToJarEnabled =
         AbiGenerationModeUtils.isNotClassAbi(compilerParameters.getAbiGenerationMode())
-            || resolvedJavac instanceof Jsr199Javac.ResolvedJsr199Javac;
+            || resolvedJavac instanceof JdkProvidedInMemoryJavac;
 
     if (isSpoolingToJarEnabled) {
       steps.add(

@@ -17,11 +17,26 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrConstructor
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
+import org.jetbrains.kotlin.ir.declarations.IrExternalPackageFragment
 import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.declarations.IrTypeParameter
+import org.jetbrains.kotlin.ir.declarations.IrValueParameter
+import org.jetbrains.kotlin.ir.declarations.IrVariable
+import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrClassReference
+import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionReference
+import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrRichFunctionReference
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
+import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.classFqName
@@ -29,7 +44,9 @@ import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.types.defaultType
 import org.jetbrains.kotlin.ir.types.isMarkedNullable
 import org.jetbrains.kotlin.ir.types.makeNullable
+import org.jetbrains.kotlin.ir.types.typeOrNull
 import org.jetbrains.kotlin.ir.types.typeWith
+import org.jetbrains.kotlin.ir.util.getPackageFragment
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
@@ -48,6 +65,9 @@ import org.jetbrains.kotlin.name.Name
  * - Value parameter types
  * - Return types
  * - Supertype declarations
+ * - Type-parameter bounds
+ * - The signatures of the external functions that the module overrides or calls, as the real
+ *   plugin's `ComposableTypeTransformer` remaps them (see [TypeRewriterVisitor.remapExternal])
  *
  * After rewriting, the @Composable annotation is removed from the type since the synthetic
  * parameters now encode the composable nature.
@@ -80,7 +100,12 @@ internal class ComposableTypeRewriter(private val pluginContext: IrPluginContext
     pluginContext.referenceClass(COMPOSER_CLASS_ID)?.defaultType?.makeNullable()
   }
 
-  /** Run the type rewriting on the entire module. */
+  /**
+   * Run the type rewriting on the entire module. The rewrite is idempotent: a rewritten type names
+   * no composable function type. The emulation runs it again after kept inline bodies are restored
+   * and stripped constructors get a synthesized delegation, whose types and calls must be lowered
+   * too.
+   */
   fun transform(moduleFragment: IrModuleFragment) {
     val composerIrType = composerType ?: return
     moduleFragment.accept(TypeRewriterVisitor(composerIrType), null)
@@ -94,9 +119,147 @@ internal class ComposableTypeRewriter(private val pluginContext: IrPluginContext
       element.acceptChildren(this, null)
     }
 
+    /** The external functions already remapped (`externalTransformedDecls` of the real plugin). */
+    private val remappedExternals = mutableSetOf<IrFunction>()
+
     override fun visitSimpleFunction(declaration: IrSimpleFunction) {
       rewriteFunctionSignatureTypes(declaration)
+      remapOverriddenFunctionTypes(declaration)
       super.visitSimpleFunction(declaration)
+    }
+
+    /** The real plugin's `visitExpression`: every expression's type. */
+    override fun visitExpression(expression: IrExpression) {
+      expression.type = rewriteTypeIfComposable(expression.type)
+      super.visitExpression(expression)
+    }
+
+    /**
+     * The real plugin's `visitMemberAccess`: the type arguments of every call, constructor call,
+     * delegating call and callable reference, and the signature of its target when it is external.
+     */
+    override fun visitMemberAccess(expression: IrMemberAccessExpression<*>) {
+      expression.typeArguments.replaceAll { it?.let(::rewriteTypeIfComposable) }
+      (expression.symbol.owner as? IrFunction)?.let { remapExternal(it) }
+      super.visitMemberAccess(expression)
+    }
+
+    override fun visitCall(expression: IrCall) {
+      val callee = expression.symbol.owner
+      if (isExternalFunction(callee)) {
+        callee.correspondingPropertySymbol?.owner?.let { property ->
+          property.getter?.let { remapExternal(it, always = true) }
+          property.setter?.let { remapExternal(it, always = true) }
+        }
+      }
+      super.visitCall(expression)
+    }
+
+    /** The real plugin's `visitFunctionReference`: the reflection target of a reference. */
+    override fun visitFunctionReference(expression: IrFunctionReference) {
+      expression.reflectionTarget?.owner?.let { remapExternal(it) }
+      super.visitFunctionReference(expression)
+    }
+
+    /** The real plugin's `visitRichFunctionReference`: the function a reference implements. */
+    override fun visitRichFunctionReference(expression: IrRichFunctionReference) {
+      remapExternal(expression.overriddenFunctionSymbol.owner)
+      super.visitRichFunctionReference(expression)
+    }
+
+    override fun visitVariable(declaration: IrVariable) {
+      declaration.type = rewriteTypeIfComposable(declaration.type)
+      super.visitVariable(declaration)
+    }
+
+    override fun visitValueParameter(declaration: IrValueParameter) {
+      declaration.type = rewriteTypeIfComposable(declaration.type)
+      declaration.varargElementType = declaration.varargElementType?.let(::rewriteTypeIfComposable)
+      super.visitValueParameter(declaration)
+    }
+
+    override fun visitVararg(expression: IrVararg) {
+      expression.varargElementType = rewriteTypeIfComposable(expression.varargElementType)
+      super.visitVararg(expression)
+    }
+
+    override fun visitClassReference(expression: IrClassReference) {
+      expression.classType = rewriteTypeIfComposable(expression.classType)
+      super.visitClassReference(expression)
+    }
+
+    override fun visitTypeOperator(expression: IrTypeOperatorCall) {
+      expression.typeOperand = rewriteTypeIfComposable(expression.typeOperand)
+      if (expression.operator == IrTypeOperator.SAM_CONVERSION) {
+        val samClass = expression.typeOperand.classOrNull
+        if (
+            samClass != null &&
+                samClass.isBound &&
+                samClass.owner.origin == IrDeclarationOrigin.IR_EXTERNAL_DECLARATION_STUB &&
+                samClass.owner.isFun
+        ) {
+          samClass.owner.declarations.filterIsInstance<IrSimpleFunction>().forEach {
+            remapExternal(it)
+          }
+        }
+      }
+      super.visitTypeOperator(expression)
+    }
+
+    /**
+     * The real plugin's `ComposableTypeTransformer.remapOverriddenFunctionTypes`: every function
+     * that [function] overrides, directly or transitively, has its signature types remapped when it
+     * is external. kotlinc's bridges then see the lowered `FunctionN+2` types of the overridden
+     * function instead of the synthetic `ComposableFunctionN` kind.
+     */
+    private fun remapOverriddenFunctionTypes(function: IrSimpleFunction) {
+      for (symbol in function.overriddenSymbols) {
+        if (!symbol.isBound) continue
+        val overridden = symbol.owner
+        remapExternal(overridden)
+        remapOverriddenFunctionTypes(overridden)
+      }
+    }
+
+    /**
+     * The real plugin's `ComposableTypeTransformer.visitFunctionIfExternal`: an external function
+     * (`isExternalFunction`) whose return or parameter types carry `@Composable`
+     * (`needsComposableRemapping`) has every parameter type, its return type and its type
+     * parameters' bounds remapped, once. [always] skips the `@Composable` check, as the real
+     * plugin's transform of an external property's accessors does.
+     */
+    private fun remapExternal(function: IrFunction, always: Boolean = false) {
+      if (!isExternalFunction(function)) return
+      if (!always && !needsComposableRemapping(function)) return
+      if (!remappedExternals.add(function)) return
+      function.returnType = rewriteTypeIfComposable(function.returnType)
+      for (parameter in function.parameters) {
+        parameter.type = rewriteTypeIfComposable(parameter.type)
+        parameter.varargElementType =
+            parameter.varargElementType?.let { rewriteTypeIfComposable(it) }
+      }
+      for (typeParameter in function.typeParameters) {
+        typeParameter.superTypes = typeParameter.superTypes.map { rewriteTypeIfComposable(it) }
+      }
+      if (function is IrSimpleFunction) remapOverriddenFunctionTypes(function)
+    }
+
+    /** `isExternalFunction` of the real plugin (AbstractComposeLowering.kt). */
+    private fun isExternalFunction(function: IrFunction): Boolean =
+        function.origin == IrDeclarationOrigin.IR_EXTERNAL_DECLARATION_STUB ||
+            function.origin == IrDeclarationOrigin.FAKE_OVERRIDE &&
+                function.getPackageFragment() is IrExternalPackageFragment
+
+    /** `needsComposableRemapping` of the real plugin (ComposableTypeRemapper.kt). */
+    private fun needsComposableRemapping(function: IrFunction): Boolean =
+        containsComposableAnnotation(function.returnType) ||
+            function.parameters.any { containsComposableAnnotation(it.type) }
+
+    private fun containsComposableAnnotation(type: IrType?): Boolean {
+      if (type == null) return false
+      if (type.hasAnnotation(COMPOSABLE_FQ_NAME)) return true
+      return type is IrSimpleType &&
+          type.arguments.any { containsComposableAnnotation(it.typeOrNull) }
     }
 
     /**
@@ -137,10 +300,20 @@ internal class ComposableTypeRewriter(private val pluginContext: IrPluginContext
       super.visitClass(declaration)
     }
 
+    /**
+     * The bounds of the type parameters of classes, functions and property accessors, as the real
+     * plugin's `ComposableTypeTransformer.visitTypeParameter` remaps them: a bound fixes the
+     * erasure of the type parameter in descriptors and is written in generic signatures.
+     */
+    override fun visitTypeParameter(declaration: IrTypeParameter) {
+      declaration.superTypes = declaration.superTypes.map { rewriteTypeIfComposable(it) }
+      super.visitTypeParameter(declaration)
+    }
+
     /** Rewrite composable function types in a function's value parameters and return type. */
     private fun rewriteFunctionSignatureTypes(function: IrFunction) {
       // Rewrite parameter types.
-      for (param in function.valueParameters) {
+      for (param in function.compatValueParameters) {
         val rewritten = rewriteTypeIfComposable(param.type)
         if (rewritten !== param.type) {
           param.type = rewritten
@@ -154,12 +327,14 @@ internal class ComposableTypeRewriter(private val pluginContext: IrPluginContext
       }
 
       // Rewrite extension receiver type.
-      function.extensionReceiverParameter?.let { ext ->
-        val rewritten = rewriteTypeIfComposable(ext.type)
-        if (rewritten !== ext.type) {
-          ext.type = rewritten
-        }
-      }
+      function.parameters
+          .firstOrNull { it.kind == IrParameterKind.ExtensionReceiver }
+          ?.let { ext ->
+            val rewritten = rewriteTypeIfComposable(ext.type)
+            if (rewritten !== ext.type) {
+              ext.type = rewritten
+            }
+          }
     }
 
     /**

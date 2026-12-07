@@ -6,21 +6,11 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-def _get_artifacts(sources: Artifact) -> list[Artifact]:
-    return [sources]
-
-RustSourcesTSet = transitive_set(
-    args_projections = {
-        "artifacts": _get_artifacts,
-    },
-)
-
-# Sources of all transitive Rust dependencies. This is required for compilation in order to
-# guarantee consistent crate hashes between local and remote actions.
-# See https://github.com/rust-lang/rust/issues/153898
+# The sources of one crate, in a directory. A `rust_filegroup` has it for `srcs_filegroup`, and
+# a rule that compiles a crate has it for that crate.
 RustSources = provider(
     fields = {
-        "tset": RustSourcesTSet,
+        "srcs": Artifact,
     }
 )
 
@@ -124,14 +114,9 @@ def symlinked_srcs(ctx: AnalysisContext) -> Artifact:
 
 def _rust_filegroup_impl(ctx: AnalysisContext) -> list[Provider]:
     srcs = symlinked_srcs(ctx)
-    tset = ctx.actions.tset(
-        RustSourcesTSet,
-        value = srcs,
-        children = [],
-    )
     return [
         DefaultInfo(default_output = srcs),
-        RustSources(tset = tset),
+        RustSources(srcs = srcs),
     ]
 
 rust_filegroup = rule(

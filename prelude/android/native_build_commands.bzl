@@ -7,14 +7,14 @@
 # above-listed licenses.
 
 # Shared schema for the [native_build_commands] sub-target, used by both
-# android_binary_native_library_rules.bzl and meta_only/gatorade.bzl. This lives in a leaf module
+# android_binary_native_library_rules.bzl and Gatorade's rule code. This lives in a leaf module
 # because gatorade.bzl is loaded by android_binary_native_library_rules.bzl and so cannot import the
 # entry helper back from there.
 
 # Whether to capture per-source compile commands (the expensive [native_build_commands][compile]
 # kind). Off by default; enable with `-c cxx.emit_native_build_commands=true`. Follows the
 # FORCE_SINGLE_CPU config-backed-attr pattern. Single source of truth for both the cxx_library attr
-# that carries compile commands onto the linkable graph (rules_impl.bzl) and the app-side compile
+# that carries compile commands onto the linkable graph (cxx/attrs.bzl) and the app-side compile
 # emission (android_binary_native_library_rules.bzl).
 EMIT_NATIVE_BUILD_COMMANDS = read_root_config("cxx", "emit_native_build_commands") in ("True", "true")
 

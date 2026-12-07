@@ -12,20 +12,19 @@
 # well-formatted (and then delete this TODO)
 
 load("@prelude//:attrs_validators.bzl", "validation_common")
+load("@prelude//:prelude_rule.bzl", "prelude_rule")
 load("@prelude//:validation_deps.bzl", "VALIDATION_DEPS_ATTR_NAME", "VALIDATION_DEPS_ATTR_TYPE")
 load("@prelude//apple:apple_common.bzl", "apple_common")
+load("@prelude//apple:apple_execution_groups.bzl", "AppleResources")
 load("@prelude//apple:apple_info_plist.bzl", "MergeOperations", "RestrictedMergeOperations", "UpdateOperations", "apple_info_plist_impl")
 load("@prelude//apple:apple_metal_library.bzl", "apple_metal_library_impl")
-load("@prelude//apple:apple_platforms.bzl", "APPLE_PLATFORMS_KEY")
 load("@prelude//apple:apple_provisioning_profile_sources.bzl", "apple_provisioning_profile_sources_impl")
 load("@prelude//apple:apple_resource_dedupe_alias.bzl", "apple_resource_dedupe_alias_impl")
 load("@prelude//apple:apple_resource_types.bzl", "AppleResourceDestination")
 load(
     "@prelude//apple:apple_rules_impl_utility.bzl",
-    "AppleFrameworkBundleModuleMapType",
     "apple_bundle_extra_attrs",
     "apple_test_extra_attrs",
-    "get_apple_info_plist_build_system_identification_attrs",
 )
 load("@prelude//apple:apple_simulators.bzl", "apple_simulators_impl")
 load("@prelude//apple:apple_static_archive.bzl", "apple_static_archive_impl")
@@ -42,9 +41,13 @@ load("@prelude//apple/swift:swift_toolchain_types.bzl", "SwiftObjectFormat")
 load("@prelude//apple/swift:swift_types.bzl", "SwiftMacroPlugin", "SwiftVersion")
 load("@prelude//apple/user:apple_ipa_package.bzl", "apple_ipa_package_attribs", "apple_ipa_package_impl")
 load("@prelude//apple/user:apple_macos_bundle.bzl", "apple_macos_bundle_impl")
-load("@prelude//apple/user:apple_resource_bundle.bzl", "apple_resource_bundle_impl")
 load("@prelude//apple/user:apple_resource_transition.bzl", "apple_resource_transition")
-load("@prelude//apple/user:apple_selective_debugging.bzl", "SelectiveDebuggingJsonTypes", "apple_selective_debugging_impl")
+load(
+    "@prelude//apple/user:apple_selective_debugging.bzl",
+    "SelectiveDebuggingFilteringStrategies",
+    "SelectiveDebuggingJsonTypes",
+    "apple_selective_debugging_impl",
+)
 load("@prelude//apple/user:apple_spm_package.bzl", "apple_spm_package_impl")
 load("@prelude//apple/user:apple_watchos_bundle.bzl", "apple_watchos_bundle_impl")
 load("@prelude//apple/user:apple_xcframework.bzl", "apple_xcframework_impl", "framework_split_transition")
@@ -54,11 +57,11 @@ load("@prelude//apple/user:resource_group_map.bzl", "resource_group_map_impl")
 load("@prelude//apple/user:target_sdk_version_transition.bzl", "apple_test_target_sdk_version_transition", "target_sdk_version_transition")
 load("@prelude//apple/user:watch_transition.bzl", "watch_transition")
 load("@prelude//apple/validation:required_reasons_tools.bzl", "RequiredReasonsToolsInfo", "required_reasons_tools_impl")
+load("@prelude//cxx:attrs.bzl", "cxx_common")
 load("@prelude//cxx:groups_types.bzl", "GroupFilterInfo", "Traversal")
 load("@prelude//cxx:headers.bzl", "CPrecompiledHeaderInfo", "HeaderMode")
 load("@prelude//cxx:link_groups_types.bzl", "LINK_GROUP_MAP_ATTR")
-load("@prelude//decls:common.bzl", "CxxRuntimeType", "CxxSourceType", "HeadersAsRawHeadersMode", "LinkableDepType", "buck", "prelude_rule")
-load("@prelude//decls:cxx_common.bzl", "cxx_common")
+load("@prelude//decls:common.bzl", "CxxRuntimeType", "CxxSourceType", "HeadersAsRawHeadersMode", "LinkableDepType", "buck")
 load("@prelude//decls:native_common.bzl", "native_common")
 load("@prelude//decls:test_common.bzl", "test_common")
 load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
@@ -85,6 +88,7 @@ load(
     "get_apple_resources_toolchain_attr",
     "get_apple_xctoolchain_attr",
     "get_apple_xctoolchain_bundle_id_attr",
+    "get_apple_xctoolchain_full_attr",
     "get_enable_library_evolution",
     "get_incremental_split_actions_attrs",
     "get_incremental_swiftmodule_action_attrs",
@@ -144,9 +148,6 @@ def apple_bundle_default_attrs():
     attributes = {}
     attributes.update(apple_bundle_base_attrs())
     attributes.update(apple_bundle_extra_attrs())
-    attributes.update({
-        APPLE_PLATFORMS_KEY: attrs.dict(key = attrs.string(), value = attrs.dep(), sorted = False, default = {}),
-    })
     return attributes
 
 def apple_macos_bundle_attrs():
@@ -305,6 +306,7 @@ apple_binary = prelude_rule(
         | cxx_common.preprocessor_flags_arg()
         | cxx_common.exported_preprocessor_flags_arg(exported_preprocessor_flags_type = attrs.list(attrs.arg(), default = []))
         | cxx_common.compiler_flags_arg()
+        | cxx_common.flags_arg()
         | cxx_common.linker_extra_outputs_arg()
         | cxx_common.linker_flags_arg()
         | cxx_common.exported_linker_flags_arg()
@@ -391,6 +393,7 @@ apple_binary = prelude_rule(
             "swift_version": attrs.enum(SwiftVersion, default = SwiftVersion[0]),
             "_apple_xctoolchain": get_apple_xctoolchain_attr(),
             "_apple_xctoolchain_bundle_id": get_apple_xctoolchain_bundle_id_attr(),
+            "_apple_xctoolchain_full": get_apple_xctoolchain_full_attr(),
             "_enable_library_evolution": get_enable_library_evolution(),
             "_swift_enable_testing": attrs.default_only(attrs.bool(default = False)),
             VALIDATION_DEPS_ATTR_NAME: VALIDATION_DEPS_ATTR_TYPE,
@@ -560,6 +563,7 @@ apple_bundle = prelude_rule(
     ),
     impl = apple_bundle_impl,
     cfg = target_sdk_version_transition,
+    exec_groups = [DefaultExecGroup, AppleResources],
 )
 
 apple_library = prelude_rule(
@@ -617,6 +621,7 @@ apple_library = prelude_rule(
         | cxx_common.preprocessor_flags_arg()
         | cxx_common.exported_preprocessor_flags_arg(exported_preprocessor_flags_type = attrs.list(attrs.arg(), default = []))
         | cxx_common.compiler_flags_arg()
+        | cxx_common.flags_arg()
         | cxx_common.linker_extra_outputs_arg()
         | cxx_common.linker_flags_arg()
         | cxx_common.exported_linker_flags_arg()
@@ -671,7 +676,6 @@ apple_library = prelude_rule(
         | apple_common.uses_cxx_explicit_modules_arg()
         | apple_common.uses_modules_arg()
         | {
-            "bridging_header": attrs.option(attrs.source(), default = None),
             "can_be_asset": attrs.option(attrs.bool(), default = None),
             "cxx_runtime_type": attrs.option(attrs.enum(CxxRuntimeType), default = None),
             "dist_thin_lto_codegen_flags": attrs.list(attrs.arg(), default = []),
@@ -690,6 +694,11 @@ apple_library = prelude_rule(
             "header_mode": attrs.option(attrs.enum(HeaderMode.values()), default = None),
             "headers_as_raw_headers_mode": attrs.option(attrs.enum(HeadersAsRawHeadersMode), default = None),
             "info_plist": attrs.option(attrs.source(), default = None),
+            "internal_bridging_header": attrs.option(
+                attrs.source(),
+                default = None,
+                doc = "A bridging header whose declarations are imported with internal visibility during Swift compilation.",
+            ),
             "lang_compiler_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
             "lang_preprocessor_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
             "link_execution_preference": link_execution_preference_attr(),
@@ -708,6 +717,11 @@ apple_library = prelude_rule(
             "swift_compilation_mode": attrs.enum(SwiftCompilationMode.values(), default = "wmo"),
             "swift_compiler_flags": attrs.list(attrs.arg(), default = []),
             "swift_dump_ast_subtarget_enabled": attrs.bool(default = read_bool("apple", "swift_dump_ast_subtarget_enabled", default = False, root_cell = True)),
+            # The C symbol of the dynamic thunk dylib's entry point. Module
+            # independent by default so a loader can `dlsym` it
+            # without knowing which module the thunk is for; each thunk is its
+            # own image, so thunks of several modules may share the name.
+            "swift_dynamic_thunk_entry_point_name": attrs.string(default = "swift_dynamic_thunk_entry"),
             "swift_interface_compilation_enabled": attrs.bool(default = True),
             "swift_macro_deps": attrs.list(attrs.plugin_dep(kind = SwiftMacroPlugin), default = []),
             "swift_version": attrs.enum(SwiftVersion, default = SwiftVersion[0]),
@@ -715,6 +729,7 @@ apple_library = prelude_rule(
             "use_archive": attrs.option(attrs.bool(), default = None),
             "_apple_xctoolchain": get_apple_xctoolchain_attr(),
             "_apple_xctoolchain_bundle_id": get_apple_xctoolchain_bundle_id_attr(),
+            "_apple_xctoolchain_full": get_apple_xctoolchain_full_attr(),
             "_enable_library_evolution": get_enable_library_evolution(),
             "_swift_enable_testing": attrs.bool(
                 default = select({
@@ -733,6 +748,7 @@ apple_library = prelude_rule(
         | xplugins_common.debug_artifacts_arg
         | get_incremental_split_actions_attrs()
         | get_incremental_swiftmodule_action_attrs()
+        | apple_common.swift_dynamic_replacement_enabled_arg()
     ),
     uses_plugins = [SwiftMacroPlugin],
     impl = apple_library_impl,
@@ -958,7 +974,9 @@ apple_resource = prelude_rule(
                 doc = """
                 Specifies the destination in the final application bundle where resource will be copied. Possible
                  values: "resources", "frameworks", "executables", "plugins", "xpcservices", "loginitems",
-                 "launchagents" (macOS `Contents/Library/LaunchAgents`), "extensionkit_extensions".
+                 "launchagents" (macOS `Contents/Library/LaunchAgents`), "launchdaemons" (macOS
+                 `Contents/Library/LaunchDaemons`), "systemextensions" (macOS `Contents/Library/SystemExtensions`),
+                 "extensionkit_extensions".
             """,
             ),
             "codesign_on_copy": attrs.bool(
@@ -1043,6 +1061,7 @@ apple_test = prelude_rule(
         | apple_common.frameworks_arg()
         | cxx_common.preprocessor_flags_arg()
         | cxx_common.compiler_flags_arg()
+        | cxx_common.flags_arg()
         | cxx_common.linker_flags_arg()
         | apple_common.target_sdk_version()
         | buck.run_test_separately_arg(run_test_separately_type = attrs.bool(default = False))
@@ -1088,12 +1107,11 @@ apple_test = prelude_rule(
         | apple_common.uses_modules_arg()
         | apple_common.xcode_product_type_arg()
         | {
-            "bridging_header": attrs.option(attrs.source(), default = None),
             "can_be_asset": attrs.option(attrs.bool(), default = None),
             "cxx_runtime_type": attrs.option(attrs.enum(CxxRuntimeType), default = None),
             "destination_specifier": attrs.dict(key = attrs.string(), value = attrs.string(), sorted = False, default = {}),
             "entitlements_file": attrs.option(attrs.source(), default = None),
-            "env": attrs.option(attrs.dict(key = attrs.string(), value = attrs.arg(), sorted = False), default = None),
+            "env": attrs.option(attrs.dict(key = attrs.string(), value = attrs.arg(exec_group = DefaultExecGroup), sorted = False), default = None),
             # Need to keep both `exported_headers` and `headers` for Swift mixed modules
             # to hide C++ code importing.
             "exported_headers": attrs.named_set(attrs.source(), sorted = True, default = []),
@@ -1105,6 +1123,11 @@ apple_test = prelude_rule(
             "force_static": attrs.option(attrs.bool(), default = None),
             "headers_as_raw_headers_mode": attrs.option(attrs.enum(HeadersAsRawHeadersMode), default = None),
             "incremental_bundling_enabled": attrs.option(attrs.bool(), default = None),
+            "internal_bridging_header": attrs.option(
+                attrs.source(),
+                default = None,
+                doc = "A bridging header whose declarations are imported with internal visibility during Swift compilation.",
+            ),
             "is_ui_test": attrs.bool(default = False),
             "lang_compiler_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
             "lang_preprocessor_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
@@ -1123,7 +1146,7 @@ apple_test = prelude_rule(
             "runner": attrs.option(attrs.dep(), default = None),
             "skip_copying_swift_stdlib": attrs.option(attrs.bool(), default = None),
             "snapshot_reference_images_path": attrs.option(attrs.one_of(attrs.source(), attrs.string()), default = None),
-            "specs": attrs.option(attrs.arg(json = True), default = None),
+            "specs": attrs.option(attrs.arg(json = True, exec_group = DefaultExecGroup), default = None),
             "supports_merged_linking": attrs.option(attrs.bool(), default = None),
             "swift_compiler_flags": attrs.list(attrs.arg(), default = []),
             "swift_interface_compilation_enabled": attrs.bool(default = False),
@@ -1140,12 +1163,14 @@ apple_test = prelude_rule(
         | constraint_overrides.attributes
     ),
     uses_plugins = [SwiftMacroPlugin],
+    exec_groups = [DefaultExecGroup, AppleResources],
     impl = apple_test_impl,
     cfg = apple_test_target_sdk_version_transition,
 )
 
 apple_toolchain = prelude_rule(
     name = "apple_toolchain",
+    is_toolchain_rule = True,
     docs = """
         An `apple_toolchain()` rule defines the set of tools and settings used to build Apple targets.
         It specifies paths to compilers, linkers, code signing utilities, resource compilers, and other
@@ -1197,6 +1222,7 @@ apple_toolchain = prelude_rule(
             # that the selected Xcode version matches the one defined
             # by the `xcode_build_version` fields.
             "requires_xcode_version_match": attrs.bool(default = False),
+            "sdk_canonical_name": attrs.option(attrs.string(), default = None),
             "sdk_environment": attrs.option(attrs.string(), default = None),
             "sdk_name": attrs.string(default = ""),
             "sdk_path": attrs.option(attrs.source(), default = None),  # Mark as optional until we remove `_internal_sdk_path`
@@ -1373,6 +1399,7 @@ scene_kit_assets = prelude_rule(
 
 swift_toolchain = prelude_rule(
     name = "swift_toolchain",
+    is_toolchain_rule = True,
     docs = """
         A `swift_toolchain()` rule defines the Swift compiler and associated tools used to build
         Swift code in Apple targets. It specifies the `swiftc` compiler, standard library tools,
@@ -1414,6 +1441,7 @@ swift_toolchain = prelude_rule(
             # -emit-modularization-dependency-dot-graph.
             "supports_modularization_dependency_graph": attrs.bool(default = False),
             "supports_modulemaps_with_hmaps": attrs.bool(default = False),
+            "supports_pch_base_dir_is_cwd": attrs.bool(default = False),
             "supports_relative_resource_dir": attrs.bool(default = False),
             "swift_experimental_features": attrs.dict(
                 key = attrs.enum(SwiftVersion), value = attrs.list(attrs.string()), sorted = False, default = SWIFT_VERSION_FEATURE_MAP
@@ -1559,9 +1587,12 @@ apple_tools = prelude_rule(
         "info_plist_processor": attrs.exec_dep(providers = [RunInfo]),
         "ipa_package_maker": attrs.exec_dep(providers = [RunInfo]),
         "make_modulemap": attrs.exec_dep(providers = [RunInfo]),
+        "make_swift_dynamic_thunk": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
+        "make_swift_dynamic_thunk_command_database": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
         "make_vfsoverlay": attrs.exec_dep(providers = [RunInfo]),
         "provisioning_manifest": attrs.exec_dep(providers = [RunInfo]),
         "resolve_signing_context": attrs.exec_dep(providers = [RunInfo]),
+        "selective_debugging_dsym_allowlist_tool": attrs.exec_dep(providers = [RunInfo]),
         "selective_debugging_scrubber": attrs.exec_dep(providers = [RunInfo]),
         "signing_context_tree_postprocessor": attrs.exec_dep(providers = [RunInfo]),
         "signing_info": attrs.exec_dep(providers = [RunInfo]),
@@ -1709,6 +1740,20 @@ apple_selective_debugging = prelude_rule(
     attrs = {
         "exclude_build_target_patterns": attrs.list(attrs.string(), default = []),
         "exclude_regular_expressions": attrs.list(attrs.string(), default = []),
+        "filtering_strategy": attrs.enum(
+            SelectiveDebuggingFilteringStrategies,
+            default = "scrub_binary",
+            doc = """
+                How the debug info of non-selected targets is excluded:
+                - `scrub_binary`: the debug map (`N_OSO` entries) of the binaries of bundles is
+                  rewritten, so that the debug info of non-selected targets cannot be found.
+                - `dsym_allowlist`: binaries are left untouched, only the dSYMs are restricted
+                  to the selected targets, using `dsymutil --allow`. Requires a `dsymutil` which
+                  supports that option. Debuggers that use the binary's debug map instead of the
+                  dSYM can still load the debug info of non-selected targets. Bundle binaries
+                  without debug info to select from (no `AppleDebuggableInfo`) are still scrubbed.
+            """,
+        ),
         "include_build_target_patterns": attrs.list(attrs.string(), default = []),
         "include_regular_expressions": attrs.list(attrs.string(), default = []),
         "json_type": attrs.enum(SelectiveDebuggingJsonTypes),
@@ -1727,6 +1772,7 @@ apple_macos_bundle = prelude_rule(
     """,
     impl = apple_macos_bundle_impl,
     attrs = apple_macos_bundle_attrs(),
+    exec_groups = [DefaultExecGroup, AppleResources],
     cfg = macos_transition,
 )
 
@@ -1739,46 +1785,8 @@ apple_watchos_bundle = prelude_rule(
     """,
     impl = apple_watchos_bundle_impl,
     attrs = apple_watchos_bundle_attrs(),
+    exec_groups = [DefaultExecGroup, AppleResources],
     cfg = watch_transition,
-)
-
-apple_resource_bundle = prelude_rule(
-    name = "apple_resource_bundle",
-    docs = """
-        An `apple_resource_bundle()` is a rule that exists for internal implementation reasons to compile resources for the Apple platform. It's used by the Apple rules and not for public consumption.
-    """,
-    impl = apple_resource_bundle_impl,
-    attrs = (
-        buck.labels_arg()
-        | buck.contacts_arg()
-        | apple_common.deps_arg()
-        | apple_common.ibtool_flags_arg()
-        | apple_common.product_name_arg()
-        | apple_common.resource_group_arg()
-        | {
-            "binary": attrs.option(attrs.split_transition_dep(cfg = cpu_split_transition), default = None),
-            "copy_public_framework_headers": attrs.option(attrs.bool(), default = None),
-            "extension": attrs.one_of(attrs.enum(AppleBundleExtension), attrs.string()),
-            "info_plist": attrs.source(),
-            "module_map": attrs.option(attrs.one_of(attrs.enum(AppleFrameworkBundleModuleMapType), attrs.source()), default = None),
-            "privacy_manifest": attrs.option(attrs.source(), default = None),
-            "product_name_from_module_name": attrs.bool(default = False),
-            "resource_group_map": RESOURCE_GROUP_MAP_ATTR,
-            "universal": attrs.option(attrs.bool(), default = None),
-            # Only include macOS hosted toolchains, so we compile resources directly on Mac RE
-            "_apple_toolchain": get_apple_resources_toolchain_attr(),
-            # Because `apple_resource_bundle` is a proxy for `apple_bundle`, we need to get `name`
-            # field of the `apple_bundle`, as it's used as a fallback value in Info.plist.
-            "_bundle_target_name": attrs.string(),
-            "_compile_resources_locally_override": attrs.option(attrs.bool(), default = None),
-        }
-        | get_apple_info_plist_build_system_identification_attrs()
-        | apple_common.apple_tools_arg()
-        | apple_common.asset_catalogs_compilation_options_arg()
-        | apple_common.info_plist_substitutions_arg()
-        | apple_common.enforce_minimum_os_plist_key()
-        | apple_common.skip_private_swiftinterface_arg()
-    ),
 )
 
 apple_resource_dedupe_alias = prelude_rule(
@@ -1888,7 +1896,6 @@ apple_rules = struct(
     apple_test = apple_test,
     apple_toolchain = apple_toolchain,
     apple_tools = apple_tools,
-    apple_resource_bundle = apple_resource_bundle,
     apple_resource_dedupe_alias = apple_resource_dedupe_alias,
     apple_selective_debugging = apple_selective_debugging,
     apple_simulators = apple_simulators,

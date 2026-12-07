@@ -9,6 +9,7 @@
 
 import io
 import json
+import os
 import pathlib
 import tempfile
 import unittest
@@ -340,6 +341,43 @@ class GenClassToSourceMapTest(unittest.TestCase):
             shared_contents, "interface DatError\ninternal class DatErrorImpl\n"
         )
 
+    def test_sources_jar_ignores_source_mtime_and_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = pathlib.Path(temp_dir)
+            source = directory / "Feature.kt"
+            source.write_text("class Feature\n")
+
+            def sources_jar_bytes(name: str) -> bytes:
+                sources_jar = directory / name
+                self._generate(
+                    directory,
+                    jar_classes=["com.example.Feature"],
+                    sources=[source],
+                    debuginfo=[
+                        {
+                            "file_path": str(source),
+                            "classes": [{"name": "com.example.Feature"}],
+                        }
+                    ],
+                    sources_jar=str(sources_jar),
+                )
+                return sources_jar.read_bytes()
+
+            os.utime(source, (1_700_000_000, 1_700_000_000))
+            source.chmod(0o644)
+            first = sources_jar_bytes("first.jar")
+            # Remote execution materializes inputs with a new mtime and read-only.
+            os.utime(source, (1_800_000_000, 1_800_000_000))
+            source.chmod(0o444)
+            second = sources_jar_bytes("second.jar")
+
+        self.assertEqual(first, second)
+        with zipfile.ZipFile(io.BytesIO(first)) as jar:
+            entry = jar.getinfo("com/example/Feature.kt")
+            self.assertEqual(entry.date_time, (1985, 2, 1, 0, 0, 0))
+            self.assertEqual(entry.create_system, 3)
+            self.assertEqual(entry.external_attr >> 16, 0o100644)
+
     def test_defaults_output_to_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             jar_path = pathlib.Path(temp_dir) / "library.jar"
@@ -377,4 +415,63 @@ class GenClassToSourceMapTest(unittest.TestCase):
                 "classes": [],
                 "ownerTarget": "cell//package:library",
             },
+        )
+
+    def test_real_class_with_kt_suffix_keeps_its_source_next_to_a_file_facade(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = pathlib.Path(temp_dir)
+            package_dir = directory / "com" / "example"
+            package_dir.mkdir(parents=True)
+            facade_source = package_dir / "Foo.kt"
+            facade_source.write_text("fun foo() = 1\n")
+            class_source = package_dir / "FooKt.kt"
+            class_source.write_text("class FooKt\n")
+            sources_jar = directory / "library-sources.jar"
+            classes = self._generate(
+                directory,
+                jar_classes=["com.example.Foo", "com.example.FooKt"],
+                sources=[facade_source, class_source],
+                debuginfo=None,
+                sources_jar=str(sources_jar),
+            )
+            with zipfile.ZipFile(sources_jar) as jar:
+                entries = jar.namelist()
+
+        self.assertEqual(
+            classes,
+            [
+                {"className": "com.example.Foo", "srcPath": str(facade_source)},
+                {"className": "com.example.FooKt", "srcPath": str(class_source)},
+            ],
+        )
+        self.assertEqual(entries, ["com/example/Foo.kt", "com/example/FooKt.kt"])
+
+    def test_repeated_include_prefix_flags_accumulate(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            jar_path = pathlib.Path(temp_dir) / "library.jar"
+            with zipfile.ZipFile(jar_path, "w") as jar:
+                jar.writestr("androidx/databinding/DataBinderMapperImpl.class", b"")
+                jar.writestr("com/generated/Generated.class", b"")
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                main(
+                    [
+                        "gen_class_to_source_map",
+                        str(jar_path),
+                        "-i",
+                        "androidx.databinding",
+                        "-i",
+                        "com.generated",
+                    ]
+                )
+
+        self.assertEqual(
+            json.loads(output.getvalue())["classes"],
+            [
+                {"className": "androidx.databinding.DataBinderMapperImpl"},
+                {"className": "com.generated.Generated"},
+            ],
         )

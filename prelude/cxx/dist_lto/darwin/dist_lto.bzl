@@ -46,10 +46,35 @@ load("@prelude//utils:argfile.bzl", "at_argfile")
 load("@prelude//utils:arglike.bzl", "ArgLike")
 load(":common_types.bzl", "DThinLTOLinkData", "DynamicLibraryLinkData", "EagerBitcodeLinkData", "LazyBitcodeLinkData", "LinkDataType")
 load(":thin_link.bzl", "thin_link")
-load(":thin_link_record_defs.bzl", "BitcodeMergeState", "ObjectFileOptimizationPlan")
+load(":thin_link_record_defs.bzl", "ObjectFileOptimizationPlan")
 
 def identity_projection(value: cmd_args):
     return value
+
+def get_distributed_link_action_identifier(final_binary_out: Artifact) -> str:
+    return final_binary_out.short_path + ".dist_lto"
+
+def name_for_obj(distributed_link_action_identifier: str, artifact: Artifact, recorded_outputs: dict[str, int]) -> str:
+    """Returns a unique object path qualified by its distributed link and owner."""
+    owner = artifact.owner
+    if owner != None:
+        target = owner.raw_target()
+        parts = [distributed_link_action_identifier, "__target__", target.cell]
+        if target.package:
+            parts.append(target.package)
+        parts.extend([target.name, "__artifact__", artifact.short_path])
+        prefix = "/".join(parts)
+    else:
+        prefix = "{}/__ownerless__/{}".format(distributed_link_action_identifier, artifact.short_path)
+
+    case_insensitive_prefix = prefix.lower()
+    if case_insensitive_prefix in recorded_outputs:
+        recorded_outputs[case_insensitive_prefix] += 1
+        extra = recorded_outputs[case_insensitive_prefix]
+        prefix = "{}-{}".format(prefix, extra)
+    else:
+        recorded_outputs[case_insensitive_prefix] = 1
+    return prefix
 
 # This tset exists for the sole purpose of saving memory. When action inputs
 # are hashed, the memory cost for hashing tset projection generated input
@@ -89,6 +114,9 @@ def _get_common_linker_flags(ctx: AnalysisContext, link_infos: list[LinkInfo], e
     for link in link_infos:
         result.add(link.pre_flags)
         result.add(link.post_flags)
+        for linkable in link.linkables:
+            if isinstance(linkable, ArchiveLinkable):
+                result.add(cmd_args(hidden = linkable.archive.hidden))
 
     return result
 
@@ -125,7 +153,6 @@ def complete_distributed_link_with_expanded_archive_link_data(
     linker_argsfile_out: Artifact,
     linker_map_out: Artifact | None,
     make_cat,
-    premerger_enabled: bool,
     prepared_archive_artifacts,
     sanitizer_runtime_args: CxxSanitizerRuntimeArguments,
     uses_content_based_paths: bool,
@@ -135,41 +162,8 @@ def complete_distributed_link_with_expanded_archive_link_data(
     lto_opt = cxx_toolchain.internal_tools.dist_lto.opt[LinkerType("darwin")]
     lto_archive_mapper = cxx_toolchain.internal_tools.dist_lto.archive_mapper
 
-    normalized_identifier = link_options.identifier.replace("[", "_").replace("]", "_").replace(" ", "_") if link_options.identifier != None else None
-
-    def make_id(i: str) -> str:
-        """Used to make sure identifiers for our actions include the provided identifier"""
-        if normalized_identifier != None:
-            return normalized_identifier + "_" + i
-        return i
-
+    distributed_link_action_identifier = get_distributed_link_action_identifier(final_binary_out)
     recorded_outputs = {}
-
-    def name_for_obj(link_name: str, object_artifact: Artifact) -> str:
-        """Creates a unique name/path we can use for a particular object file input"""
-        prefix = "{}/{}".format(link_name, object_artifact.short_path)
-        case_insensitive_prefix = prefix.lower()
-        # it's possible (though unlikely) that we can get duplicate name/short_path, so just uniquify them.
-        # Make sure we case normalize before to avoid collisions on case in-sensitive file systems.
-        if case_insensitive_prefix in recorded_outputs:
-            recorded_outputs[case_insensitive_prefix] += 1
-            extra = recorded_outputs[case_insensitive_prefix]
-            prefix = "{}-{}".format(prefix, extra)
-        else:
-            recorded_outputs[case_insensitive_prefix] = 1
-        return prefix
-
-    names = {}
-
-    def name_for_link(info: LinkInfo) -> str:
-        """Creates a unique name for a LinkInfo that we are consuming"""
-        name = info.name or "unknown"
-        if name not in names:
-            names[name] = 1
-        else:
-            names[name] += 1
-            name += "-{}".format(names[name])
-        return make_id(name)
 
     # The process to optimize and codegen a given bitcode file may depend on other bitcode
     # files (ie. to inline function calls between bitcode files). Which bitcode files depend
@@ -188,25 +182,16 @@ def complete_distributed_link_with_expanded_archive_link_data(
         return result
 
     for link in link_infos:
-        link_name = name_for_link(link)
-
         deps_linker_flags.add(link.pre_flags)
         deps_linker_flags.add(link.post_flags)
 
         for linkable in link.linkables:
             if isinstance(linkable, ObjectsLinkable):
                 for obj in linkable.objects:
-                    name = name_for_obj(link_name, obj)
+                    name = name_for_obj(distributed_link_action_identifier, obj, recorded_outputs)
                     index_shard_output = ctx.actions.declare_output(name + ".thinlto.bc", has_content_based_path = uses_content_based_paths)
                     plan_output = ctx.actions.declare_output(name + ".opt.plan", has_content_based_path = uses_content_based_paths)
                     final_native_object_file_output = ctx.actions.declare_output(name + ".opt.o", has_content_based_path = uses_content_based_paths)
-                    merged_bc_output = None
-                    if premerger_enabled:
-                        # Bitcode files are referenced by index shards by output path, and these merged bitcode files are produced during the
-                        # same thin-link action that produces the index shards. For this reason, we cannot enable content based path hashing
-                        # for these outputs because we need to know the final path before running the action.
-                        merged_bc_output = ctx.actions.declare_output(name + ".merged.bc", has_content_based_path = False)
-
                     output_first_codegen_round_native_object_file = create_output_first_codegen_round_native_object_file(
                         ctx, name, double_codegen_enabled, uses_content_based_paths
                     )
@@ -222,7 +207,6 @@ def complete_distributed_link_with_expanded_archive_link_data(
                             output_final_native_object_file = final_native_object_file_output,
                             output_first_codegen_round_native_object_file = output_first_codegen_round_native_object_file,
                             output_precodegen_ir = output_precodegen_ir,
-                            merged_bc = merged_bc_output,
                             extra_outputs = declare_extra_opt_outputs(name),
                         ),
                     )
@@ -230,17 +214,10 @@ def complete_distributed_link_with_expanded_archive_link_data(
                     debug_info_symlink_map["debug_info_file_{}".format(len(debug_info_symlink_map))] = final_native_object_file_output
             elif isinstance(linkable, ArchiveLinkable) and linkable.archive.external_objects:
                 for virtual_archive_index, obj in enumerate(linkable.archive.external_objects):
-                    name = name_for_obj(link_name, obj)
+                    name = name_for_obj(distributed_link_action_identifier, obj, recorded_outputs)
                     index_shard_output = ctx.actions.declare_output(name + ".thinlto.bc", has_content_based_path = uses_content_based_paths)
                     plan_output = ctx.actions.declare_output(name + ".opt.plan", has_content_based_path = uses_content_based_paths)
                     final_native_object_file_output = ctx.actions.declare_output(name + ".opt.o", has_content_based_path = uses_content_based_paths)
-                    merged_bc_output = None
-                    if premerger_enabled:
-                        # Bitcode files are referenced by index shards by output path, and these merged bitcode files are produced during the
-                        # same thin-link action that produces the index shards. For this reason, we cannot enable content based path hashing
-                        # for these outputs because we need to know the final path before running the action.
-                        merged_bc_output = ctx.actions.declare_output(name + ".merged.bc", has_content_based_path = False)
-
                     output_first_codegen_round_native_object_file = create_output_first_codegen_round_native_object_file(
                         ctx, name, double_codegen_enabled, uses_content_based_paths
                     )
@@ -259,7 +236,6 @@ def complete_distributed_link_with_expanded_archive_link_data(
                             output_final_native_object_file = final_native_object_file_output,
                             output_first_codegen_round_native_object_file = output_first_codegen_round_native_object_file,
                             output_precodegen_ir = output_precodegen_ir,
-                            merged_bc = merged_bc_output,
                             archive_start = archive_start,
                             archive_end = archive_end,
                             extra_outputs = declare_extra_opt_outputs(name),
@@ -272,7 +248,11 @@ def complete_distributed_link_with_expanded_archive_link_data(
                 if not len(manifest["objects"]):
                     continue
 
-                archive_name = name_for_obj(link_name, linkable.archive.artifact)
+                archive_name = name_for_obj(
+                    distributed_link_action_identifier,
+                    linkable.archive.artifact,
+                    recorded_outputs,
+                )
                 archive_contents_mapper_cmd = cmd_args(lto_archive_mapper)
                 archive_contents_mapper_cmd.add("--objects_dir", prepared_archive_artifacts[linkable.archive.artifact].extracted_object_files_dir)
                 for archive_index, object_basename in enumerate(manifest["objects"]):
@@ -283,12 +263,6 @@ def complete_distributed_link_with_expanded_archive_link_data(
                     index_shard_output = ctx.actions.declare_output(name + ".thinlto.bc", has_content_based_path = uses_content_based_paths)
                     plan_output = ctx.actions.declare_output(name + ".opt.plan", has_content_based_path = uses_content_based_paths)
                     final_native_object_file_output = ctx.actions.declare_output(name + ".opt.o", has_content_based_path = uses_content_based_paths)
-                    merged_bc_output = None
-                    if premerger_enabled:
-                        # Bitcode files are referenced by index shards by output path, and these merged bitcode files are produced during the
-                        # same thin-link action that produces the index shards. For this reason, we cannot enable content based path hashing
-                        # for these outputs because we need to know the final path before running the action.
-                        merged_bc_output = ctx.actions.declare_output(name + ".merged.bc", has_content_based_path = False)
                     output_first_codegen_round_native_object_file = create_output_first_codegen_round_native_object_file(
                         ctx, name, double_codegen_enabled, uses_content_based_paths
                     )
@@ -305,7 +279,6 @@ def complete_distributed_link_with_expanded_archive_link_data(
                                 output_final_native_object_file = final_native_object_file_output,
                                 output_first_codegen_round_native_object_file = output_first_codegen_round_native_object_file,
                                 output_precodegen_ir = output_precodegen_ir,
-                                merged_bc = merged_bc_output,
                                 archive_start = archive_start,
                                 archive_end = archive_end,
                                 extra_outputs = declare_extra_opt_outputs(name),
@@ -314,6 +287,9 @@ def complete_distributed_link_with_expanded_archive_link_data(
                     )
                     archive_contents_mapper_cmd.add("--object_to_map", object_basename, input_object_file.as_output())
                     debug_info_symlink_map["debug_info_file_{}".format(len(debug_info_symlink_map))] = final_native_object_file_output
+
+                    # A native member is linked as extracted, so the debug map names the extracted object.
+                    debug_info_symlink_map["debug_info_file_{}".format(len(debug_info_symlink_map))] = input_object_file
                 ctx.actions.run(archive_contents_mapper_cmd, category = make_cat("thin_lto_map_archive"), identifier = archive_name)
 
             elif isinstance(linkable, SharedLibLinkable):
@@ -346,10 +322,9 @@ def complete_distributed_link_with_expanded_archive_link_data(
         index_argsfile_out = outputs[index_argsfile_out],
         link_plan_out = link_plan_out,
         identifier = link_options.identifier,
-        premerger_enabled = premerger_enabled,
         use_content_based_output_paths = uses_content_based_paths,
         make_cat = make_cat,
-        make_id = make_id,
+        distributed_link_action_identifier = distributed_link_action_identifier,
     )
 
     # Create an argsfile and dump all the flags to be processed later by lto_opt.
@@ -361,7 +336,6 @@ def complete_distributed_link_with_expanded_archive_link_data(
     def optimize_object(ctx: AnalysisContext, artifacts, outputs, bitcode_link_data, double_codegen_state: DoubleCodegenState, merged_cgdata: Artifact | None):
         output_index_shard_file = bitcode_link_data.output_index_shard_file
         input_object_file = bitcode_link_data.input_object_file
-        merged_bc = bitcode_link_data.merged_bc
         name = bitcode_link_data.name
         if double_codegen_state == DoubleCodegenState("first_round"):
             output_native_object_file = bitcode_link_data.output_first_codegen_round_native_object_file
@@ -375,9 +349,8 @@ def complete_distributed_link_with_expanded_archive_link_data(
         # If the object was not compiled with thinlto flags, then there
         # won't be valid outputs for it from the indexing, but we still
         # need to bind the artifact. Similarily, if a bitcode file is not
-        # loaded by the indexing phase, or is absorbed by another module,
-        # there is no point optimizing it.
-        if not optimization_plan.loaded_by_linker or not optimization_plan.is_bitcode or optimization_plan.merge_state == BitcodeMergeState("ABSORBED").value:
+        # loaded by the indexing phase, there is no point optimizing it.
+        if not optimization_plan.loaded_by_linker or not optimization_plan.is_bitcode:
             ctx.actions.write(outputs[output_native_object_file].as_output(), "")
             if double_codegen_state == DoubleCodegenState("first_round"):
                 ctx.actions.write(outputs[bitcode_link_data.output_precodegen_ir].as_output(), "")
@@ -394,15 +367,7 @@ def complete_distributed_link_with_expanded_archive_link_data(
             opt_cmd.add("--codegen-only")
         else:
             # First round or disabled, there is nothing to resume from
-            if premerger_enabled:
-                if optimization_plan.merge_state == BitcodeMergeState("STANDALONE").value:
-                    opt_cmd.add("--input", input_object_file)
-                elif optimization_plan.merge_state == BitcodeMergeState("ROOT").value:
-                    opt_cmd.add("--input", merged_bc)
-                else:
-                    fail("Invalid merge state {} for bitcode file: {}".format(optimization_plan.merge_state, output_index_shard_file))
-            else:
-                opt_cmd.add("--input", input_object_file)
+            opt_cmd.add("--input", input_object_file)
 
         # Always provide the index regardless of round because codegen depends on information in the index
         opt_cmd.add("--index", output_index_shard_file)
@@ -419,10 +384,6 @@ def complete_distributed_link_with_expanded_archive_link_data(
         # inlined functions have already been embedded into the saved module in round 1
         if double_codegen_state != DoubleCodegenState("second_round"):
             imported_input_bitcode_files = [sorted_index_link_data[idx].link_data.input_object_file for idx in optimization_plan.imports]
-
-            if premerger_enabled:
-                imported_merged_input_bitcode_files = [sorted_index_link_data[idx].link_data.merged_bc for idx in optimization_plan.imports]
-                opt_cmd.add(cmd_args(hidden = imported_merged_input_bitcode_files))
 
             opt_cmd.add(cmd_args(hidden = imported_input_bitcode_files))
 
@@ -499,11 +460,7 @@ def complete_distributed_link_with_expanded_archive_link_data(
         for artifact in sorted_index_link_data:
             if artifact.data_type == LinkDataType("eager_bitcode") or artifact.data_type == LinkDataType("lazy_bitcode"):
                 optimization_plan = ObjectFileOptimizationPlan(**artifacts[artifact.link_data.plan].read_json())
-                if (
-                    not optimization_plan.loaded_by_linker
-                    or not optimization_plan.is_bitcode
-                    or optimization_plan.merge_state == BitcodeMergeState("ABSORBED").value
-                ):
+                if not optimization_plan.loaded_by_linker or not optimization_plan.is_bitcode:
                     continue
 
                 # Some targets have spaces in them, we wrap in single quotes to make sure they are treated as single files
@@ -549,11 +506,7 @@ def complete_distributed_link_with_expanded_archive_link_data(
         for artifact in sorted_index_link_data:
             if artifact.data_type == LinkDataType("eager_bitcode") or artifact.data_type == LinkDataType("lazy_bitcode"):
                 optimization_plan = ObjectFileOptimizationPlan(**artifacts[artifact.link_data.plan].read_json())
-                if (
-                    not optimization_plan.loaded_by_linker
-                    or not optimization_plan.is_bitcode
-                    or optimization_plan.merge_state == BitcodeMergeState("ABSORBED").value
-                ):
+                if not optimization_plan.loaded_by_linker or not optimization_plan.is_bitcode:
                     continue
 
                 opt_outputs_to_merge.append(artifact.link_data.extra_outputs)
@@ -591,12 +544,7 @@ def complete_distributed_link_with_expanded_archive_link_data(
             elif artifact.data_type == LinkDataType("eager_bitcode") or artifact.data_type == LinkDataType("lazy_bitcode"):
                 optimization_plan = ObjectFileOptimizationPlan(**artifacts[artifact.link_data.plan].read_json())
 
-                # Input bitcode files that were loaded in thin-link, but merged into another bitcode file
-                # will not have a native object file output, so we skip them here.
-                if optimization_plan.merge_state == BitcodeMergeState("ABSORBED").value:
-                    continue
-
-                # Same for object files that are not loaded, do not include them in native link.
+                # Object files that are not loaded are not included in the native link.
                 if not optimization_plan.loaded_by_linker:
                     continue
 
@@ -693,7 +641,7 @@ def generate_shared_library_interface(
                 lazy_objects.add("-Wl,--end-lib")
             elif isinstance(linkable, ArchiveLinkable):
                 # Thin link requires that we extract all archives beforehand via dynamic output so that we can declare various
-                # artifacts for each member. These artifacts are the link plan, the summary shard, the merged bitcode file etc.
+                # artifacts for each member. These artifacts are the link plan, the summary shard etc.
                 # However, this linking invocation does not produce any of those, it only produces the shared library interface.
                 # Passing the archive directly instead of extracting it, then passing the members between --start-lib --end-lib
                 # flags should be semantically equivalent. Note however, that we only do this in this branch where we are dealing
@@ -741,7 +689,6 @@ def cxx_darwin_dist_link(
     # The destination for the link output.
     output: Artifact,
     opts: LinkOptions,
-    premerger_enabled: bool,
     double_codegen_enabled: bool,
     executable_link: bool,
     sanitizer_runtime_args: CxxSanitizerRuntimeArguments,
@@ -784,20 +731,16 @@ def cxx_darwin_dist_link(
 
     uses_content_based_paths = get_uses_content_based_paths(ctx)
 
-    recorded_artifact_names = {}
+    distributed_link_action_identifier = get_distributed_link_action_identifier(output)
+    recorded_outputs = {}
     for link in link_infos:
         for linkable in link.linkables:
             if isinstance(linkable, ArchiveLinkable) and not linkable.archive.external_objects:
-                link_name = link.name or "unknown"
-                archive_name_candidate = "{}-{}".format(link_name, linkable.archive.artifact.short_path)
-                # On case in-sensitive file systems, we need to make sure that, we normalize case before checking for duplicates
-                case_insensitive_archive_name_candidate = archive_name_candidate.lower()
-                if case_insensitive_archive_name_candidate in recorded_artifact_names:
-                    recorded_artifact_names[case_insensitive_archive_name_candidate] += 1
-                    archive_name = "{}-{}".format(archive_name_candidate, recorded_artifact_names[case_insensitive_archive_name_candidate])
-                else:
-                    recorded_artifact_names[case_insensitive_archive_name_candidate] = 1
-                    archive_name = archive_name_candidate
+                archive_name = name_for_obj(
+                    distributed_link_action_identifier,
+                    linkable.archive.artifact,
+                    recorded_outputs,
+                )
 
                 archive_manifest = ctx.actions.declare_output(
                     "%s/%s/manifest.json" % (prepare_cat, archive_name), has_content_based_path = uses_content_based_paths
@@ -862,7 +805,7 @@ def cxx_darwin_dist_link(
     if linker_map:
         link_outputs.append(linker_map.as_output())
 
-    if opts.produce_shared_library_interface:
+    if shared_library_interface != None:
         generate_shared_library_interface(
             ctx = ctx,
             identifier = opts.identifier,
@@ -893,7 +836,6 @@ def cxx_darwin_dist_link(
             linker_argsfile_out = linker_argsfile_out,
             linker_map_out = linker_map,
             make_cat = make_cat,
-            premerger_enabled = premerger_enabled,
             double_codegen_enabled = double_codegen_enabled,
             prepared_archive_artifacts = prepared_archive_artifacts,
             sanitizer_runtime_args = sanitizer_runtime_args,

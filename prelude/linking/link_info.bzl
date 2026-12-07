@@ -49,9 +49,41 @@ ArchiveContentsType = enum(
 Archive = record(
     archive_contents_type = field(ArchiveContentsType, default = ArchiveContentsType("normal")),
     artifact = field(Artifact),
-    # For a thin archive, this contains all the referenced .o files
+    # Object files used to create the archive.
     external_objects = field(list[Artifact], []),
+    # Inputs required when a consumer links external_objects instead of artifact.
+    hidden = field(list[Artifact], []),
+    # `hidden`, plus a thin archive's `external_objects`, as one `cmd_args` for consuming links; `hidden` stays a list because anon links serialise it artifact by artifact.
+    hidden_args = field(cmd_args | None, None),
 )
+
+# What a link of the archive has to track as inputs although they are not on
+# its command line: a thin archive is linked through its object files, a
+# virtual one through `hidden`. None when there is nothing to track. A list
+# costs one entry per artifact, a nested `cmd_args` one entry in total, so a
+# caller that already holds the objects as a `cmd_args` passes that.
+def _archive_hidden_args(
+    archive_contents_type: ArchiveContentsType, external_objects: list[Artifact], hidden: list[Artifact], object_args: cmd_args | None
+) -> cmd_args | None:
+    if archive_contents_type == ArchiveContentsType("thin"):
+        inputs = object_args if object_args != None else external_objects
+    elif archive_contents_type == ArchiveContentsType("virtual"):
+        inputs = hidden
+    else:
+        inputs = []
+    return cmd_args(hidden = inputs) if inputs else None
+
+def new_archive(
+    artifact: Artifact, archive_contents_type: str, external_objects: list[Artifact] = [], hidden: list[Artifact] = [], object_args: cmd_args | None = None
+) -> Archive:
+    contents_type = ArchiveContentsType(archive_contents_type)
+    return Archive(
+        artifact = artifact,
+        archive_contents_type = contents_type,
+        external_objects = external_objects,
+        hidden = hidden,
+        hidden_args = _archive_hidden_args(contents_type, external_objects, hidden, object_args),
+    )
 
 # The different strategies that are used to determine sharedlib/executable
 # link constituents.
@@ -295,11 +327,8 @@ def append_linkable_args(args: cmd_args, linkable: LinkableTypes):
         else:
             args.add(linkable.archive.artifact)
 
-        if linkable.archive.archive_contents_type == ArchiveContentsType("thin"):
-            # When using thin archives, object files are implicitly used as inputs
-            # to the link, so make sure track them as inputs so that they're
-            # materialized/tracked properly.
-            args.add(cmd_args(hidden = linkable.archive.external_objects))
+        if linkable.archive.hidden_args != None:
+            args.add(linkable.archive.hidden_args)
     elif isinstance(linkable, SharedLibLinkable):
         if linkable.link_without_soname:
             linkable_name = linkable.lib.basename.removeprefix("lib").split(".")[0]
@@ -325,14 +354,38 @@ def append_linkable_args(args: cmd_args, linkable: LinkableTypes):
     else:
         fail("Encountered unhandled linkable {}".format(str(linkable)))
 
+# The artifacts `append_linkable_args` puts on the link line for `value`, in
+# order: an archive, or the objects of a virtual archive; a shared library, or
+# the interface the toolchain links against instead; every object of an
+# objects linkable. Frameworks and swiftmodules contribute none. Kept next to
+# `append_linkable_args` so the two agree.
+def link_info_outputs(value: LinkInfo) -> list[Artifact]:
+    outputs = []
+    for linkable in value.linkables:
+        if isinstance(linkable, ArchiveLinkable):
+            if linkable.archive.archive_contents_type == ArchiveContentsType("virtual"):
+                outputs.extend(linkable.archive.external_objects)
+            else:
+                outputs.append(linkable.archive.artifact)
+        elif isinstance(linkable, SharedLibLinkable):
+            outputs.append(linkable.lib)
+        elif isinstance(linkable, ObjectsLinkable):
+            outputs.extend(linkable.objects or [])
+        elif isinstance(linkable, FrameworksLinkable) or isinstance(linkable, SwiftmoduleLinkable):
+            pass
+        else:
+            fail("Encountered unhandled linkable {}".format(str(linkable)))
+    return outputs
+
 LinkInfoArgumentFilter = enum(
     "all",
     "object_files_and_lazy_archives_only",
     "exclude_object_files_and_lazy_archives",
 )
 
-def link_info_to_args(value: LinkInfo, argument_type_filter: LinkInfoArgumentFilter = LinkInfoArgumentFilter("all")) -> cmd_args:
-    result = cmd_args()
+def link_info_to_args(value: LinkInfo, argument_type_filter: LinkInfoArgumentFilter = LinkInfoArgumentFilter("all"), args: cmd_args | None = None) -> cmd_args:
+    """Append selected link arguments to args, or create a new command line, and return it."""
+    result = args if args != None else cmd_args()
 
     do_pre_post_flags = argument_type_filter == LinkInfoArgumentFilter("all") or argument_type_filter == LinkInfoArgumentFilter(
         "exclude_object_files_and_lazy_archives"
@@ -362,11 +415,13 @@ def link_info_to_args(value: LinkInfo, argument_type_filter: LinkInfoArgumentFil
 def _link_info_to_tbd_creation_args(value: LinkInfo) -> cmd_args:
     result = cmd_args()
     for linkable in value.linkables:
-        if isinstance(linkable, ArchiveLinkable) and linkable.archive.external_objects:
-            for object in linkable.archive.external_objects:
-                result.add(object)
-        elif isinstance(linkable, ArchiveLinkable):
-            result.add(linkable.archive.artifact)
+        if isinstance(linkable, ArchiveLinkable):
+            if linkable.archive.external_objects:
+                for object in linkable.archive.external_objects:
+                    result.add(object)
+            else:
+                result.add(linkable.archive.artifact)
+            result.add(cmd_args(hidden = linkable.archive.hidden))
         if isinstance(linkable, ObjectsLinkable):
             for object in linkable.objects:
                 result.add(object)
@@ -385,6 +440,9 @@ LinkableFlavor = enum(
     # Provides compile outputs
     # stripped of debug symbols
     "stripped",
+    # Provides compile outputs
+    # using light_opt_exp flags from toolchain.
+    "light_opt_exp",
 )
 
 # Encapsulate all `LinkInfo`s provided by a given rule's link style.
@@ -400,6 +458,8 @@ LinkInfos = record(
     optimized = field([LinkInfo, None], None),
     # Link info for objects compiler with debug optimizations (-g2 + -O0)
     debuggable = field([LinkInfo, None], None),
+    # Link info for objects compiled with lighter/reduced optimizations (EXPERIMENTAL)
+    light_opt_exp = field([LinkInfo, None], None),
     # Link info stripped of debug symbols.
     stripped = field([LinkInfo, None], None),
 )
@@ -546,6 +606,13 @@ def wrap_link_infos(inner: LinkInfos, pre_flags: list[typing.Any] = [], post_fla
         if inner.stripped == None
         else wrap_link_info(
             inner.stripped,
+            pre_flags = pre_flags,
+            post_flags = post_flags,
+        ),
+        light_opt_exp = None
+        if inner.light_opt_exp == None
+        else wrap_link_info(
+            inner.light_opt_exp,
             pre_flags = pre_flags,
             post_flags = post_flags,
         ),
@@ -762,7 +829,8 @@ def unpack_link_args(args: LinkArgs, link_ordering: [LinkOrdering, None] = None,
         return cmd
 
     if args.infos != None:
-        cmd.add([link_info_to_args(info) for info in args.infos])
+        for info in args.infos:
+            link_info_to_args(info, args = cmd)
         return cmd
 
     if args.flags != None:
@@ -924,6 +992,19 @@ def _get_non_transformed_info(link_infos: LinkInfos, prefer_stripped: bool) -> L
         return link_infos.stripped or link_infos.default
     return link_infos.default
 
+def get_link_info_for_kind(link_infos: LinkInfos, kind: TransformationKind) -> [LinkInfo, None]:
+    """
+    The `LinkInfo` variant selected by a transformation kind, or `None` when
+    the rule builds no such variant.
+    """
+    if kind == TransformationKind("debug"):
+        return link_infos.debuggable
+    elif kind == TransformationKind("optimized"):
+        return link_infos.optimized
+    elif kind == TransformationKind("light_opt_exp"):
+        return link_infos.light_opt_exp
+    return None
+
 def get_link_info_for_transformation(
     transformation_spec_context: TransformationSpecContext, link_infos: LinkInfos, label: Label | None, prefer_stripped: bool
 ) -> LinkInfo:
@@ -932,10 +1013,7 @@ def get_link_info_for_transformation(
     if label:
         transformation_kind = transformation_spec_context.provider.determine_transformation(label, transformation_spec_context.graph_info)
         if transformation_kind:
-            if transformation_kind == TransformationKind("debug"):
-                info = link_infos.debuggable
-            elif transformation_kind == TransformationKind("optimized"):
-                info = link_infos.optimized
+            info = get_link_info_for_kind(link_infos, transformation_kind)
 
     return info or _get_non_transformed_info(link_infos, prefer_stripped)
 

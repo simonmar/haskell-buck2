@@ -12,19 +12,15 @@ package com.facebook.buck.testrunner;
 
 import com.facebook.buck.testresultsoutput.TestResultsOutputSender;
 import com.facebook.buck.testrunner.JavaUtilLoggingHelper.LogHandlers;
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonGenerator;
+import com.facebook.infer.annotation.Nullsafe;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.StringWriter;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
+import org.jspecify.annotations.Nullable;
 import org.junit.runner.Description;
 import org.junit.runner.notification.Failure;
 import org.junit.runner.notification.RunListener;
@@ -33,6 +29,7 @@ import org.junit.runner.notification.RunListener;
  * Extends org.junit.runner.notification.RunListener. Meant to be registered with RunNotifier to be
  * notified of events that occurred during a test run.
  */
+@Nullsafe(Nullsafe.Mode.LOCAL)
 public class JUnitTpxStandardOutputListener extends RunListener {
   private final TpxStandardOutputTestListener listener;
   private final Level stdOutLogLevel = Level.INFO;
@@ -45,9 +42,9 @@ public class JUnitTpxStandardOutputListener extends RunListener {
   private static class TestLogState {
     private ByteArrayOutputStream julLogBytes;
     private ByteArrayOutputStream julErrLogBytes;
-    private LogHandlers logHandlers;
-    private StandardOutputRecorder stdoutRecorder;
-    private StandardOutputRecorder stderrRecorder;
+    @Nullable private LogHandlers logHandlers;
+    @Nullable private StandardOutputRecorder stdoutRecorder;
+    @Nullable private StandardOutputRecorder stderrRecorder;
 
     public TestLogState() {
       this.julLogBytes = new ByteArrayOutputStream();
@@ -66,6 +63,7 @@ public class JUnitTpxStandardOutputListener extends RunListener {
       this.logHandlers = logHandlers;
     }
 
+    @Nullable
     public LogHandlers getLogHandlers() {
       return logHandlers;
     }
@@ -74,6 +72,7 @@ public class JUnitTpxStandardOutputListener extends RunListener {
       this.stdoutRecorder = stdoutRecorder;
     }
 
+    @Nullable
     public StandardOutputRecorder getStdoutRecorder() {
       return stdoutRecorder;
     }
@@ -82,6 +81,7 @@ public class JUnitTpxStandardOutputListener extends RunListener {
       this.stderrRecorder = stderrRecorder;
     }
 
+    @Nullable
     public StandardOutputRecorder getStderrRecorder() {
       return stderrRecorder;
     }
@@ -112,7 +112,7 @@ public class JUnitTpxStandardOutputListener extends RunListener {
    * @param className the test class name
    * @return the full test name in format "methodName (className)"
    */
-  static String getFullTestName(String methodName, String className) {
+  static String getFullTestName(@Nullable String methodName, String className) {
     return String.format("%s (%s)", methodName, className);
   }
 
@@ -156,12 +156,12 @@ public class JUnitTpxStandardOutputListener extends RunListener {
 
     testLogState.setLogHandlers(logHandlers);
 
-    // Start capturing stdout/stderr for per-test artifacts
+    // Start capturing this test's stdout/stderr
     try {
       testLogState.setStdoutRecorder(StandardOutputRecorder.stdOut(this.stdOutLogLevel).record());
       testLogState.setStderrRecorder(StandardOutputRecorder.stdErr(this.stdErrLogLevel).record());
     } catch (IOException e) {
-      // Log warning but continue - artifact capture is best-effort
+      // Log warning but continue - output capture is best-effort
       System.err.println("Warning: Failed to set up stdout/stderr capture: " + e.getMessage());
     }
 
@@ -240,8 +240,7 @@ public class JUnitTpxStandardOutputListener extends RunListener {
       }
 
       // Get the captured output (direct prints followed by JUL framework logs under a
-      // "====DEBUG LOGS====" / "====ERROR LOGS====" header). Computed once and shared between the
-      // per-test artifact files and the inline per-test result below.
+      // "====DEBUG LOGS====" / "====ERROR LOGS====" header).
       String stdout =
           testLogState.getStdoutRecorder() != null
               ? testLogState.getStdoutRecorder().toString(true, "====DEBUG LOGS====\n")
@@ -251,16 +250,6 @@ public class JUnitTpxStandardOutputListener extends RunListener {
               ? testLogState.getStderrRecorder().toString(true, "====ERROR LOGS====\n")
               : null;
 
-      // Write per-test artifacts if directories are available
-      String artifactsDir = System.getenv("TEST_RESULT_ARTIFACTS_DIR");
-      String annotationsDir = System.getenv("TEST_RESULT_ARTIFACT_ANNOTATIONS_DIR");
-
-      if (artifactsDir != null && annotationsDir != null) {
-        // Use the same test name format as TPX: "methodName (className)"
-        String testCaseName = getFullTestName(description);
-        writePerTestArtifacts(stdout, stderr, artifactsDir, annotationsDir, testCaseName);
-      }
-
       // Surface this test's own stdout/stderr inline in the per-test result so it is visible in
       // the terminal (e.g. next to the failure stack trace).
       String inlineOutput = buildInlineOutput(stdout, stderr);
@@ -269,51 +258,13 @@ public class JUnitTpxStandardOutputListener extends RunListener {
       }
 
       // Clean up logging handlers
-      JavaUtilLoggingHelper.cleanupLogging(testLogState.getLogHandlers());
+      JavaUtilLoggingHelper.cleanupLogging(Objects.requireNonNull(testLogState.getLogHandlers()));
 
       // Remove the test log state from the map
       testLogStates.remove(testName);
     }
 
     listener.testFinished(testName);
-  }
-
-  /**
-   * Writes per-test stdout/stderr artifacts and their annotation files. Each captured stream
-   * contains the direct prints (System.out/System.err) followed by java.util.logging (JUL) messages
-   * under a "====DEBUG LOGS====" / "====ERROR LOGS====" header, helping developers distinguish test
-   * output from framework logs.
-   *
-   * @param stdout the captured stdout, or null if there was none
-   * @param stderr the captured stderr, or null if there was none
-   * @param artifactsDir directory where artifact files should be written
-   * @param annotationsDir directory where annotation files should be written
-   * @param testCaseName the test case name in format "methodName (className)"
-   */
-  private void writePerTestArtifacts(
-      String stdout,
-      String stderr,
-      String artifactsDir,
-      String annotationsDir,
-      String testCaseName) {
-    // Sanitize test name for use in filenames to avoid collisions between tests.
-    // JUnit artifacts are written to a shared directory and TPX collects them at the end,
-    // so we need unique filenames to preserve each test's output.
-    // The test_case annotation associates each artifact with its specific test.
-    String safeTestName =
-        testCaseName.replace(" ", "_").replace("(", "").replace(")", "").replace("/", "_");
-
-    // Write stdout artifact
-    if (stdout != null) {
-      String filename = "Test Stdout " + safeTestName;
-      writeArtifactWithAnnotation(artifactsDir, annotationsDir, filename, stdout, testCaseName);
-    }
-
-    // Write stderr artifact
-    if (stderr != null) {
-      String filename = "Test Stderr " + safeTestName;
-      writeArtifactWithAnnotation(artifactsDir, annotationsDir, filename, stderr, testCaseName);
-    }
   }
 
   /**
@@ -325,7 +276,8 @@ public class JUnitTpxStandardOutputListener extends RunListener {
    * @param stderr the captured stderr, or null if there was none
    * @return the combined output, or null if the test produced no output
    */
-  private static String buildInlineOutput(String stdout, String stderr) {
+  @Nullable
+  private static String buildInlineOutput(@Nullable String stdout, @Nullable String stderr) {
     StringBuilder sb = new StringBuilder();
     if (stdout != null) {
       sb.append("====TEST STDOUT====\n").append(stdout);
@@ -337,47 +289,6 @@ public class JUnitTpxStandardOutputListener extends RunListener {
       sb.append("====TEST STDERR====\n").append(stderr);
     }
     return sb.length() == 0 ? null : sb.toString();
-  }
-
-  /**
-   * Writes an artifact file and its corresponding annotation file.
-   *
-   * @param artifactsDir directory where the artifact file should be written
-   * @param annotationsDir directory where the annotation file should be written
-   * @param filename name of the artifact file (annotation will have .annotation appended)
-   * @param content content to write to the artifact file
-   * @param testCaseName the test case name in format "methodName (className)" for annotation
-   */
-  private void writeArtifactWithAnnotation(
-      String artifactsDir,
-      String annotationsDir,
-      String filename,
-      String content,
-      String testCaseName) {
-    try {
-      // Write artifact file
-      Path artifactPath = Paths.get(artifactsDir, filename);
-      Files.write(artifactPath, content.getBytes(StandardCharsets.UTF_8));
-
-      // Write annotation file with test_case field using Jackson core
-      StringWriter stringWriter = new StringWriter();
-      try (JsonGenerator gen = new JsonFactory().createGenerator(stringWriter)) {
-        gen.writeStartObject();
-        gen.writeObjectFieldStart("type");
-        gen.writeObjectFieldStart("generic_text_log");
-        gen.writeEndObject();
-        gen.writeEndObject();
-        gen.writeStringField("test_case", testCaseName);
-        gen.writeEndObject();
-      }
-      String annotationJson = stringWriter.toString();
-      Path annotationPath = Paths.get(annotationsDir, filename + ".annotation");
-      Files.write(annotationPath, annotationJson.getBytes(StandardCharsets.UTF_8));
-    } catch (IOException e) {
-      // Log warning but don't fail the test - artifact writing is best-effort
-      System.err.println(
-          "Warning: Failed to write test artifact '" + filename + "': " + e.getMessage());
-    }
   }
 
   /**

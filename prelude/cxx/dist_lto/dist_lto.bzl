@@ -134,6 +134,7 @@ def cxx_gnu_dist_link(
     dwp_tool_available: bool = True,
     executable_link: bool = True,
     build_info_json: Artifact | None = None,
+    link_groups_enabled: bool = False,
 ) -> LinkedObject:
     """
     Perform a distributed thin-lto link into the supplied output
@@ -164,7 +165,7 @@ def cxx_gnu_dist_link(
     # pass identifiers containing spaces and brackets.
     normalized_identifier = identifier.replace("[", "_").replace("]", "_").replace(" ", "_") if identifier != None else None
 
-    enable_late_build_info_stamping = executable_link and cxx_stamp_build_info(ctx)
+    enable_late_build_info_stamping = executable_link and cxx_stamp_build_info(ctx, link_groups_enabled = link_groups_enabled)
 
     # Unlike the plain link, a `None` (no preference) narrows to `False` here,
     # because this also feeds `bolt` and `strip_object`, which take a plain bool.
@@ -337,7 +338,7 @@ def cxx_gnu_dist_link(
                 )
                 link_data_repository.append(link_data)
                 archive_opt_manifests.append(archive_opt_manifest)
-                plan_inputs.extend([archive_manifest, archive_objects])
+                plan_inputs.append(archive_manifest)
                 plan_outputs.extend([archive_indexes.as_output(), archive_plan.as_output()])
             elif isinstance(linkable, FrameworksLinkable) or isinstance(linkable, SwiftmoduleLinkable):
                 # These add no linker inputs on GNU: append_linkable_args no-ops them
@@ -424,6 +425,7 @@ def cxx_gnu_dist_link(
                             # as a string rather than a single-element list.
                             "archive_opt_objects_dir": cmd_args(link_data.opt_objects_dir, delimiter = "", ignore_artifacts = True),
                             "archive_plan": outputs[link_data.plan].as_output(),
+                            "link_whole": link_data.link_whole,
                             "objects": [] if manifest["objects"] else None,
                             "prepend": link_data.prepend,
                             "type": "archive",
@@ -495,8 +497,9 @@ def cxx_gnu_dist_link(
             for link in binary_links:
                 index_cmd.add(unpack_link_args(link))
 
-            output_as_string = cmd_args(output, ignore_artifacts = True)
-            index_cmd.add("-o", output_as_string)
+            # Indexing must not resolve the final binary's content-based path:
+            # producing that binary depends on the index being generated here.
+            index_cmd.add("-o", cmd_args(index_out_dir, format = "{}/indexing-output"))
             index_cmd.add(cmd_args(index_file_out.as_output(), format = "-Wl,--thinlto-index-only={}"))
             index_cmd.add("-Wl,--thinlto-emit-imports-files")
             index_cmd.add("-Wl,--thinlto-full-index")
@@ -591,10 +594,10 @@ def cxx_gnu_dist_link(
         def optimize_object(ctx: AnalysisContext, artifacts, outputs):
             plan_json = artifacts[plan].read_json()
 
-            # If the object was not compiled with thinlto flags, then there
-            # won't be valid outputs for it from the indexing, but we still
-            # need to bind the artifact.
-            if not plan_json["is_bc"]:
+            # A machine-code object has no backend; neither has a bitcode module the
+            # thin link did not select. An empty file binds the outputs of either;
+            # nothing reads it, because the final link names neither.
+            if not plan_json["is_bc"] or plan_json["skip_backend"]:
                 ctx.actions.write(outputs[opt_object], "")
                 if external_debug_info != None and external_debug_info != opt_object:
                     ctx.actions.write(outputs[external_debug_info], "")
@@ -656,6 +659,12 @@ def cxx_gnu_dist_link(
             output_manifest = cmd_args()
             dwo_dir = {}
             for entry in plan_json["objects"]:
+                # The thin link did not select this member (the planner rejects a
+                # skipped member of a whole archive): no backend, and the final
+                # link index never names it under `opt_objects_dir`.
+                if entry["skip_backend"]:
+                    continue
+
                 base_dir = plan_json["base_dir"]
                 source_path = paths.relativize(entry["path"], base_dir)
                 if not entry["is_bc"]:
@@ -892,6 +901,7 @@ def cxx_gnu_dist_link(
             final_output,
             links = opts.links,
             build_info_json = build_info_json,
+            link_groups_enabled = link_groups_enabled,
         )
         if executable_link
         else final_output

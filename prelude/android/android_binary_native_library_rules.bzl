@@ -24,20 +24,36 @@ load(
     "native_build_command_entry",
     "record_link_command",
 )
-load("@prelude//android:relinker_linker_outputs.bzl", "get_extra_relinker_args")
-load("@prelude//android:util.bzl", "EnhancementContext", "merge_extra_linker_args")
+load(
+    "@prelude//android:prebuilt_native_library_symbols.bzl",
+    "parse_prebuilt_native_library_symbols",
+    "prebuilt_native_library_symbols",
+)
+load("@prelude//android:relinker_linker_outputs.bzl", "get_extra_relinker_args", "preinline_ir_relink_args")
+load("@prelude//android:util.bzl", "EnhancementContext", "merge_extra_linker_args", "merge_linker_args_for_platform")
 load("@prelude//android:voltron.bzl", "ROOT_MODULE", "all_targets_in_root_module", "get_apk_module_graph_info", "is_root_module")
 # @oss-disable[end= ]: load(
-    # @oss-disable[end= ]: "@prelude//android/meta_only:gatorade.bzl",
+    # @oss-disable[end= ]: "@prelude//android/meta_only:gatorade_hook.bzl",
     # @oss-disable[end= ]: "add_gatorade_relinker_args",
     # @oss-disable[end= ]: "early_gatorade_libraries",
+    # @oss-disable[end= ]: "gatorade_allows_shlib_interfaces",
     # @oss-disable[end= ]: "gatorade_deferred_libs",
     # @oss-disable[end= ]: "gatorade_libraries",
     # @oss-disable[end= ]: "is_late_gatorade_enabled",
+    # @oss-disable[end= ]: "is_monogatorade_enabled",
     # @oss-disable[end= ]: "middle_gatorade_merge_args",
+    # @oss-disable[end= ]: "monogatorade_bind_bolted_anchor_map",
+    # @oss-disable[end= ]: "monogatorade_redex_stand_ins",
+    # @oss-disable[end= ]: "monogatorade_whole_app",
     # @oss-disable[end= ]: "relink_for_native_libs",
 # @oss-disable[end= ]: )
-load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "PicBehavior")
+# @oss-disable[end= ]: load(
+    # @oss-disable[end= ]: "@prelude//android/meta_only:native_link_diagnostics.bzl",
+    # @oss-disable[end= ]: "declare_native_link_diagnostics",
+    # @oss-disable[end= ]: "materialize_native_link_diagnostics",
+    # @oss-disable[end= ]: "native_link_diagnostic_reports",
+# @oss-disable[end= ]: )
+load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "PicBehavior", "ShlibInterfacesMode")
 load(
     "@prelude//cxx:link.bzl",
     "cxx_link_shared_library",
@@ -46,6 +62,7 @@ load("@prelude//cxx:link_types.bzl", "link_options")
 load(
     "@prelude//cxx:symbols.bzl",
     "extract_defined_syms",
+    "extract_symbol_names",
     "extract_undefined_syms",
 )
 load("@prelude//java:java_library.bzl", "compile_to_jar")  # @unused
@@ -84,6 +101,7 @@ load(
 )
 load("@prelude//linking:strip.bzl", "strip_object")
 load("@prelude//linking:types.bzl", "Linkage")
+load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
 load("@prelude//utils:argfile.bzl", "argfile")
 load("@prelude//utils:arglike.bzl", "ArgLike")
 load("@prelude//utils:expect.bzl", "expect")
@@ -91,6 +109,13 @@ load("@prelude//utils:graph_utils.bzl", "post_order_traversal", "pre_order_trave
 load("@prelude//utils:utils.bzl", "dedupe_by_value")
 
 _GATORADE_PHASE_ORDER = ["early", "middle", "late"]
+
+# The `native_library_merge_linker_args` entry for every library that merges
+# two or more targets, in place of the entry for its soname: monogatorade's
+# library synthesis names libraries no entry can name in advance, and one that
+# reuses an old soname holds other code than the old library did. Monogatorade
+# reads the same entry (`kSynthesizedLibraryArgs`).
+_SYNTHESIZED_LIBRARY_LINKER_ARGS = "<synthesized>"
 
 # Native libraries on Android are built for a particular Application Binary Interface (ABI). We
 # package native libraries for one (or more, for multi-arch builds) ABIs into an Android APK.
@@ -115,16 +140,46 @@ _GATORADE_PHASE_ORDER = ["early", "middle", "late"]
 #    module) are controlled by `package_voltron_asset_libraries` and `can_be_asset` flags.
 #    Similarly, the metadata for each module is stored at `assets/<module_name>/libs.txt`.
 
-def _merged_lib_provided_by_apk_under_test(merged_lib, shared_libraries_to_exclude: set) -> bool:
+def _merged_lib_provided_by_apk_under_test(soname: str, merged_lib, apk_under_test_shipped: dict[str, typing.Any]) -> bool:
     # True when every primary constituent of a merged library is provided by the
     # apk-under-test, so the instrumentation APK can drop its own copy and resolve
     # the library at runtime from the apk-under-test instead.
-    if not shared_libraries_to_exclude or not merged_lib.primary_constituents:
+    if soname not in apk_under_test_shipped or not merged_lib.primary_constituents:
         return False
+    missing = {str(constituent.raw_target()): True for constituent in merged_lib.primary_constituents}
+    visited = {soname: True}
+    frontier = [soname]
+    for _ in range(len(apk_under_test_shipped)):
+        next_frontier = []
+        for name in frontier:
+            shipped_lib = apk_under_test_shipped[name]
+            for constituent in shipped_lib["constituents"]:
+                missing.pop(constituent, None)
+            if not missing:
+                return True
+            for dep in shipped_lib["deps"]:
+                if dep in apk_under_test_shipped and dep not in visited:
+                    visited[dep] = True
+                    next_frontier.append(dep)
+        if not next_frontier:
+            return False
+        frontier = next_frontier
+    return False
+
+def _merged_lib_excluded(merged_lib, shared_libraries_to_exclude: set[TargetLabel]) -> bool:
+    # get_default_shared_libs leaves out the targets in shared_libraries_to_exclude, but merged
+    # libraries are built from the linkable graph, which still has them.
     for constituent in merged_lib.primary_constituents:
         if constituent.raw_target() not in shared_libraries_to_exclude:
             return False
     return True
+
+# [relinked_libs] and [relinked_libs_manifest] when no relink is deferred: there is nothing to swap
+# in after packaging, so the step that does the swap (relinked_libs_combine_rule) copies its input.
+def _register_empty_relinked_libs(enhance_ctx: EnhancementContext) -> None:
+    actions = enhance_ctx.ctx.actions
+    enhance_ctx.debug_output("relinked_libs", actions.symlinked_dir("relinked_libs", {}, has_content_based_path = False))
+    enhance_ctx.debug_output("relinked_libs_manifest", actions.write_json("relinked_libs_manifest.json", [], has_content_based_path = False))
 
 def _register_gatorade_phase_evidence(
     enhance_ctx: EnhancementContext,
@@ -191,6 +246,15 @@ def _materialize_middle_gatorade_products(
         relinked_libraries = relinked_libraries_by_platform[platform]
         for soname in sorted(relinked_libraries):
             entries["{}/relinked/{}".format(platform, soname)] = relinked_libraries[soname].lib.output
+
+            # The argsfiles the library's final links read and the stamps that
+            # put their inputs on the machine, when the build keeps them
+            # (gator.monogatorade_final_link_argsfiles and
+            # gator.monogatorade_final_link_inputs).
+            for kind in ("final-link-argsfiles", "final-link-inputs"):
+                for info in relinked_libraries[soname].extra_outputs.get(kind, []):
+                    for kept in info.default_outputs:
+                        entries["{}/{}/{}".format(platform, kind, kept.basename)] = kept
     ctx.actions.symlinked_dir(output, entries)
 
 def get_android_binary_native_library_info(
@@ -200,6 +264,8 @@ def get_android_binary_native_library_info(
     apk_module_graph_file: Artifact | None = None,
     prebuilt_native_library_dirs_to_exclude: set[TargetLabel] = set(),
     shared_libraries_to_exclude: set[TargetLabel] = set(),
+    apk_under_test_shared_libraries: set[TargetLabel] = set(),
+    apk_under_test_shipped_merged_libs: Artifact | None = None,
     native_library_merge_sequence: list | None = None,
     native_library_merge_glue: dict | None = None,
     native_library_merge_map: dict | None = None,
@@ -208,6 +274,7 @@ def get_android_binary_native_library_info(
     native_library_merge_linker_args_all: list | None = None,
     native_library_merge_code_generator: Dependency | None = None,
     native_library_merge_sequence_blocklist: list | None = None,
+    java_packaging_deps: list | None = None,
 ) -> AndroidBinaryNativeLibsInfo:
     ctx = enhance_ctx.ctx
 
@@ -224,7 +291,7 @@ def get_android_binary_native_library_info(
         if platform == CPU_FILTER_FOR_PRIMARY_PLATFORM and platform not in ctx.attrs.cpu_filters and len(ctx.attrs.cpu_filters) != 0:
             continue
 
-        shared_libs = get_default_shared_libs(ctx, deps, shared_libraries_to_exclude)
+        shared_libs = get_default_shared_libs(ctx, deps, shared_libraries_to_exclude | apk_under_test_shared_libraries)
         included_shared_lib_targets.extend([lib.label.raw_target() for lib in shared_libs.values()])
         original_shared_libs_by_platform[platform] = shared_libs
 
@@ -256,6 +323,7 @@ def get_android_binary_native_library_info(
             "unstripped_native_libraries_files", ctx.actions.symlinked_dir("unstripped_native_libraries_files", {}, has_content_based_path = False)
         )
         enhance_ctx.debug_output("relinker_extra_outputs", ctx.actions.symlinked_dir("relinker_extra_outputs", {}, has_content_based_path = False))
+        _register_empty_relinked_libs(enhance_ctx)
         return AndroidBinaryNativeLibsInfo(
             prebuilt_native_library_dirs = [],
             shared_libraries = [],
@@ -350,19 +418,58 @@ def get_android_binary_native_library_info(
     #  - early runs at analysis scope: early_gatorade_libraries fills this {relpath: artifact} map,
     #    and early_gatorade_products is built from it below.
     #  - middle reuses middle_gatorade_products, declared below and materialized inside the dynamic
-    #    lambda when the middle phase runs.
+    #    lambda when the middle phase or monogatorade runs.
     #  - late runs inside the nested Gatorade dynamics, so its dir is declared here, appended to
     #    dynamic_outputs, and bound inside (empty when the phase is off).
     early_gatorade_product_mapping = {}
     late_gatorade_products = ctx.actions.declare_output("late_gatorade_products", dir = True, has_content_based_path = False)
     dynamic_outputs.append(late_gatorade_products)
 
-    has_native_merging = native_library_merge_sequence or native_library_merge_map
+    # Extra inputs the toolchain links into some of the binary's native
+    # libraries (`AndroidToolchainInfo.native_library_link_extras`). The binary
+    # links its native libraries itself only when it merges them, so without
+    # merging it relinks the libraries that need the extras, alone, and those
+    # that depend on them, and packages the others as they are.
+    native_library_link_extras_func = ctx.attrs._android_toolchain[AndroidToolchainInfo].native_library_link_extras
+    precomputed_nodes_by_platform = {}
+    native_library_link_extras = {}
+    if native_library_link_extras_func != None:
+        precomputed_nodes_by_platform = _linkable_nodes_by_platform(ctx, deps_by_platform)
+        native_library_link_extras = native_library_link_extras_func(ctx, java_packaging_deps, deps_by_platform, precomputed_nodes_by_platform)
+    uses_link_extras = len(native_library_link_extras) > 0
+    merges_native_libraries = bool(native_library_merge_sequence or native_library_merge_map)
+    if uses_link_extras and not native_library_merge_sequence and not native_library_merge_map:
+        native_library_merge_map = {}
+
+    has_native_merging = merges_native_libraries or uses_link_extras
     enable_relinker = getattr(ctx.attrs, "enable_relinker", False)
-    defer_relink = getattr(ctx.attrs, "defer_relink", False) and enable_relinker
+    # An exopackage build is installed as this binary, which no combine step follows, and the
+    # combine step would also replace a library a pick-first prebuilt shadows in the APK.
+    defer_relink = (
+        getattr(ctx.attrs, "defer_relink", False)
+        and enable_relinker
+        and not getattr(ctx.attrs, "exopackage_modes", [])
+        and not getattr(ctx.attrs, "native_library_pick_first", [])
+    )
+
+    # The libraries in prebuilt native library directories are packaged as
+    # files and never relinked, but they import from the relinked libraries.
+    prebuilt_dir_symbols_by_platform = {}
+    if enable_relinker:
+        for platform in original_shared_libs_by_platform:
+            symbols = prebuilt_native_library_symbols(
+                ctx,
+                ctx.attrs._cxx_toolchain[platform][CxxToolchainInfo],
+                platform,
+                all_prebuilt_native_library_dirs,
+            )
+            if symbols:
+                prebuilt_dir_symbols_by_platform[platform] = symbols
 
     middle_gatorade_products = None
-    if enable_relinker and "middle" in getattr(ctx.attrs, "gatorade_phases", []):
+    writes_middle_gatorade_products = "middle" in getattr(ctx.attrs, "gatorade_phases", [])
+    # @oss-disable[end= ]: writes_middle_gatorade_products = writes_middle_gatorade_products or is_monogatorade_enabled(ctx)
+    if enable_relinker and has_native_merging and writes_middle_gatorade_products:
         middle_gatorade_products = ctx.actions.declare_output(
             "middle_gatorade_products",
             dir = True,
@@ -381,6 +488,13 @@ def get_android_binary_native_library_info(
         native_merge_debug = ctx.actions.declare_output("native_merge_debug", dir = True, has_content_based_path = False)
         dynamic_outputs.append(native_merge_debug)
 
+    shipped_merged_libs = None
+    if has_native_merging:
+        shipped_merged_libs = ctx.actions.declare_output("shipped_merged_libs.json", has_content_based_path = False)
+        dynamic_outputs.append(shipped_merged_libs)
+        if apk_under_test_shipped_merged_libs:
+            dynamic_inputs.append(apk_under_test_shipped_merged_libs)
+
     # Argsfiles referenced by [native_build_commands][compile] entries, attached as other_outputs
     # below. Keyed by the Artifact, not short_path: short_path is only the extension-based filename
     # (e.g. `.cpp.cxx_compile_argsfile`), identical across every library and platform.
@@ -394,8 +508,10 @@ def get_android_binary_native_library_info(
         for platform, deps in deps_by_platform.items():
             if platform == CPU_FILTER_FOR_PRIMARY_PLATFORM and platform not in ctx.attrs.cpu_filters and len(ctx.attrs.cpu_filters) != 0:
                 continue
-            linkable_graph = create_linkable_graph(ctx, deps = deps)
-            graph_node_map = get_linkable_graph_node_map_func(linkable_graph)()
+            if platform in precomputed_nodes_by_platform:
+                graph_node_map = precomputed_nodes_by_platform[platform]
+            else:
+                graph_node_map = get_linkable_graph_node_map_func(create_linkable_graph(ctx, deps = deps))()
             linkables_debug = ctx.actions.write("linkables." + platform, list(graph_node_map.keys()), has_content_based_path = False)
             enhance_ctx.debug_output("linkables." + platform, linkables_debug)
             linkable_nodes_by_platform[platform] = graph_node_map
@@ -404,18 +520,35 @@ def get_android_binary_native_library_info(
                     for cc in node.compile_cmds:
                         compile_argsfiles[cc.cxx_compile_cmd.argsfile.file] = None
 
+    merge_linker_args_all_by_platform = {platform: list(native_library_merge_linker_args_all or []) for platform in linkable_nodes_by_platform}
+    for platform, link_extras in native_library_link_extras.items():
+        merge_linker_args_all_by_platform[platform] = merge_linker_args_all_by_platform[platform] + link_extras.link_args
+
     jni_onload_check_report = None
     if has_native_merging and ctx.attrs._android_toolchain[AndroidToolchainInfo].jni_onload_check:
         jni_onload_check_report = ctx.actions.declare_output("jni_onload_check.json", has_content_based_path = False)
         dynamic_outputs.append(jni_onload_check_report)
 
+    relink_check_report = None
+
+    if False: # @oss-enable
+    # @oss-disable[end= ]: if enable_relinker:
+        relink_check_report = ctx.actions.declare_output("relink_check.json", has_content_based_path = False)
+        dynamic_outputs.append(relink_check_report)
+
     relinked_libs_output = None
     relinked_libs_manifest = None
+    # Under defer_relink, the packaging inputs built from the relinked libraries, which the
+    # binary's own package is built from (see AndroidBinaryNativeLibsInfo.shipped).
+    shipped_packaging_outputs = {}
     if defer_relink:
         relinked_libs_output = ctx.actions.declare_output("relinked_libs", dir = True)
         relinked_libs_manifest = ctx.actions.declare_output("relinked_libs_manifest.json")
         dynamic_outputs.append(relinked_libs_output)
         dynamic_outputs.append(relinked_libs_manifest)
+        for key in _PACKAGING_INPUTS:
+            shipped_packaging_outputs[key] = ctx.actions.declare_output("shipped_{}_symlink".format(key), has_content_based_path = False)
+        dynamic_outputs.extend(shipped_packaging_outputs.values())
 
     # Aggregate of every native library before the relinker's dead-code-stripping
     # pass, exposed as the [unrelinked_libs] sub-target (the pre-relink counterpart
@@ -436,7 +569,24 @@ def get_android_binary_native_library_info(
     lib_outputs_by_platform = _declare_library_subtargets(
         ctx, dynamic_outputs, original_shared_libs_by_platform, native_library_merge_map, native_library_merge_sequence, enable_relinker
     )
+    # @oss-disable[end= ]: link_diagnostics = declare_native_link_diagnostics(
+        # @oss-disable[end= ]: enhance_ctx,
+        # @oss-disable[end= ]: dynamic_outputs,
+        # @oss-disable[end= ]: {platform: sorted(outputs.keys()) for platform, outputs in lib_outputs_by_platform.items()},
+        # @oss-disable[end= ]: enable_relinker,
+    # @oss-disable[end= ]: )
 
+    monogatorade_products = None
+    monogatorade_step_commands = {}
+    monogatorade_plans = {}
+
+    # What the rule knows that the whole-app step may read, so that a new
+    # input of the step needs no change here.
+    # @oss-disable[end= ]: monogatorade_rule_inputs = struct(
+        # @oss-disable[end= ]: android_packageable_info = android_packageable_info,
+        # @oss-disable[end= ]: enhance_ctx = enhance_ctx,
+        # @oss-disable[end= ]: java_packaging_deps = java_packaging_deps,
+    # @oss-disable[end= ]: )
     if native_library_merge_sequence:
         native_library_merge_input_file = ctx.actions.write_json(
             "mergemap.input",
@@ -448,7 +598,31 @@ def get_android_binary_native_library_info(
             has_content_based_path = False,
         )
 
-        if not "early" in getattr(ctx.attrs, "gatorade_phases", []):
+        if False: # @oss-enable
+        # @oss-disable[end= ]: if is_monogatorade_enabled(ctx) and enable_relinker:
+            # Monogatorade's whole-app step decides the merges itself, so
+            # neither Early Gatorade nor the mergemap tool runs.
+            native_library_merge_dir = ctx.actions.declare_output("merge_sequence_output", dir = True, has_content_based_path = False)
+            native_library_merge_map = native_library_merge_dir.project("merge.map")
+            split_groups_map = native_library_merge_dir.project("split_groups.map")
+            # @oss-disable[end= ]: monogatorade_products = monogatorade_whole_app(
+                # @oss-disable[end= ]: ctx,
+                # @oss-disable[end= ]: linkable_nodes_by_platform,
+                # @oss-disable[end= ]: glue_linkables,
+                # @oss-disable[end= ]: native_library_merge_input_file,
+                # @oss-disable[end= ]: None,
+                # @oss-disable[end= ]: apk_module_graph_file,
+                # @oss-disable[end= ]: native_library_merge_non_asset_libs,
+                # @oss-disable[end= ]: merge_linker_args_all_by_platform,
+                # @oss-disable[end= ]: native_library_merge_linker_args or {},
+                # @oss-disable[end= ]: native_library_merge_dir,
+                # @oss-disable[end= ]: native_build_command_entries,
+                # @oss-disable[end= ]: prebuilt_dir_symbols_by_platform,
+                # @oss-disable[end= ]: monogatorade_step_commands,
+                # @oss-disable[end= ]: plans_by_platform = monogatorade_plans,
+                # @oss-disable[end= ]: rule_inputs = monogatorade_rule_inputs,
+            # @oss-disable[end= ]: )
+        elif not "early" in getattr(ctx.attrs, "gatorade_phases", []):
             mergemap_cmd = cmd_args(ctx.attrs._android_toolchain[AndroidToolchainInfo].mergemap_tool)
             mergemap_cmd.add(cmd_args(native_library_merge_input_file, format = "--mergemap-input={}"))
             if apk_module_graph_file:
@@ -503,6 +677,34 @@ def get_android_binary_native_library_info(
         dynamic_inputs.append(native_library_merge_map)
         dynamic_inputs.append(split_groups_map)
 
+    elif False: # @oss-enable
+    # @oss-disable[end= ]: elif native_library_merge_map and is_monogatorade_enabled(ctx) and enable_relinker:
+        # A regex merge map is decided here, so the whole-app step takes the
+        # decision instead of making it.
+        given_merge_map = ctx.actions.write_json(
+            "monogatorade-merge-map.json",
+            _merge_map_from_regexes(native_library_merge_map, linkable_nodes_by_platform),
+            pretty = True,
+            has_content_based_path = False,
+        )
+        # @oss-disable[end= ]: monogatorade_products = monogatorade_whole_app(
+            # @oss-disable[end= ]: ctx,
+            # @oss-disable[end= ]: linkable_nodes_by_platform,
+            # @oss-disable[end= ]: glue_linkables,
+            # @oss-disable[end= ]: None,
+            # @oss-disable[end= ]: given_merge_map,
+            # @oss-disable[end= ]: None,
+            # @oss-disable[end= ]: False,
+            # @oss-disable[end= ]: merge_linker_args_all_by_platform,
+            # @oss-disable[end= ]: native_library_merge_linker_args or {},
+            # @oss-disable[end= ]: None,
+            # @oss-disable[end= ]: native_build_command_entries,
+            # @oss-disable[end= ]: prebuilt_dir_symbols_by_platform,
+            # @oss-disable[end= ]: monogatorade_step_commands,
+            # @oss-disable[end= ]: plans_by_platform = monogatorade_plans,
+            # @oss-disable[end= ]: rule_inputs = monogatorade_rule_inputs,
+        # @oss-disable[end= ]: )
+
     mergemap_gencode_jar = None
 
     if has_native_merging and native_library_merge_code_generator:
@@ -529,6 +731,7 @@ def get_android_binary_native_library_info(
 
         split_groups = None
         merged_shared_lib_targets_by_platform = {}  # dict[str, dict[Label, str]]
+        excluded_shared_libs_by_platform = {}
         if has_native_merging:
             native_library_merge_debug_outputs = {}
 
@@ -538,25 +741,8 @@ def get_android_binary_native_library_info(
                 merge_map_by_platform = artifacts[native_library_merge_map].read_json()
                 split_groups = artifacts[split_groups_map].read_json()
                 native_library_merge_debug_outputs["merge_sequence_output"] = native_library_merge_dir
-            elif native_library_merge_map:
-                merge_map_by_platform = {}
-                for platform, linkable_nodes in linkable_nodes_by_platform.items():
-                    merge_map = merge_map_by_platform.setdefault(platform, {})
-                    merge_lib_to_fancy_regexes = {
-                        merge_lib: [regex(pattern, fancy = True) for pattern in patterns] for merge_lib, patterns in native_library_merge_map.items()
-                    }
-                    for target, _node in linkable_nodes.items():
-                        raw_target = str(target.raw_target())
-                        merge_result = None
-                        for merge_lib, fancy_regexes in merge_lib_to_fancy_regexes.items():
-                            for fancy_regex in fancy_regexes:
-                                if fancy_regex.match(raw_target):
-                                    merge_result = merge_lib
-                                    break
-                            if merge_result:
-                                break
-                        if merge_result:
-                            merge_map[str(target)] = merge_result
+            elif native_library_merge_map or (uses_link_extras and not merges_native_libraries):
+                merge_map_by_platform = _merge_map_from_regexes(native_library_merge_map, linkable_nodes_by_platform)
                 merge_map = ctx.actions.write_json("merge.map", merge_map_by_platform, pretty = True, has_content_based_path = False)
                 native_library_merge_debug_outputs["merge_map_output"] = merge_map
             else:
@@ -571,14 +757,18 @@ def get_android_binary_native_library_info(
                     ctx = ctx,
                     cxx_toolchain = ctx.attrs._cxx_toolchain[platform][CxxToolchainInfo],
                     platform = platform if len(original_shared_libs_by_platform) > 1 else None,
-                    native_library_merge_linker_args_all = native_library_merge_linker_args_all,
+                    native_library_merge_linker_args_all = merge_linker_args_all_by_platform[platform],
                     glue_linkable = glue_linkables[platform] if glue_linkables else None,
                     default_shared_libs = original_shared_libs_by_platform[platform],
                     linkable_nodes = linkable_nodes_by_platform[platform],
                     merge_map = merge_map_by_platform[platform],
-                    merge_linker_args = native_library_merge_linker_args or {},
+                    merge_linker_args = merge_linker_args_for_platform(native_library_merge_linker_args or {}, platform),
                     apk_module_graph = get_module_from_target,
                     jni_onload_check_inputs = jni_onload_check_inputs,
+                    relink_only_with = (native_library_link_extras[platform].libraries if platform in native_library_link_extras else {})
+                    if uses_link_extras and not merges_native_libraries
+                    else None,
+                    excluded_targets = shared_libraries_to_exclude | apk_under_test_shared_libraries,
                 )
                 debug_info_by_platform[platform] = debug_info
                 merged_shared_libs_by_platform[platform] = merged_shared_libs
@@ -624,25 +814,49 @@ def get_android_binary_native_library_info(
                     outputs[jni_onload_check_report],
                 )
 
-            # Merged libraries are assembled from the full linkable graph, so unlike the
-            # non-merging path (which filters via get_default_shared_libs) they do not
-            # otherwise honor shared_libraries_to_exclude. Drop any merged library whose
-            # primary constituents are all provided by the apk-under-test: re-emitting it
-            # would ship a duplicate merged .so that loads alongside the apk-under-test's
-            # copy in the instrumentation process and re-runs its link_whole static
-            # initializers. shared_libraries_to_exclude is empty for non-instrumentation
-            # binaries, so this is a no-op there.
-            final_shared_libs_by_platform = {
-                platform: {
-                    soname: d.lib for soname, d in merged_shared_libs.items() if not _merged_lib_provided_by_apk_under_test(d, shared_libraries_to_exclude)
-                }
+            apk_under_test_shipped = artifacts[apk_under_test_shipped_merged_libs].read_json() if apk_under_test_shipped_merged_libs else {}
+            dropped_by_platform = {
+                platform: [
+                    soname
+                    for soname, d in merged_shared_libs.items()
+                    if _merged_lib_excluded(d, shared_libraries_to_exclude)
+                    or _merged_lib_provided_by_apk_under_test(soname, d, apk_under_test_shipped.get(platform, {}))
+                ]
                 for platform, merged_shared_libs in merged_shared_libs_by_platform.items()
             }
+            final_shared_libs_by_platform = {
+                platform: {soname: d.lib for soname, d in merged_shared_libs.items() if soname not in dropped_by_platform[platform]}
+                for platform, merged_shared_libs in merged_shared_libs_by_platform.items()
+            }
+
+            # The libraries that ship still link against a dropped library, and
+            # monogatorade's whole-app step linked it like any other.
+            excluded_shared_libs_by_platform = {
+                platform: {soname: d.lib for soname, d in merged_shared_libs.items() if soname in dropped_by_platform[platform]}
+                for platform, merged_shared_libs in merged_shared_libs_by_platform.items()
+            }
+
+            excluded_resources = (getattr(ctx.attrs, "packaging_options", None) or {}).get("excluded_resources", [])
+            ctx.actions.write_json(
+                outputs[shipped_merged_libs],
+                {
+                    platform: {
+                        soname: {
+                            "constituents": [str(constituent.raw_target()) for constituent in d.primary_constituents],
+                            "deps": d.lib.shlib_deps or [],
+                        }
+                        for soname, d in merged_shared_libs.items()
+                        if soname in final_shared_libs_by_platform[platform] and soname not in excluded_resources and is_root_module(d.apk_module)
+                    }
+                    for platform, merged_shared_libs in merged_shared_libs_by_platform.items()
+                },
+            )
         elif enable_relinker:
-            final_shared_libs_by_platform, native_library_merge_debug_outputs = _create_all_relinkable_links(
+            final_shared_libs_by_platform, excluded_shared_libs_by_platform, native_library_merge_debug_outputs = _create_all_relinkable_links(
                 ctx,
                 original_shared_libs_by_platform,
                 linkable_nodes_by_platform,
+                shared_libraries_to_exclude,
             )
             ctx.actions.symlinked_dir(outputs[native_merge_debug], native_library_merge_debug_outputs)
 
@@ -650,6 +864,7 @@ def get_android_binary_native_library_info(
             final_shared_libs_by_platform = original_shared_libs_by_platform
 
         relinked_libs_for_extra_outputs = {}
+        final_link_diagnostic_libs_by_platform = None
 
         # [native_build_commands][merge]: record every per-soname merge link here, once, before any
         # relink reassigns final_shared_libs_by_platform. This is the single capture point for merge
@@ -691,9 +906,35 @@ def get_android_binary_native_library_info(
                             )
                         )
 
+        shipped_lib_artifacts = {
+            "linker_argsfiles": linker_argsfiles,
+            "linker_commands": linker_commands,
+            "unstripped_native_libraries": unstripped_native_libraries,
+            "unstripped_native_libraries_files": unstripped_native_libraries_files,
+            "unstripped_native_libraries_json": unstripped_native_libraries_json,
+        }
+        shipped_lib_outputs = {name: outputs[artifact] for name, artifact in shipped_lib_artifacts.items()}
+
+        # Under defer_relink, the relinked libraries that ship, which the library subtargets show.
+        deferred_shipped_libs_by_platform = None
+
+        # Under defer_relink, what the APK packages in place of the unrelinked libraries, if anything:
+        # the APK is what Redex reads before the combine step swaps in the relinked libraries.
+        deferred_packaged_libs_by_platform = None
+
         if enable_relinker and not defer_relink:
             unrelinked_shared_libs_by_platform = final_shared_libs_by_platform
-            final_shared_libs_by_platform, middle_gatorade_outputs_by_platform = _relink_for_native_libs(ctx, final_shared_libs_by_platform, native_cmd_entries)
+            final_shared_libs_by_platform, middle_gatorade_outputs_by_platform = _relink_for_native_libs(
+                ctx,
+                final_shared_libs_by_platform,
+                native_cmd_entries,
+                outputs[relink_check_report] if relink_check_report else None,
+                monogatorade_products,
+                excluded_shared_libs_by_platform,
+                prebuilt_dir_symbols_by_platform,
+                monogatorade_step_commands,
+                monogatorade_plans = monogatorade_plans,
+            )
             middle_gatorade_relinked_libraries_by_platform = final_shared_libs_by_platform
             relinked_libs_for_extra_outputs = final_shared_libs_by_platform
             _link_library_subtargets(
@@ -714,38 +955,116 @@ def get_android_binary_native_library_info(
                 None,
                 stripped = False,
             )
+            # @oss-disable[end= ]: materialize_native_link_diagnostics(
+                # @oss-disable[end= ]: ctx,
+                # @oss-disable[end= ]: outputs,
+                # @oss-disable[end= ]: link_diagnostics,
+                # @oss-disable[end= ]: unrelinked_shared_libs_by_platform,
+                # @oss-disable[end= ]: unrelinked = True,
+            # @oss-disable[end= ]: )
 
         if defer_relink:
+            # Packaging honors strip_libraries; the combine must ship what packaging would have.
+            strip_libraries = getattr(ctx.attrs, "strip_libraries", True)
+
             # Run relinking as separate actions that can execute in parallel with other build steps.
             # The relinked libs are exposed as [relinked_libs] sub-target for the combine genrule.
             # A JSON manifest listing the <abi>/<soname> entries is produced alongside so that
             # the combine script knows exactly which libraries to replace without guessing.
-            relinked_libs_by_platform, middle_gatorade_outputs_by_platform = _relink_for_native_libs(ctx, final_shared_libs_by_platform, native_cmd_entries)
+            relinked_libs_by_platform, middle_gatorade_outputs_by_platform = _relink_for_native_libs(
+                ctx,
+                final_shared_libs_by_platform,
+                native_cmd_entries,
+                outputs[relink_check_report] if relink_check_report else None,
+                monogatorade_products,
+                excluded_shared_libs_by_platform,
+                prebuilt_dir_symbols_by_platform,
+                monogatorade_step_commands,
+                monogatorade_plans = monogatorade_plans,
+            )
+            # This branch deliberately leaves final_shared_libs_by_platform unrelinked for the
+            # [unrelinked] subtargets below. Final diagnostic reports must instead reuse the
+            # deferred relink actions' arguments, including their version scripts and extra flags.
+            final_link_diagnostic_libs_by_platform = relinked_libs_by_platform
             middle_gatorade_relinked_libraries_by_platform = relinked_libs_by_platform
             relinked_libs_for_extra_outputs = relinked_libs_by_platform
+
+            # Under monogatorade nothing else reads a merge link, so the APK packages stand-ins
+            # and only the [unrelinked] and [unrelinked_libs] subtargets link the merge links.
+            # @oss-disable[end= ]: if monogatorade_products != None:
+                # @oss-disable[end= ]: deferred_packaged_libs_by_platform = monogatorade_redex_stand_ins(
+                    # @oss-disable[end= ]: ctx,
+                    # @oss-disable[end= ]: final_shared_libs_by_platform,
+                    # @oss-disable[end= ]: monogatorade_products,
+                    # @oss-disable[end= ]: monogatorade_plans,
+                # @oss-disable[end= ]: )
 
             if False: # @oss-enable
             # @oss-disable[end= ]: if is_late_gatorade_enabled(ctx):
                 # Run Gatorade cross-library optimization + codegen + re-link on
-                # the deferred relinked libs. The callback writes the final
-                # Gatorade-processed libs to the relinked_libs_output artifacts.
-                def deferred_gatorade_output(ctx, gatorade_libs_by_platform, dyn_outputs):
+                # the deferred relinked libs. The callback finalizes the
+                # Gatorade-processed libs and writes them to the relinked_libs_output artifacts.
+                def deferred_gatorade_output(ctx, gatorade_libs_by_platform, dyn_outputs, codegen_entries):
+                    for platform, libs in gatorade_libs_by_platform.items():
+                        added = sorted([soname for soname in libs if soname not in relinked_libs_by_platform[platform]])
+                        removed = sorted([soname for soname in relinked_libs_by_platform[platform] if soname not in libs])
+                        if added or removed:
+                            fail(
+                                "Late Gatorade changed the {} library set (added {}, removed {}), but under defer_relink the APK already packages the libraries before Late Gatorade, and the combine step can only replace them".format(
+                                    platform, added, removed
+                                )
+                            )
+                    shipped_libs_by_platform = _finalize_shipped_libs(
+                        ctx,
+                        gatorade_libs_by_platform,
+                        native_cmd_entries = codegen_entries,
+                        **{name: dyn_outputs[artifact] for name, artifact in shipped_lib_artifacts.items()},
+                    )
                     _write_native_libs_dir_and_manifest(
-                        ctx, gatorade_libs_by_platform, dyn_outputs[relinked_libs_output], dyn_outputs[relinked_libs_manifest], stripped = True
+                        ctx, shipped_libs_by_platform, dyn_outputs[relinked_libs_output], dyn_outputs[relinked_libs_manifest], stripped = strip_libraries
+                    )
+                    _post_native_lib_graph_finalization_steps(
+                        ctx,
+                        shipped_libs_by_platform,
+                        all_prebuilt_native_library_dirs,
+                        get_module_from_target,
+                        name_prefix = "shipped/",
+                        **{key: dyn_outputs[artifact] for key, artifact in shipped_packaging_outputs.items()},
                     )
 
+                deferred_outputs = (
+                    [outputs[relinked_libs_output], outputs[relinked_libs_manifest]]
+                    + shipped_lib_outputs.values()
+                    + [outputs[artifact] for artifact in shipped_packaging_outputs.values()]
+                )
                 # @oss-disable[end= ]: gatorade_deferred_libs(
                     # @oss-disable[end= ]: ctx,
                     # @oss-disable[end= ]: relinked_libs_by_platform,
                     # @oss-disable[end= ]: deferred_gatorade_output,
-                    # @oss-disable[end= ]: [outputs[relinked_libs_output], outputs[relinked_libs_manifest]],
+                    # @oss-disable[end= ]: deferred_outputs,
                     # @oss-disable[end= ]: native_cmd_entries,
                     # @oss-disable[end= ]: outputs[native_build_commands_codegen],
                     # @oss-disable[end= ]: outputs[late_gatorade_products],
+                    # @oss-disable[end= ]: link_diagnostics,
+                    # @oss-disable[end= ]: native_link_diagnostic_reports(link_diagnostics, outputs = outputs),
                 # @oss-disable[end= ]: )
+                # As without defer_relink (see gatorade_libraries), the library subtargets show the
+                # relinked libraries: Late Gatorade can change the library boundaries they are keyed by.
+                deferred_shipped_libs_by_platform = relinked_libs_by_platform
             else:
+                deferred_shipped_libs_by_platform = _finalize_shipped_libs(
+                    ctx, relinked_libs_by_platform, native_cmd_entries = native_cmd_entries, **shipped_lib_outputs
+                )
                 _write_native_libs_dir_and_manifest(
-                    ctx, relinked_libs_by_platform, outputs[relinked_libs_output], outputs[relinked_libs_manifest], stripped = True
+                    ctx, deferred_shipped_libs_by_platform, outputs[relinked_libs_output], outputs[relinked_libs_manifest], stripped = strip_libraries
+                )
+                _post_native_lib_graph_finalization_steps(
+                    ctx,
+                    deferred_shipped_libs_by_platform,
+                    all_prebuilt_native_library_dirs,
+                    get_module_from_target,
+                    name_prefix = "shipped/",
+                    **{key: outputs[artifact] for key, artifact in shipped_packaging_outputs.items()},
                 )
 
             # Bind unrelinked subtarget outputs (same as final since we skipped inline relinking)
@@ -767,6 +1086,13 @@ def get_android_binary_native_library_info(
                 None,
                 stripped = False,
             )
+            # @oss-disable[end= ]: materialize_native_link_diagnostics(
+                # @oss-disable[end= ]: ctx,
+                # @oss-disable[end= ]: outputs,
+                # @oss-disable[end= ]: link_diagnostics,
+                # @oss-disable[end= ]: final_shared_libs_by_platform,
+                # @oss-disable[end= ]: unrelinked = True,
+            # @oss-disable[end= ]: )
 
         if middle_gatorade_products != None:
             _materialize_middle_gatorade_products(
@@ -776,7 +1102,7 @@ def get_android_binary_native_library_info(
                 middle_gatorade_relinked_libraries_by_platform,
             )
 
-        if ctx.attrs._android_toolchain[AndroidToolchainInfo].cross_module_native_deps_check and (has_native_merging or enable_relinker):
+        if ctx.attrs._android_toolchain[AndroidToolchainInfo].cross_module_native_deps_check and (merges_native_libraries or enable_relinker):
             # note: can only detect these if linkable_nodes_by_platform is created, ie. if using relinker or merging.
             # EMIT_NATIVE_BUILD_COMMANDS also builds it on apps that do neither; those apps never ran
             # this check, so it stays gated on merging/relinking.
@@ -806,8 +1132,6 @@ def get_android_binary_native_library_info(
         _write_relinker_extra_outputs_dir(ctx, relinked_libs_for_extra_outputs, outputs[relinker_extra_outputs])
 
         native_lib_dynamic_outputs = {
-            "linker_argsfiles": outputs[linker_argsfiles],
-            "linker_commands": outputs[linker_commands],
             "native_lib_assets_for_primary_apk": outputs[native_lib_assets_for_primary_apk],
             "native_libs": outputs[native_libs],
             "native_libs_always_in_primary_apk": outputs[native_libs_always_in_primary_apk],
@@ -816,10 +1140,9 @@ def get_android_binary_native_library_info(
             "non_root_module_metadata_assets": outputs[non_root_module_metadata_assets],
             "root_module_metadata_assets": outputs[root_module_metadata_assets],
             "stripped_native_linkable_assets_for_primary_apk": outputs[stripped_native_linkable_assets_for_primary_apk],
-            "unstripped_native_libraries": outputs[unstripped_native_libraries],
-            "unstripped_native_libraries_files": outputs[unstripped_native_libraries_files],
-            "unstripped_native_libraries_json": outputs[unstripped_native_libraries_json],
         }
+        if not defer_relink:
+            native_lib_dynamic_outputs.update(shipped_lib_outputs)
 
         if False: # @oss-enable
         # @oss-disable[end= ]: if is_late_gatorade_enabled(ctx) and not defer_relink:
@@ -836,12 +1159,14 @@ def get_android_binary_native_library_info(
                 # @oss-disable[end= ]: native_cmd_entries,
                 # @oss-disable[end= ]: outputs[native_build_commands_codegen],
                 # @oss-disable[end= ]: outputs[late_gatorade_products],
+                # @oss-disable[end= ]: link_diagnostics,
+                # @oss-disable[end= ]: native_link_diagnostic_reports(link_diagnostics, outputs = outputs),
             ]
             # @oss-disable[end= ]: subtarget_shared_libs_by_platform = gatorade_libraries(*args)
         else:
             subtarget_shared_libs_by_platform = _post_native_lib_graph_finalization_steps(
                 ctx,
-                final_shared_libs_by_platform,
+                deferred_packaged_libs_by_platform or final_shared_libs_by_platform,
                 all_prebuilt_native_library_dirs,
                 get_module_from_target,
                 native_cmd_entries = native_cmd_entries,
@@ -850,6 +1175,8 @@ def get_android_binary_native_library_info(
                 record_final_link = not has_native_merging and not enable_relinker,
                 **native_lib_dynamic_outputs,
             )
+        if deferred_shipped_libs_by_platform != None:
+            subtarget_shared_libs_by_platform = deferred_shipped_libs_by_platform
 
         # Subtargets can't be created or changed from within dynamic actions, so the individual
         # library subtargets can't reflect any changes to the set of libraries made by a dynamic
@@ -865,6 +1192,15 @@ def get_android_binary_native_library_info(
             split_groups,
             native_merge_debug,
         )
+        # @oss-disable[end= ]: if not is_late_gatorade_enabled(ctx):
+            # @oss-disable[end= ]: if final_link_diagnostic_libs_by_platform == None:
+                # @oss-disable[end= ]: final_link_diagnostic_libs_by_platform = subtarget_shared_libs_by_platform
+            # @oss-disable[end= ]: materialize_native_link_diagnostics(
+                # @oss-disable[end= ]: ctx,
+                # @oss-disable[end= ]: outputs,
+                # @oss-disable[end= ]: link_diagnostics,
+                # @oss-disable[end= ]: final_link_diagnostic_libs_by_platform,
+            # @oss-disable[end= ]: )
 
         # Write the "base" fragment: every native-build command known by the end of this lambda.
         # with_inputs = False embeds each argv/argsfile as text without materializing the produced
@@ -891,7 +1227,7 @@ def get_android_binary_native_library_info(
     # [native_build_commands] JSON and its per-kind filters. Both fragments were written with
     # with_inputs = False, so their entries are already-rendered plain JSON; read them back and
     # re-emit. This runs after the (possibly nested) writers of both fragments complete.
-    def _combine_native_build_commands(ctx: AnalysisContext, artifacts, outputs):
+    def combine_native_build_commands(ctx: AnalysisContext, artifacts, outputs):
         entries = artifacts[native_build_commands_base].read_json() + artifacts[native_build_commands_codegen].read_json()
         ctx.actions.write_json(outputs[native_build_commands], entries)
         for kind in NATIVE_BUILD_COMMAND_KINDS:
@@ -901,7 +1237,7 @@ def get_android_binary_native_library_info(
         dynamic = [native_build_commands_base, native_build_commands_codegen],
         inputs = [],
         outputs = [native_build_commands.as_output()] + [native_build_commands_by_kind[kind].as_output() for kind in NATIVE_BUILD_COMMAND_KINDS],
-        f = _combine_native_build_commands,
+        f = combine_native_build_commands,
     )
     combined_asset_libs = ctx.actions.declare_output("combined_asset_libs", dir = True, has_content_based_path = False)
     ctx.actions.run(
@@ -943,6 +1279,11 @@ def get_android_binary_native_library_info(
         # without building the whole apk.
         enhance_ctx.debug_output("jni_onload_check", jni_onload_check_report)
 
+    if relink_check_report:
+        # Readable on its own: which libraries' imports were checked, and any
+        # import whose provider's relink does not export it.
+        enhance_ctx.debug_output("relink_check", relink_check_report)
+
     enhance_ctx.debug_output("linker_argsfiles", linker_argsfiles)
     enhance_ctx.debug_output("linker_commands", linker_commands)
     # Materialize the argsfiles a consumer needs to expand an entry's `@argsfile` on disk:
@@ -952,8 +1293,8 @@ def get_android_binary_native_library_info(
     # mergemap has no argsfile; Gatorade argsfiles are recorded by path only (see
     # native_build_commands.bzl `argsfile` note), so those kinds get no extra outputs here.
     compile_argsfiles_outputs = list(compile_argsfiles.keys())
-    _kind_argsfile_outputs = {kind: [linker_argsfiles] for kind in ["merge", "link", "relink", "bolt"]}
-    _kind_argsfile_outputs["compile"] = compile_argsfiles_outputs
+    kind_argsfile_outputs = {kind: [linker_argsfiles] for kind in ["merge", "link", "relink", "bolt"]}
+    kind_argsfile_outputs["compile"] = compile_argsfiles_outputs
     enhance_ctx.debug_output(
         "native_build_commands",
         native_build_commands,
@@ -962,7 +1303,7 @@ def get_android_binary_native_library_info(
             kind: [
                 DefaultInfo(
                     default_outputs = [native_build_commands_by_kind[kind]],
-                    other_outputs = _kind_argsfile_outputs.get(kind, []),
+                    other_outputs = kind_argsfile_outputs.get(kind, []),
                 )
             ]
             for kind in NATIVE_BUILD_COMMAND_KINDS
@@ -971,8 +1312,8 @@ def get_android_binary_native_library_info(
     # TARGET[<phase>] Gatorade-phase product sub-targets: building one runs that phase and outputs
     # the artifacts its gatorade invocation(s) produce (a symlinked_dir, like [native_libs]). Early's
     # products were collected at analysis scope; middle/late were bound inside the dynamic lambda.
-    # middle_gatorade_products is only declared when the middle phase runs, so otherwise the
-    # sub-target resolves to an empty dir.
+    # middle_gatorade_products is only declared when the middle phase or monogatorade runs, so
+    # otherwise the sub-target resolves to an empty dir.
     early_gatorade_products = ctx.actions.symlinked_dir("early_gatorade_products", early_gatorade_product_mapping, has_content_based_path = False)
     gatorade_phase_products = {
         "early_gatorade": early_gatorade_products,
@@ -989,9 +1330,17 @@ def get_android_binary_native_library_info(
     enhance_ctx.debug_output("unstripped_native_libraries_json", unstripped_native_libraries_json, other_outputs = [unstripped_native_libraries_files])
     enhance_ctx.debug_output("unstripped_native_libraries_files", unstripped_native_libraries_files)
     if relinked_libs_output:
-        enhance_ctx.debug_output("relinked_libs", relinked_libs_output)
+        # The combine genrule reads this through `$(location)`, which also
+        # builds other_outputs, so a failing relink check fails it.
+        enhance_ctx.debug_output(
+            "relinked_libs",
+            relinked_libs_output,
+            other_outputs = [relink_check_report] if relink_check_report else [],
+        )
     if relinked_libs_manifest:
         enhance_ctx.debug_output("relinked_libs_manifest", relinked_libs_manifest)
+    else:
+        _register_empty_relinked_libs(enhance_ctx)
     if unrelinked_libs_output:
         enhance_ctx.debug_output("unrelinked_libs", unrelinked_libs_output)
     enhance_ctx.debug_output("relinker_extra_outputs", relinker_extra_outputs)
@@ -1007,26 +1356,66 @@ def get_android_binary_native_library_info(
     )
 
     native_libs_for_primary_apk, exopackage_info = _get_exopackage_info(ctx, native_libs_always_in_primary_apk, native_libs, native_libs_metadata)
+    shipped = None
+    if shipped_packaging_outputs:
+        # defer_relink rules out exopackage, so these mirror the non-exopackage inputs below.
+        outs = shipped_packaging_outputs
+        shipped = AndroidBinaryNativeLibsInfo(
+            prebuilt_native_library_dirs = all_prebuilt_native_library_dirs,
+            shared_libraries = included_shared_lib_targets,
+            shipped_merged_libs = shipped_merged_libs,
+            native_libs_for_primary_apk = [outs["native_libs"], outs["native_libs_always_in_primary_apk"]],
+            exopackage_info = None,
+            root_module_native_lib_assets = [
+                outs["native_lib_assets_for_primary_apk"],
+                outs["stripped_native_linkable_assets_for_primary_apk"],
+                outs["root_module_metadata_assets"],
+            ],
+            non_root_module_native_lib_assets = [outs["non_root_module_metadata_assets"], outs["non_root_module_lib_assets"]],
+            generated_java_code = generated_java_code,
+            unstripped_shared_libraries = unstripped_native_libraries_files,
+            # The package of the relinked libraries carries the relink check.
+            validation_outputs = [report for report in [jni_onload_check_report, relink_check_report] if report],
+        )
     return AndroidBinaryNativeLibsInfo(
         prebuilt_native_library_dirs = all_prebuilt_native_library_dirs,
         shared_libraries = included_shared_lib_targets,
+        shipped_merged_libs = shipped_merged_libs,
         native_libs_for_primary_apk = native_libs_for_primary_apk,
         exopackage_info = exopackage_info,
         root_module_native_lib_assets = [native_lib_assets_for_primary_apk, stripped_native_linkable_assets_for_primary_apk, root_module_metadata_assets],
         non_root_module_native_lib_assets = [non_root_module_metadata_assets, non_root_module_lib_assets],
         generated_java_code = generated_java_code,
         unstripped_shared_libraries = unstripped_native_libraries_files,
-        validation_outputs = [jni_onload_check_report] if jni_onload_check_report else [],
+        # Packaging adds validation_outputs as hidden inputs. A deferred relink's
+        # check must not become one, or the package Redex starts from would wait
+        # for every relink; [relinked_libs] carries it to the combine step.
+        validation_outputs = [report for report in [jni_onload_check_report, None if defer_relink else relink_check_report] if report],
+        shipped = shipped,
     )
+
+# The packaging inputs _post_native_lib_graph_finalization_steps writes, by keyword.
+_PACKAGING_INPUTS = [
+    "native_libs",
+    "native_libs_metadata",
+    "native_libs_always_in_primary_apk",
+    "native_lib_assets_for_primary_apk",
+    "stripped_native_linkable_assets_for_primary_apk",
+    "root_module_metadata_assets",
+    "non_root_module_metadata_assets",
+    "non_root_module_lib_assets",
+]
 
 _NativeLibSubtargetArtifacts = record(
     default = Artifact,
     unrelinked = Artifact | None,
     linker_command = Artifact | None,
     linker_argsfile = Artifact | None,
-    # Pre-inline module IR (.ll) emitted by the relink when the `preinline-ir`
-    # extra relinker output is enabled; a comment-only `.ll` otherwise. Surfaced
-    # as the `[preinline_ir]` sub-target so tooling (evt) can fetch it.
+    # Pre-inline module IR (.ll) of the relink: written by the relink itself
+    # when the `preinline-ir` extra relinker output is enabled, else by a
+    # second link of the same inputs that runs only when requested. A
+    # comment-only `.ll` for a library that does not ship as relinked.
+    # Surfaced as the `[preinline_ir]` sub-target so tooling (evt) can fetch it.
     preinline_ir = Artifact | None,
 )
 
@@ -1066,16 +1455,13 @@ def _write_native_libs_dir_and_manifest(ctx, libs_by_platform, out_dir, out_mani
     if out_manifest != None:
         ctx.actions.write_json(out_manifest, sorted(lib_files.keys()))
 
+# The outputs that describe the libraries the app ships. Under defer_relink those are the relinked
+# libraries, which are finalized apart from the unrelinked ones packaged for Redex.
 def _post_native_lib_graph_finalization_steps(
     ctx: AnalysisContext,
     final_shared_libs_by_platform: dict[str, dict[str, SharedLibrary]],
     all_prebuilt_native_library_dirs: list[PrebuiltNativeLibraryDir],
     get_module_from_target: typing.Callable,
-    linker_argsfiles: Artifact,
-    linker_commands: Artifact,
-    unstripped_native_libraries: Artifact,
-    unstripped_native_libraries_json: Artifact,
-    unstripped_native_libraries_files: Artifact,
     native_libs: Artifact,
     native_libs_metadata: Artifact,
     native_libs_always_in_primary_apk: Artifact,
@@ -1088,6 +1474,65 @@ def _post_native_lib_graph_finalization_steps(
     # True only on apps that neither merge nor relink: then the libs finalized here ARE the plain
     # per-library links, recorded kind=link. When merging/relinking, those commands are captured at
     # their own sites (kind=merge / kind=relink) and this must stay False to avoid double-recording.
+    record_final_link: bool = False,
+    # Prefixes the outputs and actions declared here (see _get_native_libs_and_assets).
+    name_prefix: str = "",
+    # _finalize_shipped_libs's outputs, when the libraries packaged here are the ones that ship.
+    **shipped_lib_outputs,
+) -> dict[str, dict[str, SharedLibrary]]:
+    if shipped_lib_outputs:
+        final_shared_libs_by_platform = _finalize_shipped_libs(
+            ctx, final_shared_libs_by_platform, native_cmd_entries = native_cmd_entries, record_final_link = record_final_link, **shipped_lib_outputs
+        )
+
+    dynamic_info = _get_native_libs_and_assets(
+        ctx,
+        get_module_from_target,
+        all_prebuilt_native_library_dirs,
+        final_shared_libs_by_platform,
+        name_prefix,
+    )
+
+    # Since we are using a dynamic action, we need to declare the outputs in advance.
+    # Rather than passing the created outputs into `_get_native_libs_and_assets`, we
+    # just symlink to the outputs that function produces.
+    ctx.actions.symlink_file(native_libs, dynamic_info.native_libs)
+    ctx.actions.symlink_file(native_libs_metadata, dynamic_info.native_libs_metadata)
+    ctx.actions.symlink_file(native_libs_always_in_primary_apk, dynamic_info.native_libs_always_in_primary_apk)
+    ctx.actions.symlink_file(
+        native_lib_assets_for_primary_apk,
+        dynamic_info.native_lib_assets_for_primary_apk
+        if dynamic_info.native_lib_assets_for_primary_apk
+        else ctx.actions.symlinked_dir(name_prefix + "empty_native_lib_assets", {}, has_content_based_path = False),
+    )
+    ctx.actions.symlink_file(
+        stripped_native_linkable_assets_for_primary_apk,
+        dynamic_info.stripped_native_linkable_assets_for_primary_apk
+        if dynamic_info.stripped_native_linkable_assets_for_primary_apk
+        else ctx.actions.symlinked_dir(name_prefix + "empty_stripped_native_linkable_assets", {}, has_content_based_path = False),
+    )
+    ctx.actions.symlink_file(root_module_metadata_assets, dynamic_info.root_module_metadata_assets)
+    ctx.actions.symlink_file(non_root_module_metadata_assets, dynamic_info.non_root_module_metadata_assets)
+    ctx.actions.symlink_file(
+        non_root_module_lib_assets,
+        dynamic_info.non_root_module_lib_assets
+        if dynamic_info.non_root_module_lib_assets
+        else ctx.actions.symlinked_dir(name_prefix + "empty_non_root_module_lib_assets", {}, has_content_based_path = False),
+    )
+
+    return final_shared_libs_by_platform
+
+# BOLTs the libraries the app ships and writes the outputs that describe them. Returns the
+# libraries to ship.
+def _finalize_shipped_libs(
+    ctx: AnalysisContext,
+    final_shared_libs_by_platform: dict[str, dict[str, SharedLibrary]],
+    linker_argsfiles: Artifact,
+    linker_commands: Artifact,
+    unstripped_native_libraries: Artifact,
+    unstripped_native_libraries_json: Artifact,
+    unstripped_native_libraries_files: Artifact,
+    native_cmd_entries = None,
     record_final_link: bool = False,
 ) -> dict[str, dict[str, SharedLibrary]]:
     bolt_args = getattr(ctx.attrs, "native_library_bolt_args", None)
@@ -1124,40 +1569,6 @@ def _post_native_lib_graph_finalization_steps(
     ctx.actions.write(unstripped_native_libraries, unstripped_libs.keys())
     ctx.actions.write_json(unstripped_native_libraries_json, unstripped_libs)
     ctx.actions.symlinked_dir(unstripped_native_libraries_files, {"{}/{}".format(platform, lib.basename): lib for lib, platform in unstripped_libs.items()})
-
-    dynamic_info = _get_native_libs_and_assets(
-        ctx,
-        get_module_from_target,
-        all_prebuilt_native_library_dirs,
-        final_shared_libs_by_platform,
-    )
-
-    # Since we are using a dynamic action, we need to declare the outputs in advance.
-    # Rather than passing the created outputs into `_get_native_libs_and_assets`, we
-    # just symlink to the outputs that function produces.
-    ctx.actions.symlink_file(native_libs, dynamic_info.native_libs)
-    ctx.actions.symlink_file(native_libs_metadata, dynamic_info.native_libs_metadata)
-    ctx.actions.symlink_file(native_libs_always_in_primary_apk, dynamic_info.native_libs_always_in_primary_apk)
-    ctx.actions.symlink_file(
-        native_lib_assets_for_primary_apk,
-        dynamic_info.native_lib_assets_for_primary_apk
-        if dynamic_info.native_lib_assets_for_primary_apk
-        else ctx.actions.symlinked_dir("empty_native_lib_assets", {}, has_content_based_path = False),
-    )
-    ctx.actions.symlink_file(
-        stripped_native_linkable_assets_for_primary_apk,
-        dynamic_info.stripped_native_linkable_assets_for_primary_apk
-        if dynamic_info.stripped_native_linkable_assets_for_primary_apk
-        else ctx.actions.symlinked_dir("empty_stripped_native_linkable_assets", {}, has_content_based_path = False),
-    )
-    ctx.actions.symlink_file(root_module_metadata_assets, dynamic_info.root_module_metadata_assets)
-    ctx.actions.symlink_file(non_root_module_metadata_assets, dynamic_info.non_root_module_metadata_assets)
-    ctx.actions.symlink_file(
-        non_root_module_lib_assets,
-        dynamic_info.non_root_module_lib_assets
-        if dynamic_info.non_root_module_lib_assets
-        else ctx.actions.symlinked_dir("empty_non_root_module_lib_assets", {}, has_content_based_path = False),
-    )
 
     return final_shared_libs_by_platform
 
@@ -1303,7 +1714,7 @@ def _link_library_subtargets(
                         # placeholder that is not IR at all.
                         ctx.actions.write(
                             outputs[lib_outputs.preinline_ir],
-                            "; no pre-inline IR for {}: the `preinline_ir` relinker output was not enabled for this library (constraint off, or soname absent from `gator.preinline_ir_sonames`)".format(
+                            "; no pre-inline IR for {}: the library that ships is not the output of a relink, or the `preinline_ir` modifier is on and `gator.preinline_ir_sonames` does not name it".format(
                                 soname
                             ),
                         )
@@ -1380,6 +1791,9 @@ def _get_native_libs_and_assets(
     get_module_from_target: typing.Callable,
     all_prebuilt_native_library_dirs: list[PrebuiltNativeLibraryDir],
     platform_to_native_linkables: dict[str, dict[str, SharedLibrary]],
+    # Prefixes every output and action identifier, so one analysis can package two sets of
+    # libraries (defer_relink packages the unrelinked libraries and the relinked ones).
+    name_prefix: str = "",
 ) -> _NativeLibsAndAssetsInfo:
     is_packaging_native_libs_as_assets_supported = getattr(ctx.attrs, "package_asset_libraries", False)
     is_voltron_packaging_native_libs_as_assets_supported = getattr(ctx.attrs, "package_voltron_asset_libraries", False)
@@ -1416,18 +1830,18 @@ def _get_native_libs_and_assets(
     native_libs = _filter_prebuilt_native_library_dir(
         ctx,
         prebuilt_native_library_dirs,
-        "native_libs",
+        name_prefix + "native_libs",
     )
     native_libs_always_in_primary_apk = _filter_prebuilt_native_library_dir(
         ctx,
         prebuilt_native_library_dirs_always_in_primary_apk,
-        "native_libs_always_in_primary_apk",
+        name_prefix + "native_libs_always_in_primary_apk",
     )
     native_lib_assets_for_primary_apk = (
         _filter_prebuilt_native_library_dir(
             ctx,
             prebuilt_native_library_dir_assets_for_primary_apk,
-            "native_lib_assets_for_primary_apk",
+            name_prefix + "native_lib_assets_for_primary_apk",
             package_as_assets = True,
             module = ROOT_MODULE,
         )
@@ -1440,7 +1854,7 @@ def _get_native_libs_and_assets(
             _filter_prebuilt_native_library_dir(
                 ctx,
                 native_lib_dir,
-                "native_lib_assets_for_module_{}".format(module),
+                name_prefix + "native_lib_assets_for_module_{}".format(module),
                 package_as_assets = True,
                 module = module,
             )
@@ -1450,7 +1864,7 @@ def _get_native_libs_and_assets(
             _filter_prebuilt_native_library_dir(
                 ctx,
                 native_lib_dir,
-                "native_lib_libs_for_module_{}".format(module),
+                name_prefix + "native_lib_libs_for_module_{}".format(module),
                 package_as_assets = False,
                 module = module,
             )
@@ -1462,6 +1876,7 @@ def _get_native_libs_and_assets(
         get_module_from_target,
         is_packaging_native_libs_as_assets_supported,
         is_voltron_packaging_native_libs_as_assets_supported,
+        name_prefix,
     )
     for module, native_linkable_assets in stripped_linkables.linkable_module_assets_map.items():
         native_lib_module_assets_map.setdefault(module, []).append(native_linkable_assets)
@@ -1472,18 +1887,18 @@ def _get_native_libs_and_assets(
     assets_for_primary_apk = filter(None, [native_lib_assets_for_primary_apk, stripped_linkables.linkable_assets_for_primary_apk])
     stripped_linkable_assets_for_primary_apk = stripped_linkables.linkable_assets_for_primary_apk
     if assets_for_primary_apk:
-        metadata_file = _get_native_libs_as_assets_metadata(ctx, assets_for_primary_apk, ROOT_MODULE)
+        metadata_file = _get_native_libs_as_assets_metadata(ctx, assets_for_primary_apk, ROOT_MODULE, name_prefix)
         root_module_metadata_srcs[paths.join(_get_native_libs_as_assets_dir(ROOT_MODULE), "metadata.txt")] = metadata_file
 
     for module, native_lib_assets in native_lib_module_assets_map.items():
-        metadata_file = _get_native_libs_as_assets_metadata(ctx, native_lib_assets, module)
+        metadata_file = _get_native_libs_as_assets_metadata(ctx, native_lib_assets, module, name_prefix)
         libs_metadata_path = paths.join("assets", "libs.txt")
         non_root_module_metadata_srcs[paths.join(_get_native_libs_as_assets_dir(module), libs_metadata_path)] = metadata_file
         non_root_module_libs_srcs.extend(native_lib_assets)
 
     non_root_module_libs = None
     if non_root_module_libs_srcs:
-        non_root_module_libs = ctx.actions.declare_output("non_root_module_libs", has_content_based_path = False)
+        non_root_module_libs = ctx.actions.declare_output(name_prefix + "non_root_module_libs", has_content_based_path = False)
         ctx.actions.run(
             cmd_args(
                 [
@@ -1495,11 +1910,12 @@ def _get_native_libs_and_assets(
                 + non_root_module_libs_srcs
             ),
             category = "combine_non_root_module_native_libs",
+            identifier = name_prefix + "non_root_module_libs",
             allow_cache_upload = True,
         )
 
-    combined_native_libs = ctx.actions.declare_output("combined_native_libs", dir = True, has_content_based_path = False)
-    native_libs_metadata = ctx.actions.declare_output("native_libs_metadata.txt", has_content_based_path = False)
+    combined_native_libs = ctx.actions.declare_output(name_prefix + "combined_native_libs", dir = True, has_content_based_path = False)
+    native_libs_metadata = ctx.actions.declare_output(name_prefix + "native_libs_metadata.txt", has_content_based_path = False)
     native_library_pick_first = getattr(ctx.attrs, "native_library_pick_first", [])
     native_library_pick_first_arg = ["--pick-first"] + native_library_pick_first if native_library_pick_first else []
     ctx.actions.run(
@@ -1517,11 +1933,12 @@ def _get_native_libs_and_assets(
             + native_library_pick_first_arg
         ),
         category = "combine_native_libs",
+        identifier = name_prefix + "native_libs",
         allow_cache_upload = True,
     )
 
     combined_native_libs_always_in_primary_apk = ctx.actions.declare_output(
-        "combined_native_libs_always_in_primary_apk", dir = True, has_content_based_path = False
+        name_prefix + "combined_native_libs_always_in_primary_apk", dir = True, has_content_based_path = False
     )
     ctx.actions.run(
         cmd_args([
@@ -1533,6 +1950,7 @@ def _get_native_libs_and_assets(
             stripped_linkables.linkables_always_in_primary_apk,
         ]),
         category = "combine_native_libs_always_in_primary_apk",
+        identifier = name_prefix + "native_libs_always_in_primary_apk",
         allow_cache_upload = True,
     )
 
@@ -1542,9 +1960,11 @@ def _get_native_libs_and_assets(
         native_libs_always_in_primary_apk = combined_native_libs_always_in_primary_apk,
         native_lib_assets_for_primary_apk = native_lib_assets_for_primary_apk,
         stripped_native_linkable_assets_for_primary_apk = stripped_linkable_assets_for_primary_apk,
-        root_module_metadata_assets = ctx.actions.symlinked_dir("root_module_metadata_assets", root_module_metadata_srcs, has_content_based_path = False),
+        root_module_metadata_assets = ctx.actions.symlinked_dir(
+            name_prefix + "root_module_metadata_assets", root_module_metadata_srcs, has_content_based_path = False
+        ),
         non_root_module_metadata_assets = ctx.actions.symlinked_dir(
-            "non_root_module_metadata_assets", non_root_module_metadata_srcs, has_content_based_path = False
+            name_prefix + "non_root_module_metadata_assets", non_root_module_metadata_srcs, has_content_based_path = False
         ),
         non_root_module_lib_assets = non_root_module_libs,
     )
@@ -1585,6 +2005,7 @@ def _get_native_linkables(
     get_module_from_target: typing.Callable,
     package_native_libs_as_assets_enabled: bool,
     package_voltron_native_libs_as_assets_enabled: bool,
+    name_prefix: str = "",
 ) -> _StrippedNativeLinkables:
     stripped_native_linkables_srcs = {}
     stripped_native_linkables_always_in_primary_apk_srcs = {}
@@ -1629,18 +2050,18 @@ def _get_native_linkables(
                 stripped_native_linkable_module_assets_srcs.setdefault(module, {})[so_name_path] = lib
 
     stripped_native_linkables = ctx.actions.symlinked_dir(
-        "stripped_native_linkables",
+        name_prefix + "stripped_native_linkables",
         stripped_native_linkables_srcs,
         has_content_based_path = False,
     )
     stripped_native_linkables_always_in_primary_apk = ctx.actions.symlinked_dir(
-        "stripped_native_linkables_always_in_primary_apk",
+        name_prefix + "stripped_native_linkables_always_in_primary_apk",
         stripped_native_linkables_always_in_primary_apk_srcs,
         has_content_based_path = False,
     )
     stripped_native_linkable_assets_for_primary_apk = (
         ctx.actions.symlinked_dir(
-            "stripped_native_linkables_assets_for_primary_apk",
+            name_prefix + "stripped_native_linkables_assets_for_primary_apk",
             stripped_native_linkable_assets_for_primary_apk_srcs,
             has_content_based_path = False,
         )
@@ -1650,7 +2071,7 @@ def _get_native_linkables(
     stripped_native_linkable_module_assets_map = {}
     for module, srcs in stripped_native_linkable_module_assets_srcs.items():
         stripped_native_linkable_module_assets_map[module] = ctx.actions.symlinked_dir(
-            "stripped_native_linkable_assets_for_module_{}".format(module),
+            name_prefix + "stripped_native_linkable_assets_for_module_{}".format(module),
             srcs,
             has_content_based_path = False,
         )
@@ -1662,13 +2083,13 @@ def _get_native_linkables(
         linkable_module_assets_map = stripped_native_linkable_module_assets_map,
     )
 
-def _get_native_libs_as_assets_metadata(ctx: AnalysisContext, native_lib_assets: list[Artifact], module: str) -> Artifact:
+def _get_native_libs_as_assets_metadata(ctx: AnalysisContext, native_lib_assets: list[Artifact], module: str, name_prefix: str = "") -> Artifact:
     native_lib_assets_file = argfile(
         actions = ctx.actions,
-        name = "{}/native_lib_assets".format(module),
+        name = "{}{}/native_lib_assets".format(name_prefix, module),
         args = [cmd_args([native_lib_asset, _get_native_libs_as_assets_dir(module)], delimiter = "/") for native_lib_asset in native_lib_assets],
     )
-    metadata_output = ctx.actions.declare_output("{}/native_libs_as_assets_metadata.txt".format(module), has_content_based_path = False)
+    metadata_output = ctx.actions.declare_output("{}{}/native_libs_as_assets_metadata.txt".format(name_prefix, module), has_content_based_path = False)
     metadata_cmd = cmd_args([
         ctx.attrs._android_toolchain[AndroidToolchainInfo].native_libs_as_assets_metadata[RunInfo],
         "--native-library-dirs",
@@ -1676,7 +2097,7 @@ def _get_native_libs_as_assets_metadata(ctx: AnalysisContext, native_lib_assets:
         "--metadata-output",
         metadata_output.as_output(),
     ])
-    ctx.actions.run(metadata_cmd, category = "get_native_libs_as_assets_metadata", identifier = module, allow_cache_upload = True)
+    ctx.actions.run(metadata_cmd, category = "get_native_libs_as_assets_metadata", identifier = name_prefix + module, allow_cache_upload = True)
     return metadata_output
 
 def _get_native_libs_as_assets_dir(module: str) -> str:
@@ -1975,9 +2396,8 @@ def _run_jni_onload_check(
             output.as_output(),
         ),
         category = "jni_onload_check",
-        # Reads every object that goes into every merged library; running it
-        # remotely avoids shipping them back for a local scan.
-        prefer_remote = True,
+        # No execution preference, like the merged-library links: when a link
+        # runs locally, these objects are already on disk.
     )
 
 def _link_info_object_artifacts(link_info: LinkInfo) -> list[Artifact]:
@@ -1998,6 +2418,35 @@ def _link_info_object_artifacts(link_info: LinkInfo) -> list[Artifact]:
             artifacts.extend(linkable.objects or [])
     return artifacts
 
+def _linkable_nodes_by_platform(ctx: AnalysisContext, deps_by_platform: dict[str, list[Dependency]]) -> dict[str, dict[Label, LinkableNode]]:
+    nodes_by_platform = {}
+    for platform, deps in deps_by_platform.items():
+        if platform == CPU_FILTER_FOR_PRIMARY_PLATFORM and platform not in ctx.attrs.cpu_filters and len(ctx.attrs.cpu_filters) != 0:
+            continue
+        nodes_by_platform[platform] = get_linkable_graph_node_map_func(create_linkable_graph(ctx, deps = deps))()
+    return nodes_by_platform
+
+def _merge_map_from_regexes(native_library_merge_map: dict, linkable_nodes_by_platform: dict[str, dict[Label, LinkableNode]]) -> dict[str, dict[str, str]]:
+    # Each target whose raw label one of a library's patterns matches merges
+    # into that library, the first library in the map winning.
+    merge_map_by_platform = {}
+    merge_lib_to_fancy_regexes = {merge_lib: [regex(pattern, fancy = True) for pattern in patterns] for merge_lib, patterns in native_library_merge_map.items()}
+    for platform, linkable_nodes in linkable_nodes_by_platform.items():
+        merge_map = merge_map_by_platform.setdefault(platform, {})
+        for target, _node in linkable_nodes.items():
+            raw_target = str(target.raw_target())
+            merge_result = None
+            for merge_lib, fancy_regexes in merge_lib_to_fancy_regexes.items():
+                for fancy_regex in fancy_regexes:
+                    if fancy_regex.match(raw_target):
+                        merge_result = merge_lib
+                        break
+                if merge_result:
+                    break
+            if merge_result:
+                merge_map[str(target)] = merge_result
+    return merge_map_by_platform
+
 def _get_merged_linkables_for_platform(
     ctx: AnalysisContext,
     cxx_toolchain: CxxToolchainInfo,
@@ -2010,6 +2459,8 @@ def _get_merged_linkables_for_platform(
     merge_linker_args: dict[str, typing.Any],
     apk_module_graph: typing.Callable,
     jni_onload_check_inputs: list | None = None,
+    relink_only_with: dict[Label, None] | None = None,
+    excluded_targets: set[TargetLabel] = set(),
 ) -> (dict[str, MergedSharedLibrary], MergedLinkablesDebugInfo):
     """
     This takes the merge mapping and constructs the resulting merged shared libraries.
@@ -2051,6 +2502,11 @@ def _get_merged_linkables_for_platform(
     1. all primary constituents are public nodes, non primary ones are only public if they are transitively exported_deps
     of a primary constituent. A public node is linked via "link whole".
     2. linker_flags of primary constituents are included in the link, for non primary they are not
+
+    With `relink_only_with`, the result has the shared libraries an unmerged link has: a target that is not actually
+    merged keeps its own shared library unless it, or a target it depends on, is in `relink_only_with`, and a target
+    without one is linked statically into the libraries that are relinked. A target in `excluded_targets` has no
+    default shared library but stays a shared library, which the caller leaves out of the package.
     """
     debug_info = MergedLinkablesDebugInfo(
         unmerged_statics = [],
@@ -2137,9 +2593,18 @@ def _get_merged_linkables_for_platform(
 
     # Now we will traverse from the leaves up the graph (the link groups graph). As we traverse, we will produce
     # a link group linkablenode for each group.
+    relinked = {}
     for group in post_order_traversal(link_groups_graph, edge_explainer = edge_explainer):
         group_data = link_groups[group]
         is_actually_merged = len(group_data.constituents) > 1
+        if relink_only_with != None:
+            relinked[group] = False
+            for target in group_data.constituents:
+                if target in relink_only_with:
+                    relinked[group] = True
+            for dep in link_groups_graph.get(group, []):
+                if relinked[dep]:
+                    relinked[group] = True
 
         non_asset_constituents = [target for target in group_data.constituents if not linkable_nodes[target].can_be_asset]
         can_be_asset = len(non_asset_constituents) == 0
@@ -2183,6 +2648,40 @@ def _get_merged_linkables_for_platform(
                     apk_module = group_data.apk_module,
                     solib_constituents = [],
                     solib_constituent_targets = [],
+                    is_actually_merged = False,
+                    primary_constituents = [target],
+                )
+                continue
+
+            original_shared_lib = default_shared_libs.get(node_data.default_soname)
+            if relink_only_with != None and not original_shared_lib and target.raw_target() not in excluded_targets:
+                # Without merging, the target is not a shared library of its own either.
+                debug_info.unmerged_statics.append(target)
+                link_group_linkable_nodes[group] = LinkGroupLinkableNode(
+                    link = node_data.link_infos[archive_output_style].default,
+                    deps = dedupe_by_value([target_to_link_group[t] for t in node_data.deps]),
+                    exported_deps = dedupe_by_value([target_to_link_group[t] for t in node_data.exported_deps]),
+                    shared_lib = None,
+                    exported_linker_flags = (node_data.linker_flags.exported_flags, node_data.linker_flags.exported_post_flags),
+                )
+                continue
+            if relink_only_with != None and original_shared_lib and not relinked[group]:
+                included_default_solibs[node_data.default_soname] = True
+                link_group_linkable_nodes[group] = LinkGroupLinkableNode(
+                    link = node_data.link_infos[shlib_output_style].default,
+                    deps = dedupe_by_value([target_to_link_group[t] for t in node_data.deps]),
+                    exported_deps = dedupe_by_value([target_to_link_group[t] for t in node_data.exported_deps]),
+                    shared_lib = original_shared_lib,
+                    # exported linker flags for shared libs are in their linkinfo itself and are not exported from dependents
+                    exported_linker_flags = None,
+                )
+                in_mergemap = node_data.include_in_android_mergemap
+                group_shared_libs[node_data.default_soname] = MergedSharedLibrary(
+                    soname = node_data.default_soname,
+                    lib = original_shared_lib,
+                    apk_module = group_data.apk_module,
+                    solib_constituents = [node_data.default_soname] if in_mergemap else [],
+                    solib_constituent_targets = [target] if in_mergemap else [],
                     is_actually_merged = False,
                     primary_constituents = [target],
                 )
@@ -2268,12 +2767,22 @@ def _get_merged_linkables_for_platform(
         link_args = [link_args]
         if native_library_merge_linker_args_all:
             link_args += [LinkArgs(flags = native_library_merge_linker_args_all)]
-        if soname in merge_linker_args:
+        if is_actually_merged and _SYNTHESIZED_LIBRARY_LINKER_ARGS in merge_linker_args:
+            link_args += [LinkArgs(flags = merge_linker_args[_SYNTHESIZED_LIBRARY_LINKER_ARGS])]
+        elif soname in merge_linker_args:
             link_args += [LinkArgs(flags = merge_linker_args[soname])]
+
+        supports_shlib_interfaces = is_actually_merged or linkable_nodes[group_data.constituents[0]].supports_shlib_interfaces
+        use_shlib_interface = supports_shlib_interfaces and cxx_toolchain.linker_info.shlib_interfaces == ShlibInterfacesMode("stub_from_library")
+        # An interface leaves out the library's undefined symbols, which moves
+        # where a link against it puts those names in its own symbol tables.
+        # Gatorade's links take the stripped library instead (below), unless
+        # gatorade_allows_shlib_interfaces opts the build in.
+        # @oss-disable[end= ]: use_shlib_interface = use_shlib_interface and gatorade_allows_shlib_interfaces(ctx)
 
         # Emit the Middle Gatorade container from the merge link; {} when off.
         # @oss-disable[end= ]: mg_args = middle_gatorade_merge_args(ctx, output_path, cxx_toolchain)
-        shared_lib = create_shared_lib(
+        shared_lib_result = _create_shared_lib(
             ctx,
             output_path = output_path,
             soname = soname,
@@ -2282,8 +2791,20 @@ def _get_merged_linkables_for_platform(
             shared_lib_deps = [link_group_linkable_nodes[label].shared_lib.soname.ensure_str() for label in shlib_deps],
             label = group_data.constituents[0],
             can_be_asset = can_be_asset,
+            produce_shared_library_interface = use_shlib_interface,
             # @oss-disable[end= ]: **mg_args,
         )
+        shared_lib = shared_lib_result.shared_library
+
+        # A link reads a shared library's dynamic symbols, versions, SONAME and
+        # DT_NEEDED, which the stripped library keeps whole, at a fraction of
+        # the size. Monogatorade's whole-app step finds each dependency of a
+        # merge link by its full output.
+        dependency_lib = shared_lib_result.shared_library_interface
+        if dependency_lib == None:
+            dependency_lib = shared_lib.lib.output
+            # @oss-disable[end= ]: if getattr(ctx.attrs, "gatorade_phases", []) and not is_monogatorade_enabled(ctx):
+                # @oss-disable[end= ]: dependency_lib = shared_lib.stripped_lib or dependency_lib
 
         link_group_linkable_nodes[group] = LinkGroupLinkableNode(
             link = LinkInfo(
@@ -2291,7 +2812,7 @@ def _get_merged_linkables_for_platform(
                 pre_flags = exported_linker_flags,
                 linkables = [
                     SharedLibLinkable(
-                        lib = shared_lib.lib.output,
+                        lib = dependency_lib,
                     )
                 ],
                 post_flags = exported_linker_post_flags,
@@ -2323,6 +2844,7 @@ def _get_merged_linkables_for_platform(
                 exported_linker_flags = exported_linker_flags,
                 exported_linker_post_flags = exported_linker_post_flags,
                 non_asset_constituents = non_asset_constituents,
+                uses_shlib_interface = use_shlib_interface,
             ),
         )
 
@@ -2339,10 +2861,12 @@ def _create_all_relinkable_links(
     ctx: AnalysisContext,
     platform_to_original_native_linkables: dict[str, dict[str, SharedLibrary]],
     graph_node_map_by_platform: dict[str, dict[Label, LinkableNode]],
-) -> (dict[str, dict[str, SharedLibrary]], dict[str, typing.Any]):
+    shared_libraries_to_exclude: set[TargetLabel],
+) -> (dict[str, dict[str, SharedLibrary]], dict[str, dict[str, SharedLibrary]], dict[str, typing.Any]):
     final_platform_to_native_linkables = {}
+    excluded_platform_to_native_linkables = {}
     link_graphs_by_platform = {}
-    for platform in platform_to_original_native_linkables:
+    for platform, original_native_linkables in platform_to_original_native_linkables.items():
         linkables, link_graphs = _create_relinkable_links(
             ctx,
             cxx_toolchain = ctx.attrs._cxx_toolchain[platform][CxxToolchainInfo],
@@ -2350,12 +2874,19 @@ def _create_all_relinkable_links(
             platform = platform,
         )
         link_graphs_by_platform[platform] = link_graphs
-        final_platform_to_native_linkables[platform] = linkables
 
-    # sanity check that we produce the same list of linkables that are produced by standard linking.
-    original_sonames = sorted(platform_to_original_native_linkables.keys())
-    final_sonames = sorted(final_platform_to_native_linkables.keys())
-    expect(original_sonames == final_sonames, "Unexpected differences in final sonames! {} {}".format(original_sonames, final_sonames))
+        # The linkable graph also has the libraries that standard linking leaves out. They don't
+        # ship, but the libraries that do still link against them.
+        final_platform_to_native_linkables[platform] = {
+            soname: lib for soname, lib in linkables.items() if lib.label.raw_target() not in shared_libraries_to_exclude
+        }
+        excluded_platform_to_native_linkables[platform] = {
+            soname: lib for soname, lib in linkables.items() if lib.label.raw_target() in shared_libraries_to_exclude
+        }
+
+        # sanity check that we produce all the linkables that are produced by standard linking.
+        missing_sonames = [soname for soname in original_native_linkables if soname not in final_platform_to_native_linkables[platform]]
+        expect(not missing_sonames, "Relinkable links are missing {} libraries that standard linking produces: {}".format(platform, missing_sonames))
 
     debug_outputs = {}
 
@@ -2391,7 +2922,7 @@ def _create_all_relinkable_links(
             # of the differing argsfiles.
             # We can't compare them eagerly because the link args have large tsets that we don't want to traverse at analysis time.
 
-    return final_platform_to_native_linkables, debug_outputs
+    return final_platform_to_native_linkables, excluded_platform_to_native_linkables, debug_outputs
 
 def _create_relinkable_links(
     ctx: AnalysisContext, *, cxx_toolchain: CxxToolchainInfo, linkable_nodes: dict[Label, LinkableNode], platform: str
@@ -2615,6 +3146,7 @@ def _bolt_libraries(
                 native_cmd_entries = native_cmd_entries,
                 platform = platform,
             )
+            # @oss-disable[end= ]: monogatorade_bind_bolted_anchor_map(ctx, cxx_toolchain, platform, original_shared_library, bolted_libraries[soname].lib.output)
 
     return bolted_libraries_by_platform, pre_bolt_libraries_by_platform
 
@@ -2640,9 +3172,17 @@ def _bolt_libraries(
 #    only if they are caused by the relinker changes themselves).
 # 5. extract the list of undefined symbols in the relinked libs (i.e. those symbols needed from dependencies and what had been
 #    used in (1) above from higher nodes).
+#
+# A library that is not relinked (a prebuilt shared library, a packaged executable, a library that doesn't ship or a library
+# in a prebuilt native library directory) has no relink whose undefined symbols (5) would record its imports. Each of its strong imports is charged to the first of its
+# DT_NEEDED libraries that exports the name, the library the dynamic loader binds it in, and that library keeps it in (2).
 
 def relink_libraries(
-    ctx: AnalysisContext, libraries_by_platform: dict[str, dict[str, SharedLibrary]], native_cmd_entries = None
+    ctx: AnalysisContext,
+    libraries_by_platform: dict[str, dict[str, SharedLibrary]],
+    native_cmd_entries = None,
+    excluded_libraries_by_platform: dict[str, dict[str, SharedLibrary]] = {},
+    prebuilt_dir_symbols_by_platform: dict[str, Artifact] = {},
 ) -> dict[str, dict[str, SharedLibrary]]:
     relinker_extra_deps = getattr(ctx.attrs, "relinker_extra_deps", None)
     relinker_extra_args = getattr(ctx.attrs, "relinker_extra_args", {})
@@ -2664,21 +3204,41 @@ def relink_libraries(
     for platform, shared_libraries in libraries_by_platform.items():
         cxx_toolchain = ctx.attrs._cxx_toolchain[platform][CxxToolchainInfo]
 
+        excluded_libraries = excluded_libraries_by_platform.get(platform, {})
+        graph_libraries = dict(shared_libraries)
+        graph_libraries.update(excluded_libraries)
+
         relinked_libraries = relinked_libraries_by_platform.setdefault(platform, {})
         unsupported_libs = {}
         shlib_graph = {}
         rev_shlib_graph = {}
-        for soname, solib in shared_libraries.items():
+        for soname, solib in graph_libraries.items():
             shlib_graph[soname] = []
             rev_shlib_graph.setdefault(soname, [])
-            if solib.shlib_deps == None or solib.link_args == None:
+            if soname in excluded_libraries or solib.shlib_deps == None or solib.link_args == None:
                 unsupported_libs[soname] = True
             else:
                 for dep in solib.shlib_deps:
                     shlib_graph[soname].append(dep)
                     rev_shlib_graph.setdefault(dep, []).append(soname)
+        provided_symbols_files = {
+            soname: extract_provided_symbols(ctx, cxx_toolchain, solib.lib.output)
+            for soname, solib in shared_libraries.items()
+            if soname not in unsupported_libs
+        }
+        unrelinked_imports = _unrelinked_imports(
+            ctx,
+            cxx_toolchain,
+            platform,
+            graph_libraries,
+            unsupported_libs,
+            provided_symbols_files,
+            prebuilt_dir_symbols_by_platform.get(platform),
+        )
         needed_symbols_files = {}
         for soname in pre_order_traversal(shlib_graph):
+            if soname in excluded_libraries:
+                continue
             if soname in unsupported_libs:
                 relinked_libraries[soname] = shared_libraries[soname]
                 continue
@@ -2686,7 +3246,7 @@ def relink_libraries(
             original_shared_library = shared_libraries[soname]
             output_path = "xdso-dce-relinker-libs/{}/{}".format(platform, soname)
 
-            provided_symbols_file = extract_provided_symbols(ctx, cxx_toolchain, original_shared_library.lib.output)
+            provided_symbols_file = provided_symbols_files[soname]
             needed_symbols_for_this = [needed_symbols_files.get(rdep) for rdep in rev_shlib_graph[soname]]
             relinker_version_script = ctx.actions.declare_output(output_path + ".relinker.version_script", has_content_based_path = False)
             create_relinker_version_script(
@@ -2695,6 +3255,8 @@ def relink_libraries(
                 relinker_allowlist = [regex(s) for s in ctx.attrs.relinker_whitelist],
                 provided_symbols = provided_symbols_file,
                 needed_symbols = needed_symbols_for_this,
+                unrelinked_imports = unrelinked_imports,
+                soname = soname,
             )
             relinker_link_args = (
                 original_shared_library.link_args
@@ -2708,21 +3270,22 @@ def relink_libraries(
                 [LinkArgs(flags = [cmd_args(relinker_version_script, format = "-Wl,--version-script={}")])]
             )
 
-            extra_args = {} # @oss-enable
-            # @oss-disable[end= ]: extra_args = add_gatorade_relinker_args(ctx, cxx_toolchain, output_path, soname, platform)
-            relinker_output_args = get_extra_relinker_args(ctx, output_path, soname)
-            extra_args = merge_extra_linker_args([extra_args, relinker_output_args])
-            shared_lib = create_shared_lib(
+            relink_extra_args = partial(_relink_extra_args, ctx, cxx_toolchain, soname, platform)
+            link = partial(
+                create_shared_lib,
                 ctx,
-                output_path = output_path,
                 soname = soname,
                 link_args = relinker_link_args,
                 cxx_toolchain = cxx_toolchain,
                 shared_lib_deps = original_shared_library.shlib_deps,
                 label = original_shared_library.label,
                 can_be_asset = original_shared_library.can_be_asset,
-                **extra_args,
             )
+            extra_args = merge_extra_linker_args([
+                relink_extra_args(output_path),
+                preinline_ir_relink_args(ctx, output_path, relink_extra_args, link),
+            ])
+            shared_lib = link(output_path = output_path, **extra_args)
             needed_symbols_from_this = extract_undefined_symbols(ctx, cxx_toolchain, shared_lib.lib.output)
             unioned_needed_symbols_file = ctx.actions.declare_output(output_path + ".all_needed_symbols", has_content_based_path = False)
             union_needed_symbols(ctx.actions, unioned_needed_symbols_file, needed_symbols_for_this + [needed_symbols_from_this])
@@ -2733,21 +3296,184 @@ def relink_libraries(
 
     return relinked_libraries_by_platform
 
-def _relink_for_native_libs(ctx: AnalysisContext, libraries_by_platform: dict[str, dict[str, SharedLibrary]], native_cmd_entries = None) -> tuple:
-    return (relink_libraries(ctx, libraries_by_platform, native_cmd_entries), {}) # @oss-enable
-    # @oss-disable[end= ]: return relink_for_native_libs(ctx, libraries_by_platform, relink_libraries, create_shared_lib, native_cmd_entries)
+def _relink_extra_args(
+    ctx: AnalysisContext,
+    cxx_toolchain: CxxToolchainInfo,
+    soname: str,
+    platform: str,
+    output_path: str,
+) -> dict[str, typing.Any]:
+    gatorade_args = {} # @oss-enable
+    # @oss-disable[end= ]: gatorade_args = add_gatorade_relinker_args(ctx, cxx_toolchain, output_path, soname, platform)
+    return merge_extra_linker_args([gatorade_args, get_extra_relinker_args(ctx, output_path, soname)])
+
+def _relink_for_native_libs(
+    ctx: AnalysisContext,
+    libraries_by_platform: dict[str, dict[str, SharedLibrary]],
+    native_cmd_entries = None,
+    check_report: Artifact | None = None,
+    monogatorade_products: dict[str, Artifact] | None = None,
+    excluded_libraries_by_platform: dict[str, dict[str, SharedLibrary]] = {},
+    prebuilt_dir_symbols_by_platform: dict[str, Artifact] = {},
+    monogatorade_step_commands: dict[str, typing.Any] = {},
+    monogatorade_plans: dict = {},
+) -> tuple:
+    return (relink_libraries(ctx, libraries_by_platform, native_cmd_entries, excluded_libraries_by_platform, prebuilt_dir_symbols_by_platform), {}) # @oss-enable
+    # @oss-disable[end= ]: relink = relink_for_native_libs
+    # @oss-disable[end= ]: products = (
+        # @oss-disable[end= ]: monogatorade_products,
+        # @oss-disable[end= ]: excluded_libraries_by_platform,
+        # @oss-disable[end= ]: prebuilt_dir_symbols_by_platform,
+        # @oss-disable[end= ]: monogatorade_step_commands,
+        # @oss-disable[end= ]: monogatorade_plans,
+    # @oss-disable[end= ]: )
+    # @oss-disable[end= ]: return relink(ctx, libraries_by_platform, relink_libraries, create_shared_lib, native_cmd_entries, check_report, *products)
 
 def extract_provided_symbols(ctx: AnalysisContext, toolchain: CxxToolchainInfo, lib: Artifact) -> Artifact:
     return extract_defined_syms(ctx, toolchain, lib, "relinker_extract_provided_symbols")
 
+def _unrelinked_imports(
+    ctx: AnalysisContext,
+    cxx_toolchain: CxxToolchainInfo,
+    platform: str,
+    shared_libraries: dict[str, SharedLibrary],
+    unsupported_libs: dict[str, bool],
+    provided_symbols_files: dict[str, Artifact],
+    prebuilt_dir_symbols: Artifact | None,
+) -> Artifact | None:
+    """Charges each strong import of a library that is not relinked (one in
+    `unsupported_libs`, or one in a prebuilt native library directory, which
+    `prebuilt_dir_symbols` describes) to the first of its DT_NEEDED libraries
+    that exports the name, and returns a file of `<soname> <symbol>` lines.
+    None when there is no such library, or no objdump or bash to read DT_NEEDED
+    with.
+    """
+    objdump = cxx_toolchain.binary_utilities_info.objdump
+
+    # _needed_libraries runs bash, which a Windows execution platform lacks.
+    exec_is_windows = hasattr(ctx.attrs, "_exec_os_type") and ctx.attrs._exec_os_type[OsLookup].os == Os("windows")
+    if (not unsupported_libs and prebuilt_dir_symbols == None) or not provided_symbols_files or objdump == None or exec_is_windows:
+        return None
+
+    unrelinked = []
+    for soname in unsupported_libs:
+        lib = shared_libraries[soname].lib.output
+
+        # Named by platform and soname: a prebuilt's artifact path carries no
+        # configuration, so two ABIs can share it.
+        name = paths.join("xdso-dce-relinker-libs", platform, "unrelinked", soname)
+        unrelinked.append(
+            struct(
+                needed = _needed_libraries(ctx, objdump, name, lib),
+                imports = extract_symbol_names(
+                    ctx = ctx,
+                    cxx_toolchain = cxx_toolchain,
+                    name = name + ".imports",
+                    objects = [lib],
+                    dynamic = True,
+                    global_only = True,
+                    undefined_only = True,
+                    undefined_weak = False,
+                    category = "relinker_unrelinked_imports",
+                    identifier = name,
+                ),
+                exports = extract_symbol_names(
+                    ctx = ctx,
+                    cxx_toolchain = cxx_toolchain,
+                    name = name + ".exports",
+                    objects = [lib],
+                    dynamic = True,
+                    global_only = True,
+                    defined_only = True,
+                    category = "relinker_unrelinked_exports",
+                    identifier = name,
+                ),
+                soname = soname,
+            )
+        )
+    output = ctx.actions.declare_output(paths.join("xdso-dce-relinker-libs", platform, "unrelinked_imports"), has_content_based_path = False)
+
+    def read_names(artifacts, artifact):
+        return {symbol: True for symbol in artifacts[artifact].read_string().splitlines()}
+
+    def read_needed(ctx, artifacts, outputs):
+        needed = {u.soname: artifacts[u.needed].read_string().splitlines() for u in unrelinked}
+        dir_libraries = parse_prebuilt_native_library_symbols(artifacts[prebuilt_dir_symbols].read_string())[0] if prebuilt_dir_symbols else []
+
+        # Only the relinked libraries an unrelinked library names in DT_NEEDED
+        # can be charged, so the version scripts wait for no other link.
+        providers = {dep: True for deps in list(needed.values()) + [lib.needed for lib in dir_libraries] for dep in deps if dep in provided_symbols_files}
+
+        def charge(ctx, artifacts, outputs):
+            provided = {dep: read_names(artifacts, provided_symbols_files[dep]) for dep in providers}
+            importers = [(needed[u.soname], read_names(artifacts, u.imports)) for u in unrelinked] + [(lib.needed, lib.imports) for lib in dir_libraries]
+            unrelinked_exports = {lib.name: lib.exports for lib in dir_libraries}
+            unrelinked_exports.update({u.soname: read_names(artifacts, u.exports) for u in unrelinked})
+            charged = {}
+            for deps, imports in importers:
+                for symbol in imports:
+                    for dep in deps:
+                        if symbol in unrelinked_exports.get(dep, {}):
+                            break
+                        if symbol in provided.get(dep, {}):
+                            charged["{} {}".format(dep, symbol)] = True
+                            break
+            ctx.actions.write(outputs[output], sorted(charged.keys()))
+
+        ctx.actions.dynamic_output(
+            dynamic = [provided_symbols_files[dep] for dep in providers] + [u.imports for u in unrelinked] + [u.exports for u in unrelinked],
+            inputs = [],
+            outputs = [outputs[output].as_output()],
+            f = charge,
+        )
+
+    ctx.actions.dynamic_output(
+        dynamic = [u.needed for u in unrelinked] + ([prebuilt_dir_symbols] if prebuilt_dir_symbols else []),
+        inputs = [],
+        outputs = [output.as_output()],
+        f = read_needed,
+    )
+    return output
+
+def _needed_libraries(ctx: AnalysisContext, objdump: typing.Any, name: str, lib: Artifact) -> Artifact:
+    # DT_NEEDED in load order, one soname per line.
+    output = ctx.actions.declare_output(name + ".needed", has_content_based_path = False)
+    ctx.actions.run(
+        [
+            "/usr/bin/env",
+            "bash",
+            "-c",
+            cmd_args(output.as_output(), format = 'set -euo pipefail; "$1" -p "$2" | sed -n \'s/^ *NEEDED *//p\' > {}'),
+            "",
+            objdump,
+            lib,
+        ],
+        category = "relinker_unrelinked_needed",
+        identifier = name,
+    )
+    return output
+
 def create_relinker_version_script(
-    actions: AnalysisActions, relinker_allowlist: list[regex], output: Artifact, provided_symbols: Artifact, needed_symbols: list[Artifact]
+    actions: AnalysisActions,
+    relinker_allowlist: list[BuckRegex],
+    output: Artifact,
+    provided_symbols: Artifact,
+    needed_symbols: list[Artifact],
+    unrelinked_imports: Artifact | None = None,
+    soname: str | None = None,
 ):
+    # unrelinked_imports, when given, holds `<soname> <symbol>` lines; the
+    # symbols charged to this library's soname are needed too.
     def create_version_script(ctx, artifacts, outputs):
         all_needed_symbols = {}
         for symbols_file in needed_symbols:
             for line in artifacts[symbols_file].read_string().splitlines():
                 all_needed_symbols[line] = True
+        if unrelinked_imports:
+            prefix = soname + " "
+            for line in artifacts[unrelinked_imports].read_string().splitlines():
+                if line.startswith(prefix):
+                    all_needed_symbols[line[len(prefix) :]] = True
 
         symbols_to_keep = []
         for symbol in artifacts[provided_symbols].read_string().splitlines():
@@ -2778,7 +3504,12 @@ def create_relinker_version_script(
         version_script += "};\n"
         ctx.actions.write(outputs[output], version_script)
 
-    actions.dynamic_output(dynamic = needed_symbols + [provided_symbols], inputs = [], outputs = [output.as_output()], f = create_version_script)
+    actions.dynamic_output(
+        dynamic = needed_symbols + [provided_symbols] + ([unrelinked_imports] if unrelinked_imports else []),
+        inputs = [],
+        outputs = [output.as_output()],
+        f = create_version_script,
+    )
 
 def extract_undefined_symbols(ctx: AnalysisContext, toolchain: CxxToolchainInfo, lib: Artifact) -> Artifact:
     return extract_undefined_syms(ctx, toolchain, lib, "relinker_extract_undefined_symbols")
@@ -2805,6 +3536,11 @@ def strip_lib(ctx: AnalysisContext, cxx_toolchain: CxxToolchainInfo, shlib: Arti
         allow_cache_upload = True,
     )
 
+_SharedLibraryResult = record(
+    shared_library = SharedLibrary,
+    shared_library_interface = Artifact | None,
+)
+
 def create_shared_lib(
     ctx: AnalysisContext,
     *,
@@ -2818,6 +3554,33 @@ def create_shared_lib(
     extra_linker_outputs_factory: typing.Callable | None = None,
     extra_linker_outputs_flags_factory: typing.Callable | None = None,
 ) -> SharedLibrary:
+    return _create_shared_lib(
+        ctx,
+        output_path = output_path,
+        soname = soname,
+        link_args = link_args,
+        cxx_toolchain = cxx_toolchain,
+        shared_lib_deps = shared_lib_deps,
+        label = label,
+        can_be_asset = can_be_asset,
+        extra_linker_outputs_factory = extra_linker_outputs_factory,
+        extra_linker_outputs_flags_factory = extra_linker_outputs_flags_factory,
+    ).shared_library
+
+def _create_shared_lib(
+    ctx: AnalysisContext,
+    *,
+    output_path: str,
+    soname: str,
+    link_args: list[LinkArgs],
+    cxx_toolchain: CxxToolchainInfo,
+    shared_lib_deps: list[str],
+    label: Label,
+    can_be_asset: bool,
+    extra_linker_outputs_factory: typing.Callable | None = None,
+    extra_linker_outputs_flags_factory: typing.Callable | None = None,
+    produce_shared_library_interface: bool = False,
+) -> _SharedLibraryResult:
     for link_arg in link_args:
         flags = link_arg.flags or []
         for info in link_arg.infos or []:
@@ -2843,21 +3606,25 @@ def create_shared_lib(
             cxx_toolchain = cxx_toolchain,
             extra_linker_outputs_factory = extra_linker_outputs_factory,
             extra_linker_outputs_flags_factory = extra_linker_outputs_flags_factory,
+            produce_shared_library_interface = produce_shared_library_interface,
             allow_cache_upload = True,
         ),
     )
 
     shlib = link_result.linked_object
-    return create_shlib(
-        lib = shlib,
-        stripped_lib = strip_lib(ctx, cxx_toolchain, shlib.output),
-        shlib_deps = shared_lib_deps,
-        link_args = link_args,
-        can_be_asset = can_be_asset,
-        for_primary_apk = False,
-        soname = soname,
-        label = label,
-        extra_outputs = link_result.extra_outputs,
+    return _SharedLibraryResult(
+        shared_library = create_shlib(
+            lib = shlib,
+            stripped_lib = strip_lib(ctx, cxx_toolchain, shlib.output),
+            shlib_deps = shared_lib_deps,
+            link_args = link_args,
+            can_be_asset = can_be_asset,
+            for_primary_apk = False,
+            soname = soname,
+            label = label,
+            extra_outputs = link_result.extra_outputs,
+        ),
+        shared_library_interface = link_result.shared_library_interface,
     )
 
 def _create_bolt_lib(

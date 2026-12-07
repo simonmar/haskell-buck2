@@ -78,10 +78,12 @@ def _set_versioned_java_srcs(**kwargs):
     if not kwargs.pop("versioned_java_srcs", False):
         return kwargs
     java_version = select({
-        "DEFAULT": native.read_config("java", "buck2_java_version", "21"),
-        # @oss-disable[end= ]: "fbsource//third-party/toolchains/jdk:constraint-value-version-11": "11",
-        # @oss-disable[end= ]: "fbsource//third-party/toolchains/jdk:constraint-value-version-17": "17",
-        # @oss-disable[end= ]: "fbsource//third-party/toolchains/jdk:constraint-value-version-21": "21",
+        # @oss-disable[end= ]: "DEFAULT": native.read_config("java", "buck2_java_version", "21"),
+        # Open source: `read_config` here reads `prelude/.buckconfig`, so read the project's value.
+        "DEFAULT": read_root_config("java", "buck2_java_version", "21"), # @oss-enable
+        # @oss-disable[end= ]: "fbsource//third-party/toolchains/jdk:constraint-setting-version[11]": "11",
+        # @oss-disable[end= ]: "fbsource//third-party/toolchains/jdk:constraint-setting-version[17]": "17",
+        # @oss-disable[end= ]: "fbsource//third-party/toolchains/jdk:constraint-setting-version[21]": "21",
     })
     versioned_srcs = selects.apply(
         java_version,
@@ -113,6 +115,10 @@ def buck_java_library(name, **kwargs):
     kwargs = _set_versioned_java_srcs(**kwargs)
     return fb_native.java_library(name = name, **kwargs)
 
+# `-XX:TieredStopAtLevel=1` alone lowers the default code cache from 240 MB to 48 MB, which the
+# Kotlin compiler fills on a large module and then fails with `Out of space in CodeCache`.
+SHORT_LIVED_JVM_ARGS = ["-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-XX:ReservedCodeCacheSize=240m"]
+
 def buck_java_binary(name, **kwargs):
     kwargs = _add_labels(**kwargs)
     kwargs = _set_buck2_java_toolchain(**kwargs)
@@ -121,6 +127,11 @@ def buck_java_binary(name, **kwargs):
     # Directs the VM to refrain from setting the file descriptor limit to the default maximum.
     # https://stackoverflow.com/a/16535804/5208808
     java_args += ["-XX:-MaxFDLimit", "-Xss2m"]
+
+    # Each run of these tools is a short-lived JVM, many at a time (d8 runs once per library):
+    # the serial collector and the C1 compiler spare them the GC and C2 threads that a JVM
+    # otherwise starts per core. The persistent workers do not use these arguments.
+    java_args += SHORT_LIVED_JVM_ARGS
     kwargs["java_args_for_run_info"] = java_args
     return fb_native.java_binary(name = name, **kwargs)
 
@@ -133,7 +144,12 @@ def _toolchain_prebuilt_jar(name, **kwargs):
         kwargs["_prebuilt_jar_toolchain"] = "toolchains//:prebuilt_jar_bootstrap"
     return fb_native.prebuilt_jar(name = name, **kwargs)
 
-def _oss_remote_file_with_wrapper(name, ext, url, sha1, **kwargs):
+# `sha256` and `size_bytes` let Buck2 take the file from the remote cache
+# instead of its origin: a cache keyed by SHA-256 (the open source default)
+# can't look a download up by its SHA-1, so with a SHA-1 alone every new
+# daemon fetches it from its origin, even when everything built from it is a
+# cache hit.
+def _oss_remote_file_with_wrapper(name, ext, url, sha1, sha256 = None, size_bytes = None, **kwargs):
     remote_file_target_name = name + "_" + ext
     if ext == "jar":
         _toolchain_prebuilt_jar(name = name, binary_jar = ":" + remote_file_target_name, **kwargs)
@@ -146,6 +162,8 @@ def _oss_remote_file_with_wrapper(name, ext, url, sha1, **kwargs):
         name = remote_file_target_name,
         out = name + "." + ext,
         sha1 = sha1,
+        sha256 = sha256,
+        size_bytes = size_bytes,
         url = url,
         type = "executable" if ext == "exe" else "data",
     )
@@ -156,10 +174,12 @@ def _buck_remote_file_with_wrapper(
     url,
     sha1,
     # @oss-disable[end= ]: internal_alias,
+    sha256 = None,
+    size_bytes = None,
     **kwargs,
 ):
     if not is_full_meta_repo():
-        return _oss_remote_file_with_wrapper(name, ext, url, sha1, **kwargs)
+        return _oss_remote_file_with_wrapper(name, ext, url, sha1, sha256 = sha256, size_bytes = size_bytes, **kwargs)
     # @oss-disable[end= ]: else:
         # @oss-disable: # deps are managed by Artificer internally - only relevant for OSS builds.
         # @oss-disable[end= ]: kwargs.pop("deps", None)
@@ -171,6 +191,8 @@ def third_party_jar(
     url,
     sha1,
     # @oss-disable[end= ]: internal_alias,
+    sha256 = None,
+    size_bytes = None,
     **kwargs,
 ):
     return _buck_remote_file_with_wrapper(
@@ -179,6 +201,8 @@ def third_party_jar(
         url,
         sha1,
         # @oss-disable[end= ]: internal_alias,
+        sha256 = sha256,
+        size_bytes = size_bytes,
         **kwargs,
     )
 
@@ -187,6 +211,8 @@ def third_party_aar(
     url,
     sha1,
     # @oss-disable[end= ]: internal_alias,
+    sha256 = None,
+    size_bytes = None,
     **kwargs,
 ):
     return _buck_remote_file_with_wrapper(
@@ -195,6 +221,8 @@ def third_party_aar(
         url,
         sha1,
         # @oss-disable[end= ]: internal_alias,
+        sha256 = sha256,
+        size_bytes = size_bytes,
         **kwargs,
     )
 
@@ -203,6 +231,8 @@ def third_party_exe(
     url,
     sha1,
     # @oss-disable[end= ]: internal_alias,
+    sha256 = None,
+    size_bytes = None,
     **kwargs,
 ):
     return _buck_remote_file_with_wrapper(
@@ -211,6 +241,8 @@ def third_party_exe(
         url,
         sha1,
         # @oss-disable[end= ]: internal_alias,
+        sha256 = sha256,
+        size_bytes = size_bytes,
         **kwargs,
     )
 
@@ -333,10 +365,12 @@ def buck_prebuilt_artifact(
     # @oss-disable[end= ]: cas_digest,
     oss_url = None,
     oss_sha1 = None,
+    oss_sha256 = None,
+    oss_size_bytes = None,
     **kwargs,
 ):
     if (not is_full_meta_repo()) and oss_url:
-        return fb_native.remote_file(sha1 = oss_sha1, url = oss_url, **kwargs)
+        return fb_native.remote_file(sha1 = oss_sha1, sha256 = oss_sha256, size_bytes = oss_size_bytes, url = oss_url, **kwargs)
     # @oss-disable[end= ]: else:
         # @oss-disable[end= ]: return android_build_tools_cas_artifact(digest = cas_digest, **kwargs)
         fail() # @oss-enable

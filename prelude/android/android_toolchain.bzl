@@ -19,6 +19,16 @@ AidlToolchainInfo = provider(
     }
 )
 
+# Extra inputs an Android binary links into some of its native libraries on one
+# platform (`AndroidToolchainInfo.native_library_link_extras`).
+NativeLibraryLinkExtras = record(
+    # Linker args the binary adds to the link of each native library it links.
+    link_args = list,
+    # The libraries that need `link_args`. A binary that does not merge its
+    # native libraries relinks these, and the libraries that depend on them.
+    libraries = dict[Label, None],
+)
+
 AndroidToolchainInfo = provider(
     fields = {
         "aapt2": provider_field(typing.Any, default = None),
@@ -31,7 +41,15 @@ AndroidToolchainInfo = provider(
         "android_jar": provider_field(typing.Any, default = None),
         "android_optional_jars": provider_field(typing.Any, default = None),
         "apk_builder": provider_field(typing.Any, default = None),
+        # Threads that deflate APK files when `apk_builder_fast_packaging` is set.
+        "apk_builder_compression_threads": provider_field(int, default = 4),
+        # Package APKs with `FastApkJarBuilder`: copy compressed entries of zip inputs as they are,
+        # and deflate files on `apk_builder_compression_threads` threads.
+        "apk_builder_fast_packaging": provider_field(bool, default = False),
         "apk_module_graph": provider_field(typing.Any, default = None),
+        # `always` signs APKs with v1 and v2 signatures; `min-sdk` adds the v1 signature only when
+        # the APK's minSdkVersion is below 24.
+        "apk_v1_signing_policy": provider_field(str, default = "always"),
         "app_without_resources_stub": provider_field(typing.Any, default = None),
         "build_info_generator": provider_field(typing.Any, default = None),
         "bundle_apks_builder": provider_field(typing.Any, default = None),
@@ -47,6 +65,8 @@ AndroidToolchainInfo = provider(
         "filter_dex_class_names": provider_field(typing.Any, default = None),
         "filter_prebuilt_native_library_dir": provider_field(typing.Any, default = None),
         "filter_resources": provider_field(typing.Any, default = None),
+        # Gatorade's entry points, from fbsource//xplat/toolchains/android/ndk/gatorade:defs.bzl.
+        # @oss-disable[end= ]: "gatorade": provider_field(typing.Any, default = None),
         # @oss-disable[end= ]: "gatorade_mergemap_tool": provider_field(typing.Any, default = None),
         "generate_build_config": provider_field(typing.Any, default = None),
         "generate_manifest": provider_field(typing.Any, default = None),
@@ -64,6 +84,14 @@ AndroidToolchainInfo = provider(
         "mergemap_tool": provider_field(typing.Any, default = None),
         "mini_aapt": provider_field(typing.Any, default = None),
         "multi_dex_command": provider_field(typing.Any, default = None),
+        # JVM max heap (`-Xmx` value, e.g. "28g") for `multi_dex_command`. When None, the JVM picks its default.
+        "multi_dex_max_heap_size": provider_field(str | None, default = None),
+        # A function `(ctx, java_packaging_deps: list[JavaPackagingDep] | None, deps_by_platform:
+        # dict[str, list[Dependency]], linkable_nodes_by_platform: dict[str, dict[Label, LinkableNode]])
+        # -> dict[str, NativeLibraryLinkExtras]` that an Android binary calls with the Java it packages,
+        # its deps and its native graph, to link extra inputs into some of its native libraries, by platform.
+        # `java_packaging_deps` is None for a caller that does not pass the Java it packages.
+        "native_library_link_extras": provider_field(typing.Any, default = None),
         "native_libs_as_assets_metadata": provider_field(typing.Any, default = None),
         "optimized_proguard_config": provider_field(typing.Any, default = None),
         "p7zip": provider_field(typing.Any, default = None),
@@ -72,6 +100,7 @@ AndroidToolchainInfo = provider(
         "proguard_config": provider_field(typing.Any, default = None),
         "proguard_jar": provider_field(typing.Any, default = None),
         "r_dot_java_weight_factor": provider_field(typing.Any, default = None),
+        # @oss-disable[end= ]: "redex_native_class_names": provider_field(typing.Any, default = None),
         "replace_application_id_placeholders": provider_field(typing.Any, default = None),
         "secondary_dex_compression_command": provider_field(typing.Any, default = None),
         "secondary_dex_weight_limit": provider_field(typing.Any, default = None),

@@ -23,6 +23,7 @@ load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
     "CxxToolchainInfo",
     "LinkerType",
+    "ShlibInterfacesMode",
 )
 load(
     "@prelude//cxx/dist_lto:dist_lto.bzl",
@@ -51,6 +52,7 @@ load(
 )
 load("@prelude//linking:stamp_build_info.bzl", "cxx_stamp_build_info", "stamp_build_info")
 load("@prelude//linking:strip.bzl", "strip_object")
+load("@prelude//utils:actions.bzl", "ActionExecutionAttributes")
 load("@prelude//utils:expect.bzl", "expect")
 load(
     ":anon_link.bzl",
@@ -85,6 +87,12 @@ load(
     "get_output_flags",
     "get_shared_library_flags",
     "get_shared_library_name_linker_flags",
+)
+load(
+    ":shared_library_interface.bzl",
+    "run_shared_library_interface_producer",
+    "shared_library_interface_path",
+    "shared_library_interface_producer",
 )
 
 CxxLinkerMapData = record(
@@ -181,6 +189,7 @@ def cxx_link_into(
     opts: LinkOptions,
     output_has_content_based_path: bool = False,
     build_info_json: Artifact | None = None,
+    link_groups_enabled: bool = False,
 ) -> CxxLinkResult:
     cxx_toolchain_info = opts.cxx_toolchain or get_cxx_toolchain_info(ctx)
     linker_info = cxx_toolchain_info.linker_info
@@ -209,17 +218,28 @@ def cxx_link_into(
         gc_sections_output = None
         gc_sections_data = None
 
-    shared_library_interface = (
-        ctx.actions.declare_output(output.short_path + ".tbd", has_content_based_path = False) if opts.produce_shared_library_interface else None
+    # Only `stub_from_linker_invocation` has the linker emit the interface; in
+    # every other mode it is derived from the linked output, within the link
+    # action.
+    linker_emits_shared_library_interface = linker_info.type == LinkerType("darwin") and linker_info.shlib_interfaces == ShlibInterfacesMode(
+        "stub_from_linker_invocation"
     )
+    if not opts.produce_shared_library_interface:
+        shared_library_interface = None
+    elif linker_emits_shared_library_interface:
+        shared_library_interface = ctx.actions.declare_output(output.short_path + ".tbd", has_content_based_path = False)
+    else:
+        shared_library_interface = ctx.actions.declare_output(shared_library_interface_path(output.short_path), has_content_based_path = True)
 
     if is_incremental_link:
         ilk_filename = paths.replace_extension(output.short_path, ".ilk")
-        ilk_artifact = ctx.actions.declare_output(ilk_filename, has_content_based_path = False)
+        ilk_artifact = ctx.actions.declare_output(ilk_filename, has_content_based_path = output_has_content_based_path)
     else:
         ilk_artifact = None
 
     if linker_info.supports_distributed_thinlto and opts.enable_distributed_thinlto:
+        if opts.stderr_output != None:
+            fail("stderr_output is only supported for local link actions")
         if not linker_info.lto_mode == LtoMode("thin"):
             fail("Cannot use distributed thinlto if the cxx toolchain doesn't use thin-lto lto_mode")
         if linker_info.runtime_library_files:
@@ -232,11 +252,10 @@ def cxx_link_into(
                 ctx,
                 output,
                 opts,
-                linker_info.thin_lto_premerger_enabled,
                 linker_info.thin_lto_double_codegen_enabled,
                 is_result_executable,
                 sanitizer_runtime_args,
-                shared_library_interface,
+                shared_library_interface if linker_emits_shared_library_interface else None,
                 linker_map,
             )
         elif linker_type == LinkerType("gnu"):
@@ -251,10 +270,21 @@ def cxx_link_into(
                 dwp_tool_available,
                 is_result_executable,
                 build_info_json,
+                link_groups_enabled,
             )
             extra_outputs = {}
         else:
             fail("Linker type {} not supported for distributed thin-lto".format(linker_type))
+
+        # A distributed link has no single link command to wrap.
+        if shared_library_interface != None and not linker_emits_shared_library_interface:
+            run_shared_library_interface_producer(
+                ctx = ctx,
+                linker_info = linker_info,
+                shared_lib = exe.output,
+                interface = shared_library_interface,
+                identifier = opts.identifier,
+            )
 
         return CxxLinkResult(
             linked_object = exe,
@@ -317,6 +347,7 @@ def cxx_link_into(
             links_with_extra_args,
             output_short_path = output.short_path,
             link_ordering = opts.link_ordering,
+            has_content_based_path = output_has_content_based_path,
         )
         all_link_args.add(link_args_output.link_args)
 
@@ -352,7 +383,7 @@ def cxx_link_into(
         has_content_based_path = cxx_toolchain_info.cxx_compiler_info.supports_content_based_paths,
     )
 
-    if opts.produce_shared_library_interface:
+    if shared_library_interface != None and linker_emits_shared_library_interface:
         # If we ask the linker to produce a shared library interface, it won't produce any other outputs
         # so we shouldn't declare any extra outputs.
         shared_library_interface_generation_linker_args = create_local_linker_invocation(add_linker_outputs = False).link_args
@@ -453,14 +484,38 @@ def cxx_link_into(
             command,
         )
 
+    if opts.stderr_output != None:
+        command = cmd_args(
+            cxx_toolchain_info.internal_tools.stderr_to_file,
+            cmd_args(opts.stderr_output, format = "--out={}"),
+            command,
+        )
+
+    if shared_library_interface != None and not linker_emits_shared_library_interface:
+        command = cmd_args(
+            cxx_toolchain_info.internal_tools.shlib_interface_link_wrapper,
+            output.as_output(),
+            shared_library_interface.as_output(),
+            shared_library_interface_producer(linker_info),
+            "--shlib-interface-link-wrapper-link-command",
+            command,
+        )
+
     link_execution_preference_info = LinkExecutionPreferenceInfo(
         preference = opts.link_execution_preference,
     )
     action_execution_properties = get_action_execution_attributes(
         opts.link_execution_preference,
     )
+    if is_incremental_link:
+        action_execution_properties = ActionExecutionAttributes(
+            prefer_local = False,
+            prefer_remote = False,
+            local_only = True,
+            full_hybrid = action_execution_properties.full_hybrid,
+        )
 
-    enable_late_build_info_stamping = is_result_executable and cxx_stamp_build_info(ctx)
+    enable_late_build_info_stamping = is_result_executable and cxx_stamp_build_info(ctx, link_groups_enabled = link_groups_enabled)
 
     if is_incremental_link:
         allow_cache_upload = False
@@ -472,9 +527,9 @@ def cxx_link_into(
 
     ctx.actions.run(
         command,
-        prefer_local = action_execution_properties.prefer_local and not is_incremental_link,
-        prefer_remote = action_execution_properties.prefer_remote and not is_incremental_link,
-        local_only = action_execution_properties.local_only or is_incremental_link,
+        prefer_local = action_execution_properties.prefer_local,
+        prefer_remote = action_execution_properties.prefer_remote,
+        local_only = action_execution_properties.local_only,
         weight = opts.link_weight,
         category = category,
         identifier = opts.identifier,
@@ -540,12 +595,18 @@ def cxx_link_into(
         output = renamed
 
     if is_result_executable:
-        output = add_elf_sections_to_executable(ctx, output, has_content_based_path = output_has_content_based_path)
+        output = add_elf_sections_to_executable(
+            ctx,
+            output,
+            action_execution_properties = action_execution_properties,
+            has_content_based_path = output_has_content_based_path,
+        )
         output = stamp_build_info(
             ctx,
             output,
             links = opts.links,
             build_info_json = build_info_json,
+            link_groups_enabled = link_groups_enabled,
         )
 
     linked_object = LinkedObject(
@@ -626,9 +687,15 @@ def _get_link_artifact(p: ProviderCollection, name: str) -> Artifact:
     else:
         return getattr(p[_AnonLinkInfoPlaceholder], name)
 
-def _anon_cxx_link(ctx: AnalysisContext, output: str, result_type: CxxLinkResultType, opts: LinkOptions) -> CxxLinkResult:
+def _anon_cxx_link(
+    ctx: AnalysisContext, output: str, result_type: CxxLinkResultType, opts: LinkOptions, script_flags: list[(Artifact, str)] = []
+) -> CxxLinkResult:
+    if opts.stderr_output != None:
+        fail("stderr_output is not supported for anonymous link actions")
     if opts.cxx_toolchain:
         fail("anon link requires getting toolchain from ctx.attrs._cxx_toolchain")
+    if opts.produce_shared_library_interface:
+        fail("anon link cannot produce a shared library interface")
     cxx_toolchain = ctx.attrs._cxx_toolchain[CxxToolchainInfo]
     anon_link_target = ctx.actions.anon_target(
         _anon_link_rule,
@@ -638,6 +705,7 @@ def _anon_cxx_link(ctx: AnalysisContext, output: str, result_type: CxxLinkResult
                 output = output,
                 result_type = result_type,
                 opts = opts,
+                script_flags = script_flags,
             ),
         ),
     )
@@ -678,14 +746,19 @@ def _anon_cxx_link(ctx: AnalysisContext, output: str, result_type: CxxLinkResult
         shared_library_interface = None,
     )
 
-def _cxx_link(ctx: AnalysisContext, output: str, result_type: CxxLinkResultType, opts: LinkOptions, anonymous: bool = False):
+def _cxx_link(
+    ctx: AnalysisContext, output: str, result_type: CxxLinkResultType, opts: LinkOptions, anonymous: bool = False, anon_script_flags: list[(Artifact, str)] = []
+):
     if anonymous:
         return _anon_cxx_link(
             ctx = ctx,
             output = output,
             result_type = result_type,
             opts = opts,
+            script_flags = anon_script_flags,
         )
+    if anon_script_flags:
+        fail("anon_script_flags is only consumed by anonymous links; pass these flags in `opts` instead")
     return cxx_link_into(
         ctx = ctx,
         output = ctx.actions.declare_output(output, has_content_based_path = False),
@@ -703,6 +776,9 @@ def cxx_link_shared_library(
     # Overrides the default flags used to specify building shared libraries
     shared_library_flags: [SharedLibraryFlagOverrides, None] = None,
     anonymous: bool = False,
+    # (artifact, format) linker flags for an anonymous link. See
+    # `serialize_anon_attrs`; non-anonymous links take these in `opts`.
+    anon_script_flags: list[(Artifact, str)] = [],
 ) -> CxxLinkResult:
     # links: list[LinkArgs] = [],
     # link_execution_preference: LinkExecutionPreference = LinkExecutionPreference("any"),
@@ -724,6 +800,7 @@ def cxx_link_shared_library(
         result_type = CxxLinkResultType("shared_library"),
         opts = merged_opts,
         anonymous = anonymous,
+        anon_script_flags = anon_script_flags,
     )
 
 def _build_cxx_link_shared_library_options(

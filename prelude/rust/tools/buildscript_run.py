@@ -32,27 +32,22 @@ def eprint(*args: Any, **kwargs: Any) -> None:
 
 
 def cfg_env(rustc_cfg: Path) -> dict[str, str]:
-    with rustc_cfg.open(encoding="utf-8") as f:
-        lines = f.readlines()
+    """`CARGO_CFG_*` as Cargo sets it: one variable per cfg that `rustc --print cfg` reports,
+    including those set by flags such as `--cfg`, with the values of the cfg joined by commas
+    and empty for a cfg without a value."""
+    values: dict[str, list[str]] = {}
+    for line in rustc_cfg.read_text(encoding="utf-8").splitlines():
+        name, has_value, value = line.strip().partition("=")
+        if not name:
+            continue
+        cfg_values = values.setdefault(name, [])
+        if has_value:
+            cfg_values.append(value.strip('"'))
 
-    cfgs: dict[str, str] = {}
-    for line in lines:
-        if (
-            line.startswith("unix")
-            or line.startswith("windows")
-            or line.startswith("target_")
-        ):
-            keyval = line.strip().split("=")
-            key = keyval[0]
-            val = keyval[1].replace('"', "") if len(keyval) > 1 else "1"
-
-            key = "CARGO_CFG_" + key.upper()
-            if key in cfgs:
-                cfgs[key] = cfgs[key] + "," + val
-            else:
-                cfgs[key] = val
-
-    return cfgs
+    return {
+        "CARGO_CFG_" + name.upper().replace("-", "_"): ",".join(cfg_values)
+        for name, cfg_values in values.items()
+    }
 
 
 def create_cwd(path: Path, manifest_dir: Path) -> Path:
@@ -170,9 +165,11 @@ def run_buildscript(
     cwd: Path,
 ) -> str:
     try:
+        # Bytes that are not UTF-8 are kept as surrogates (see `is_utf8`).
         return subprocess.check_output(
             os.path.abspath(buildscript),
             encoding="utf-8",
+            errors="surrogateescape",
             env=env,
             cwd=cwd,
         )
@@ -180,7 +177,20 @@ def run_buildscript(
         print(f"Failed to run {buildscript} because {ex}", file=sys.stderr)
         sys.exit(1)
     except subprocess.CalledProcessError as ex:
+        # Like Cargo, show what the build script printed before it failed: cc-rs,
+        # for one, reports the C compiler's errors on stdout.
+        sys.stdout.flush()
+        sys.stdout.buffer.write(ex.output.encode("utf-8", errors="surrogateescape"))
+        sys.stdout.flush()
         sys.exit(ex.returncode)
+
+
+def is_utf8(line: str) -> bool:
+    try:
+        line.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
 
 
 class Args(NamedTuple):
@@ -238,6 +248,8 @@ def main() -> None:  # noqa: C901
         env["CXX"] = os.path.abspath(env["CXX"])
     if os.sep in env.get("AR", ""):
         env["AR"] = os.path.abspath(env["AR"])
+    if os.sep in env.get("TARGET_CC", ""):
+        env["TARGET_CC"] = os.path.abspath(env["TARGET_CC"])
 
     ensure_rustc_available(
         env=env,
@@ -265,12 +277,23 @@ def main() -> None:  # noqa: C901
 
     flags = ""
     for line in script_output.split("\n"):
-        cargo_rustc_cfg_match = cargo_rustc_cfg_pattern.match(line)
+        if not is_utf8(line):
+            # Cargo does not read directives from a line that is not UTF-8.
+            print(
+                line.encode("utf-8", errors="surrogateescape").decode(
+                    "utf-8", errors="replace"
+                ),
+                end="\n",
+            )
+            continue
+        # Cargo reads each directive from the trimmed line.
+        directive = line.strip()
+        cargo_rustc_cfg_match = cargo_rustc_cfg_pattern.match(directive)
         if cargo_rustc_cfg_match:
             value = cargo_rustc_cfg_match.group(1)
             flags += f"--cfg={value}\n"
             continue
-        cargo_rustc_env_match = cargo_rustc_env_pattern.match(line)
+        cargo_rustc_env_match = cargo_rustc_env_pattern.match(directive)
         if cargo_rustc_env_match:
             key = cargo_rustc_env_match.group(1)
             value = cargo_rustc_env_match.group(2)
@@ -283,12 +306,12 @@ def main() -> None:  # noqa: C901
             else:
                 flags += f"--env-set={key}={value}\n"
             continue
-        cargo_rustc_link_lib_match = cargo_rustc_link_lib_pattern.match(line)
+        cargo_rustc_link_lib_match = cargo_rustc_link_lib_pattern.match(directive)
         if args.rustc_link_lib and cargo_rustc_link_lib_match:
             value = cargo_rustc_link_lib_match.group(1)
             flags += f"-l{value}\n"
             continue
-        cargo_rustc_link_search_match = cargo_rustc_link_search_pattern.match(line)
+        cargo_rustc_link_search_match = cargo_rustc_link_search_pattern.match(directive)
         if args.rustc_link_search and cargo_rustc_link_search_match:
             kind = cargo_rustc_link_search_match.group(1) or ""
             path = cargo_rustc_link_search_match.group(2)

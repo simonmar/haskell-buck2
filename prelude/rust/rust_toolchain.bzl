@@ -6,6 +6,8 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
+
 # Typically, rustc has access to a "sysroot," which is a directory tree with a known layout that
 # contains a number of pre-compiled rlibs that are available by default. This includes, for example,
 # the standard library. If explicit sysroot deps are passed on the toolchain, the sysroot is not
@@ -25,12 +27,71 @@ RustExplicitSysrootDeps = record(
     std = Dependency | None,
     panic_unwind = Dependency | None,
     panic_abort = Dependency | None,
+    alloc = field(Dependency | None, None),
+    compiler_builtins = field(Dependency | None, None),
     others = list[Dependency],
 )
 
-PanicRuntime = enum("unwind", "abort", "none")
+RustSysrootInfo = provider(fields = {"sysroot_deps": RustExplicitSysrootDeps | None})
+
+PanicRuntime = enum("unwind", "abort", "immediate-abort", "none")
 
 RustSanitizer = enum("address", "cfi", "hwaddress", "kcfi", "leak", "memory", "memtag", "safestack", "shadow-call-stack", "thread")
+
+RUST_ARCH_VARIANTS = ("x86_64", "arm64")
+
+# Tools and inputs selected for the architecture running a Rust action. This is
+# independent of the fixed target architecture of the action's outputs.
+RustArchToolchainVariant = record(
+    compiler = field(RunInfo),
+    rustdoc = field(RunInfo),
+    clippy_driver = field(RunInfo | None),
+    arch_triple = field(str),
+    implicit_bootstrap_sysroot = field(Artifact | None),
+    runtime_and_plugin_inputs = field(list[Artifact | cmd_args]),
+    archiver = field(cmd_args | None),
+    archiver_deterministic = field(bool),
+    plain_env = field(dict[str, typing.Any]),
+    path_env = field(dict[str, typing.Any]),
+)
+
+RustArchToolchainInfo = provider(
+    fields = {
+        "arch_variants": dict[str, RustArchToolchainVariant],
+    },
+)
+
+# A runnable tool with one complete executable closure per arch architecture.
+RustArchRunInfo = provider(
+    fields = {
+        "arch_variants": dict[str, RunInfo],
+    },
+)
+
+def require_rust_arch_variants(arch_variants: dict[str, typing.Any], owner: typing.Any):
+    missing = [variant for variant in RUST_ARCH_VARIANTS if variant not in arch_variants]
+    extra = [variant for variant in arch_variants if variant not in RUST_ARCH_VARIANTS]
+    if missing or extra:
+        fail("{} must provide exactly Rust arch variants {}; missing {}, extra {}".format(owner, RUST_ARCH_VARIANTS, missing, extra))
+    return arch_variants
+
+def get_rust_arch_toolchain_info(multi_arch_toolchain: Dependency | None, owner: typing.Any) -> RustArchToolchainInfo | None:
+    if multi_arch_toolchain == None:
+        return None
+    arch_info = multi_arch_toolchain[RustArchToolchainInfo]
+    require_rust_arch_variants(arch_info.arch_variants, owner)
+    return arch_info
+
+def multi_arch_toolchain_attr() -> Attr:
+    # The dual-arch toolchain is in Meta's repository. Unconfigured queries
+    # follow every branch of a `select`, so elsewhere they would fail on it.
+    default = None
+    if is_full_meta_repo():
+        default = select({
+            "DEFAULT": None,
+            "prelude//rust/tools:dual-arch-qualification[enabled]": "prelude//rust/tools:dual-arch-stage2-toolchain",
+        })
+    return attrs.option(attrs.dep(providers = [RustArchToolchainInfo]), default = default)
 
 # FIXME(JakobDegen): These all have default values for historical reasons. Some of them certainly
 # should, but some of them probably shouldn't?
@@ -45,6 +106,8 @@ rust_toolchain_attrs = {
     "rustc_env": provider_field(dict[str, typing.Any], default = {}),
     # Baseline compiler config
     "rustc_flags": provider_field(list[typing.Any], default = []),
+    # Extra rustc flags applied only while compiling a proc-macro crate.
+    "rustc_proc_macro_flags": provider_field(list[typing.Any], default = []),
     # Rustc flags, except that they are applied on the command line after the
     # target's rustc flags
     "extra_rustc_flags": provider_field(list[typing.Any], default = []),
@@ -66,6 +129,9 @@ rust_toolchain_attrs = {
     "rustdoc_flags": provider_field(list[typing.Any], default = []),
     # Extra flags to pass to the linker
     "linker_flags": provider_field(list[typing.Any], default = []),
+    # Native dependencies added to every crate, and therefore to every link
+    # that includes Rust code
+    "linker_deps": provider_field(list[Dependency], default = []),
     # When you `buck test` a library, also compile and run example code in its
     # documentation comments.
     "doctests": provider_field(bool, default = False),
@@ -75,6 +141,19 @@ rust_toolchain_attrs = {
     "rustdoc": provider_field(RunInfo | None, default = None),
     # Clippy (linter) version of the compiler
     "clippy_driver": provider_field(RunInfo | None, default = None),
+    # The Miri driver. Compiles `miri`-kind dependency rlibs (running as rustc
+    # via `MIRI_BE_RUSTC=target`) and interprets `[miri]` sub-targets, so it
+    # must be exec-configured like `compiler`.
+    "miri_driver": provider_field(RunInfo | None, default = None),
+    # Default Miri flags (e.g. ["-Zmiri-disable-isolation"])
+    "miri_flags": provider_field(list[typing.Any], default = []),
+    # Extra rustc flags for `miri`-kind compiles, on top of the defaults the
+    # driver applies itself (`--cfg=miri`, `-Zalways-encode-mir`, ...). Never
+    # seen by native compiles; `miri_flags` is for interpreter execution.
+    "miri_rustc_flags": provider_field(list[typing.Any], default = []),
+    # Miri flags from configuration, applied to override the toolchain's
+    # and target's flags
+    "extra_miri_flags": provider_field(list[typing.Any], default = []),
     # The default edition to use, if not specified.
     "default_edition": provider_field(str | None, default = None),
     # Lints
@@ -124,6 +203,10 @@ rust_toolchain_attrs = {
     #  - Otherwise can typically be safely defaulted to `"unwind"`. It is,
     #    however, still the preferred way of configuring `-Cpanic=abort`, since
     #    it makes sure that the flag is consistent across the crate graph.
+    #  - `"immediate-abort"` passes the unstable `-Cpanic=immediate-abort`: a
+    #    panic aborts before any panic hook runs, and no panic runtime is linked.
+    #    rustc requires every crate in the graph, the standard library included,
+    #    to be built with it, and the toolchain to set `nightly_features`.
     #
     # It's worth pointing out that the way that rustc handles this is a bit
     # weird. It requires the panic runtime to be a nostd crate, despite the fact
@@ -155,9 +238,6 @@ rust_toolchain_attrs = {
     "measureme_crox": provider_field(RunInfo | None, default = None),
     # Constructs an upload command for the given chrome trace
     "make_trace_upload": provider_field(typing.Callable[[Artifact], RunInfo] | None, default = None),
-    # Suffix to append onto all -Cmetadata arguments to differentiate the same
-    # crate in different configurations
-    "configuration_hash": provider_field(str | None, default = None),
     # Error handler used to categorize rust errors encountered by users
     "rust_error_handler": provider_field(typing.Any, default = None),
     # LLVM remarks filter (e.g., "all", "inline") - used with -Cremark flag
@@ -195,3 +275,6 @@ rust_toolchain_attrs = {
 }
 
 RustToolchainInfo = provider(fields = rust_toolchain_attrs)
+
+def toolchain_supports_miri(toolchain_info: RustToolchainInfo) -> bool:
+    return toolchain_info.miri_driver != None

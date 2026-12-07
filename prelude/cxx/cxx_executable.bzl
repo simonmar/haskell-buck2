@@ -64,6 +64,7 @@ load(
     "generate_xcode_data",
 )
 load("@prelude//linking:add_elf_sections.bzl", "PRE_ADD_ELF_SECTIONS_SUFFIX", "get_elf_sections")
+load("@prelude//linking:execution_preference.bzl", "LinkExecutionPreference")
 load(
     "@prelude//linking:generated_build_info.bzl",
     "compile_generated_build_info",
@@ -81,9 +82,9 @@ load(
     "LinkArgs",
     "LinkCommandDebugOutput",
     "LinkInfo",
-    "LinkOrdering",  # @unused Used as a type
+    "LinkOrdering",
     "LinkStrategy",
-    "LinkedObject",  # @unused Used as a type
+    "LinkedObject",
     "ObjectsLinkable",
     "get_lib_output_style",
     "make_link_command_debug_output",
@@ -94,25 +95,27 @@ load(
 )
 load(
     "@prelude//linking:linkable_graph.bzl",
-    "LinkableGraph",  # @unused Used as a type
+    "LinkableGraph",
     "create_linkable_graph",
     "get_linkable_graph_node_map_func",
+    "get_runtime_shared_libraries",
     "reduce_linkable_graph",
 )
 load(
     "@prelude//linking:linkables.bzl",
-    "LinkableProviders",  # @unused Used as a type
+    "LinkableProviders",
     "linkables",
 )
 load(
     "@prelude//linking:shared_libraries.bzl",
-    "SharedLibrary",  # @unused Used as a type
-    "SharedLibraryInfo",  # @unused Used as a type
+    "SharedLibrary",
+    "SharedLibraryInfo",
     "merge_shared_libraries",
     "traverse_shared_library_info",
 )
 load("@prelude//linking:stamp_build_info.bzl", "PRE_STAMPED_SUFFIX", "cxx_stamp_build_info")
-load("@prelude//utils:arglike.bzl", "ArgLike")  # @unused Used as a type
+load("@prelude//linking:types.bzl", "LinkPreference")
+load("@prelude//utils:arglike.bzl", "ArgLike")
 load(
     "@prelude//utils:build_graph_pattern.bzl",
     "new_build_graph_info",
@@ -136,7 +139,7 @@ load(
 )
 load(
     ":comp_db.bzl",
-    "CxxCompilationDbInfo",  # @unused Used as a type
+    "CxxCompilationDbInfo",
     "create_compilation_database",
     "make_compilation_db_info",
 )
@@ -168,11 +171,7 @@ load(
     ":cxx_link_utility.bzl",
     "executable_shared_lib_arguments",
 )
-load(
-    ":cxx_types.bzl",
-    "CxxRuleConstructorParams",  # @unused Used as a type
-    "LinkPreference",
-)
+load(":cxx_types.bzl", "CxxRuleConstructorParams")
 load(":diagnostics.bzl", "check_sub_target")
 load(":gcno.bzl", "GcnoFilesInfo")
 load(":groups.bzl", "get_dedupped_roots_from_groups")
@@ -188,6 +187,7 @@ load(
     ":link_groups.bzl",
     "BuildLinkGroupsContext",
     "FinalLabelsToLinks",
+    "LINK_GROUPS_INFO_SUB_TARGET",
     "LINK_GROUP_MAPPINGS_FILENAME_SUFFIX",
     "LINK_GROUP_MAPPINGS_SUB_TARGET",
     "LINK_GROUP_MAP_DATABASE_SUB_TARGET",
@@ -408,7 +408,12 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
     sub_targets["full-compilation-database"] = [comp_db]
 
     # comp_db_compile_cmds can include header files being compiled as C++ which should not be exposed in the [compilation-database] subtarget
-    comp_db_info = make_compilation_db_info(compile_cmd_output.comp_db_compile_cmds, get_cxx_toolchain_info(ctx), get_cxx_platform_info(ctx))
+    comp_db_info = make_compilation_db_info(
+        src_compile_cmds = compile_cmd_output.comp_db_compile_cmds,
+        precompile_cmds = [],
+        toolchain_info = get_cxx_toolchain_info(ctx),
+        platform_info = get_cxx_platform_info(ctx),
+    )
 
     # Index Stores created by cxx compile
     index_stores = [out.index_store for out in cxx_outs if out.index_store]
@@ -429,6 +434,7 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
         link_group_mappings = {}
         link_group_deps = []
     link_group_preferred_linkage = get_link_group_preferred_linkage(link_groups.values())
+    link_groups_enabled = bool(link_groups)
 
     # Create the linkable graph with the binary's deps and any link group deps.
     linkable_graph = create_linkable_graph(
@@ -479,7 +485,11 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
         # We cannot support deriving link execution preference off the included links, as we've already
         # lost the information on what is in the link.
         # TODO(T152860998): Derive link_execution_preference based upon the included links
-        link_execution_preference = get_resolved_cxx_binary_link_execution_preference(ctx, [], impl_params.force_full_hybrid_if_capable)
+        link_execution_preference = (
+            LinkExecutionPreference("remote")
+            if impl_params.force_remote_link_if_capable
+            else get_resolved_cxx_binary_link_execution_preference(ctx, [], impl_params.force_full_hybrid_if_capable)
+        )
 
         dep_links = apple_build_link_args_with_deduped_flags(
             ctx,
@@ -526,6 +536,7 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
                 other_roots = link_group_extra_link_roots,
                 prefer_stripped_objects = impl_params.prefer_stripped_objects,
                 anonymous = ctx.attrs.anonymous_link_groups,
+                debug_linkable_extras = impl_params.generate_sub_targets.xcode_data,
                 allow_cache_upload = impl_params.exe_allow_cache_upload,
                 public_nodes = public_link_group_nodes,
                 transformation_spec_context = transformation_spec_context,
@@ -596,7 +607,7 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
         )
 
         link_groups_binary_debug_info = LinkGroupsDebugLinkableItem(
-            ordered_linkables = create_debug_linkable_entries(labels_to_links.map, root = None),
+            ordered_linkables = create_debug_linkable_entries(labels_to_links.map, root = None, with_extras = impl_params.generate_sub_targets.xcode_data),
         )
         link_groups_debug_info = LinkGroupsDebugLinkInfo(
             binary = link_groups_binary_debug_info,
@@ -613,7 +624,7 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
                     ),
                 ),
             ]
-        sub_targets["link-groups-info"] = [
+        sub_targets[LINK_GROUPS_INFO_SUB_TARGET] = [
             DefaultInfo(
                 default_output = ctx.actions.write_json(
                     ctx.label.name + ".link-groups-info.json",
@@ -670,7 +681,11 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
         filtered_links = get_filtered_links(labels_to_links.map, set(public_nodes))
         filtered_targets = get_filtered_targets(labels_to_links.map)
 
-        link_execution_preference = get_resolved_cxx_binary_link_execution_preference(ctx, labels_to_links.map.keys(), impl_params.force_full_hybrid_if_capable)
+        link_execution_preference = (
+            LinkExecutionPreference("remote")
+            if impl_params.force_remote_link_if_capable
+            else get_resolved_cxx_binary_link_execution_preference(ctx, labels_to_links.map.keys(), impl_params.force_full_hybrid_if_capable)
+        )
 
         # Unfortunately, link_groups does not use MergedLinkInfo to represent the args
         # for the resolved nodes in the graph.
@@ -726,13 +741,14 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
         + impl_params.generated_build_info_invalidation_inputs
     )
     generated_build_info_shared_library = None
-    if generated_build_info_is_shared_library(ctx):
+    if generated_build_info_is_shared_library(ctx, link_groups_enabled = link_groups_enabled):
         binary_linker_flags += ["--build-info=none"]
         generated_build_info_shared_library = generate_build_info_shared_library(
             ctx,
             dep_links,
             generator_args = generated_build_info_args,
             invalidation_inputs = generated_build_info_invalidation_inputs,
+            stable_placeholder = impl_params.link_stable_build_info_placeholder,
         )
         if generated_build_info_shared_library:
             shared_libs.append(generated_build_info_shared_library.library)
@@ -740,6 +756,8 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
                 DefaultInfo(default_output = generated_build_info_shared_library.library.lib.output),
             ]
     else:
+        # Statically linked build info has no placeholder/swap step, so it
+        # always uses the configured mode.
         generated_build_info = generate_build_info(
             ctx,
             generator_args = generated_build_info_args,
@@ -823,6 +841,7 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
             has_hip_device_debug = has_hip_device_debug,
         ),
         build_info_json = (generated_build_info_shared_library.json if generated_build_info_shared_library else None),
+        link_groups_enabled = link_groups_enabled,
     )
     binary = link_result.exe
     runtime_files = link_result.runtime_files
@@ -840,7 +859,7 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
             populate_rule_specific_attributes_func = impl_params.cxx_populate_xcode_attributes_func,
             srcs = impl_params.srcs + impl_params.additional.srcs,
             argsfiles = compile_cmd_output.argsfiles.xcode,
-            product_name = get_cxx_executable_product_name(ctx, has_hip_device_debug),
+            product_name = get_cxx_executable_product_name(ctx, has_hip_device_debug, link_groups_enabled = link_groups_enabled),
         )
         sub_targets[XCODE_DATA_SUB_TARGET] = xcode_data_default_info
 
@@ -894,7 +913,11 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
 
     shared_libraries_sub_targets = {}
     for soname, shlib in str_soname_shlibs.items():
-        targets = {"dwp": [DefaultInfo(default_output = shlib.lib.dwp)]} if shlib.lib.dwp else {}
+        targets = {}
+        if shlib.lib.dwp:
+            targets["dwp"] = [DefaultInfo(default_output = shlib.lib.dwp)]
+        if shlib.lib.pdb:
+            targets[PDB_SUB_TARGET] = get_pdb_providers(pdb = shlib.lib.pdb, binary = shlib.lib.output)
 
         group = soname_to_group_mappings.get(soname)
         if group in readable_mappings:
@@ -928,6 +951,11 @@ def cxx_executable(ctx: AnalysisContext, impl_params: CxxRuleConstructorParams, 
                         "{}:{}[shared-libraries][{}][dwp]".format(ctx.label.path, ctx.label.name, soname)
                         for soname, shlib in str_soname_shlibs.items()
                         if shlib.lib.dwp
+                    ],
+                    "librariespdb": [
+                        "{}:{}[shared-libraries][{}][pdb]".format(ctx.label.path, ctx.label.name, soname)
+                        for soname, shlib in str_soname_shlibs.items()
+                        if shlib.lib.pdb
                     ],
                     "rpathtree": ["{}:{}[rpath-tree]".format(ctx.label.path, ctx.label.name)] if shared_libs_symlink_tree else [],
                 },
@@ -1158,14 +1186,7 @@ def _get_shared_library_symlink_deps(
         # Do not create a shared library symlink tree alongside the executable.
         pass
     elif impl_params.runtime_dependency_handling == RuntimeDependencyHandling("symlink"):
-        # Include all transitive runtime shared library deps in a symlink tree.
-        for linkable_node in linkable_graph.nodes.traverse():
-            if linkable_node.linkable == None:
-                continue
-            preferred_linkage = linkable_node.linkable.preferred_linkage
-            output_style = get_lib_output_style(link_strategy, preferred_linkage, PicBehavior("supported"))
-            if output_style == LibOutputStyle("shared_lib") and not linkable_node.linkable.stub:
-                shlib_deps.append(merge_shared_libraries(ctx.actions, node = linkable_node.linkable.shared_libs))
+        shlib_deps = get_runtime_shared_libraries(ctx.actions, linkable_graph, link_strategy)
     elif impl_params.runtime_dependency_handling == RuntimeDependencyHandling("symlink_single_level_only"):
         # Include only first-level (direct) runtime shared library deps in a symlink tree.
         for d in link_deps + impl_params.extra_link_roots:
@@ -1186,13 +1207,14 @@ def _link_into_executable(
     binary_linker_flags: list[typing.Any],
     opts: LinkOptions,
     build_info_json: Artifact | None = None,
+    link_groups_enabled: bool = False,
 ) -> _CxxLinkExecutableResult:
     if executable_name and binary_extension and executable_name.endswith(binary_extension):
         # don't append .exe if it already is .exe
         output_name = executable_name
     else:
         output_name = "{}{}".format(
-            executable_name if executable_name else get_cxx_executable_product_name(ctx, opts.has_hip_device_debug),
+            executable_name if executable_name else get_cxx_executable_product_name(ctx, opts.has_hip_device_debug, link_groups_enabled = link_groups_enabled),
             "." + binary_extension if binary_extension else "",
         )
     output = ctx.actions.declare_output(output_name, has_content_based_path = False)
@@ -1222,6 +1244,7 @@ def _link_into_executable(
             links = [LinkArgs(flags = executable_args.extra_link_args)] + opts.links,
         ),
         build_info_json = build_info_json,
+        link_groups_enabled = link_groups_enabled,
     )
 
     return _CxxLinkExecutableResult(
@@ -1236,7 +1259,7 @@ def _link_into_executable(
         extra_outputs = link_result.extra_outputs if link_result.extra_outputs else {},
     )
 
-def get_cxx_post_link_suffix(ctx: AnalysisContext, has_hip_device_debug: bool = False) -> str:
+def get_cxx_post_link_suffix(ctx: AnalysisContext, has_hip_device_debug: bool = False, link_groups_enabled: bool = False) -> str:
     """
     The suffix the linker's output must carry so that each post-link stage of
     `cxx_link_into` can strip the part it owns, leaving the canonical name.
@@ -1245,7 +1268,7 @@ def get_cxx_post_link_suffix(ctx: AnalysisContext, has_hip_device_debug: bool = 
     belongs to the stage that runs first.
     """
     suffix = ""
-    if cxx_stamp_build_info(ctx):
+    if cxx_stamp_build_info(ctx, link_groups_enabled = link_groups_enabled):
         suffix += PRE_STAMPED_SUFFIX
     if get_elf_sections(ctx):
         suffix += PRE_ADD_ELF_SECTIONS_SUFFIX
@@ -1255,8 +1278,8 @@ def get_cxx_post_link_suffix(ctx: AnalysisContext, has_hip_device_debug: bool = 
         suffix += PRE_BOLT_SUFFIX
     return suffix
 
-def get_cxx_executable_product_name(ctx: AnalysisContext, has_hip_device_debug: bool = False) -> str:
-    return ctx.label.name + get_cxx_post_link_suffix(ctx, has_hip_device_debug)
+def get_cxx_executable_product_name(ctx: AnalysisContext, has_hip_device_debug: bool = False, link_groups_enabled: bool = False) -> str:
+    return ctx.label.name + get_cxx_post_link_suffix(ctx, has_hip_device_debug, link_groups_enabled = link_groups_enabled)
 
 def _is_build_info_linker_flag(flag) -> bool:
     return flag.startswith("--build-info")

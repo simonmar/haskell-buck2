@@ -10,6 +10,7 @@
 
 package com.facebook.buck.android.exopackage
 
+import com.facebook.buck.android.ContentDigests
 import com.facebook.buck.core.util.log.Logger
 import com.facebook.buck.installer.android.AndroidInstallException
 import com.google.common.base.Splitter
@@ -22,8 +23,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
-import java.util.Optional
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentMap
@@ -43,7 +42,30 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
       userId: String?,
       allowFastDeploy: Boolean,
       packageName: String,
+  ): Boolean = installApkOnDevice(
+      apk,
+      installViaSd,
+      quiet,
+      verifyTempWritable,
+      stagedInstallMode,
+      userId,
+      allowFastDeploy,
+      packageName,
+      false,
+  )
+
+  override fun installApkOnDevice(
+      apk: File,
+      installViaSd: Boolean,
+      quiet: Boolean,
+      verifyTempWritable: Boolean,
+      stagedInstallMode: Boolean,
+      userId: String?,
+      allowFastDeploy: Boolean,
+      packageName: String,
+      forceQueryable: Boolean,
   ): Boolean {
+    val queryable = forceQueryable && sdkSupportsForceQueryable()
     val elapsed = measureTimeMillis {
       if (verifyTempWritable) {
         try {
@@ -57,17 +79,20 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
         }
       }
 
-      var installCommand: String
+      var installArgs: String
       // Fast path: use --fastdeploy on SDK-supported devices.
       // On any failure we fall back to a plain install.
       if (allowFastDeploy && !stagedInstallMode && sdkSupportsFastDeploy()) {
-        installCommand = buildInstallCommand(apk, true, stagedInstallMode, userId)
+        installArgs = buildInstallArgs(apk, true, stagedInstallMode, userId, queryable)
         try {
-          executeAdbCommandCatching(
-              installCommand,
+          executeInstallCatching(
+              installArgs,
               "Failed to install ${apk.name} with --fastdeploy.",
           )
           verifyInstalledApkMatches(apk, packageName)
+          if (queryable) {
+            verifyPackageQueryable(packageName)
+          }
           return@measureTimeMillis
         } catch (e: AndroidInstallException) {
           LOG.warn(
@@ -77,9 +102,9 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
         }
       }
 
-      installCommand = buildInstallCommand(apk, false, stagedInstallMode, userId)
+      installArgs = buildInstallArgs(apk, false, stagedInstallMode, userId, queryable)
       try {
-        executeAdbCommand(installCommand)
+        executeInstall(installArgs)
       } catch (e: AdbCommandFailedException) {
         val conflictingPackage = extractSignatureMismatchPackage(e.message)
         if (conflictingPackage == null) {
@@ -96,14 +121,17 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
             "uninstall $conflictingPackage",
             "Failed to uninstall $conflictingPackage while recovering from a signature mismatch.",
         )
-        executeAdbCommandCatching(
-            installCommand,
+        executeInstallCatching(
+            installArgs,
             "Failed to install ${apk.name} after uninstalling $conflictingPackage.",
         )
       }
 
       if (!stagedInstallMode) {
         verifyInstalledApkMatches(apk, packageName)
+        if (queryable) {
+          verifyPackageQueryable(packageName)
+        }
       }
     }
     val userSuffix = if (userId != null) " for user $userId" else ""
@@ -115,23 +143,23 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
   }
 
   /**
-   * Verifies that the apk installed for [packageName] matches [apk] byte-for-byte (adb stores it
-   * verbatim). Always throws [AndroidInstallException] on failure: tagged
+   * Verifies that the apk installed for [packageName] is [apk], by signature manifest digest (see
+   * [compareInstalledApk]). Always throws [AndroidInstallException] on failure: tagged
    * [AndroidInstallErrorTag.INSTALLED_APK_MISMATCH] if the package is absent or the on-device apk
    * differs, and tagged [AndroidInstallErrorTag.ADB_COMMAND_FAILED] if the on-device apk cannot be
    * read back.
    */
   private fun verifyInstalledApkMatches(apk: File, packageName: String) {
-    val installedApk =
-        getPackageInfo(packageName).orElseThrow {
-          AndroidInstallException.installedApkMismatch(
-              "Install of ${apk.name} could not be verified: $packageName is not present on the" +
-                  " device after installing.",
-          )
-        }
-    val installedHash =
+    val installed =
         try {
-          getContentHash(installedApk.apkPath)
+          // By manifest digest rather than MD5, which reads the whole apk on the device and takes
+          // seconds for a large one. The digest is enough: on API 24+ the package manager verifies
+          // the v2 signature, which covers every byte of the apk's entries, META-INF/MANIFEST.MF
+          // and the .SF included (below API 24 it verifies v1, which ties each entry to the
+          // manifest and the manifest to the .SF). apksig signs v1 and v2 over the same entries,
+          // so an installed apk whose .SF names the local apk's manifest digest has the local
+          // apk's entries.
+          compareInstalledApk(packageName, apk)
         } catch (e: AdbCommandFailedException) {
           throw AndroidInstallException.adbCommandFailedException(
               "Could not read the on-device apk for $packageName to verify the install of" +
@@ -139,39 +167,122 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
               e.message,
           )
         }
-    val localApkHash = sha256Hex(apk)
-    if (!installedHash.equals(localApkHash, ignoreCase = true)) {
-      throw AndroidInstallException.installedApkMismatch(
-          "Install of ${apk.name} could not be verified: the on-device apk for $packageName does" +
-              " not match the local apk after installing.",
+    when (installed) {
+      AndroidDevice.InstalledApk.ABSENT ->
+          throw AndroidInstallException.installedApkMismatch(
+              "Install of ${apk.name} could not be verified: $packageName is not present on the" +
+                  " device after installing.",
+          )
+      AndroidDevice.InstalledApk.DIFFERENT ->
+          throw AndroidInstallException.installedApkMismatch(
+              "Install of ${apk.name} could not be verified: the on-device apk for $packageName" +
+                  " does not match the local apk after installing.",
+          )
+      AndroidDevice.InstalledApk.SAME -> Unit
+    }
+  }
+
+  private fun verifyPackageQueryable(packageName: String) {
+    val visible =
+        try {
+          isPackageQueryable(packageName)
+        } catch (e: AdbCommandFailedException) {
+          throw AndroidInstallException.adbCommandFailedException(
+              "Could not verify package queryability for $packageName.",
+              e.message,
+          )
+        }
+    if (!visible) {
+      throw AndroidInstallException.adbCommandFailedException(
+          "Install did not make $packageName queryable.",
+          null,
       )
     }
   }
 
   @Throws(Exception::class)
-  override fun getContentHash(path: String): String {
-    val output = executeAdbShellCommand("sha256sum $path").trim()
-    val hash = output.split(Regex("\\s+")).first()
-    // `sha256sum` can report an error on stdout (e.g. a missing file) while adb still exits 0, so
-    // the first token is not always a digest. Treat any non-hex output as a read failure so the
-    // caller surfaces ADB_COMMAND_FAILED rather than a misleading apk mismatch.
-    if (!hash.matches(Regex("[0-9a-fA-F]{64}"))) {
-      throw AdbCommandFailedException("sha256sum returned unexpected output for $path: \"$output\"")
+  override fun compareInstalledApk(packageName: String, apk: File): AndroidDevice.InstalledApk {
+    val installed = readInstalledApk(packageName)
+    val installedApkPath = installed.path ?: return AndroidDevice.InstalledApk.ABSENT
+    if (installed.manifestDigest != null) {
+      try {
+        val localDigest = ContentDigests.getJarManifestDigest(apk.path)
+        LOG.info("Installed APK manifest digest: ${installed.manifestDigest}, local: $localDigest")
+        return if (installed.manifestDigest == localDigest) AndroidDevice.InstalledApk.SAME
+        else AndroidDevice.InstalledApk.DIFFERENT
+      } catch (e: Exception) {
+        // A local apk without a v1 signature only means the cheap comparison is unavailable.
+        LOG.info(
+            "Could not read the local APK manifest digest; comparing content hashes: ${e.message}",
+        )
+      }
+    } else {
+      LOG.info("Could not read the installed APK manifest digest; comparing content hashes")
     }
-    return hash
+    val installedHash = getContentHash(installedApkPath)
+    return if (installedHash.equals(ContentDigests.getContentHash(apk), ignoreCase = true))
+        AndroidDevice.InstalledApk.SAME
+    else AndroidDevice.InstalledApk.DIFFERENT
   }
 
-  private fun sha256Hex(file: File): String {
-    val digest = MessageDigest.getInstance("SHA-256")
-    file.inputStream().use { input ->
-      val buffer = ByteArray(8192)
-      var read = input.read(buffer)
-      while (read >= 0) {
-        digest.update(buffer, 0, read)
-        read = input.read(buffer)
-      }
+  /** The base apk installed for a package, and the manifest digest from its signature file. */
+  private data class InstalledApkInfo(val path: String?, val manifestDigest: String?)
+
+  /**
+   * The base apk installed for [packageName] and its manifest digest, read in one adb call. The
+   * path is null if the package is not installed; the digest is null whenever it cannot be read:
+   * API 27 and below ship no `unzip`, and an apk signed without v1 has no signature file. Throws
+   * [AdbCommandFailedException] if the read did not run.
+   */
+  private fun readInstalledApk(packageName: String): InstalledApkInfo {
+    // Interpolated into a shell command.
+    require(PACKAGE_NAME_PATTERN.matches(packageName)) { "Not a package name: $packageName" }
+    // `pm path` prints one `package:<path>` line per installed apk, base first, and nothing for a
+    // package that is not installed. Failing is the normal answer for an absent package, so the
+    // exit status says nothing; the output does.
+    val output = executeAdbShellCommand(
+        "for l in \$(pm path $packageName); do case \$l in package:*) p=\${l#package:}; break;; " +
+            "esac; done; echo path:\$p; [ -n \"\$p\" ] && " +
+            "e=\$(unzip -l \$p | grep -E -o 'META-INF/[A-Z]+\\.SF' | head -n 1) && " +
+            "[ -n \"\$e\" ] && unzip -p \$p \$e | " +
+            "grep -E 'SHA1-Digest-Manifest:|SHA-256-Digest-Manifest:'",
+        ignoreFailure = true,
+    )
+    val lines = output.lineSequence().map { it.trim() }
+    // The shell prints the line whether or not the package is installed, so without it adb never
+    // ran the shell: the device is unreachable, not the package absent.
+    // Sample output:
+    // path:/data/app/~~Gh3MOkxaUsVYrhFZfl3NDA==/com.facebook.katana-zgS2JLHjTQj7ORFmV8IQzA==/base.apk
+    // SHA-256-Digest-Manifest: TeTQY5Ep68Fgo+lZsGuwXdTZ+Vae3HQo8ScyKH2fjB8=
+    val pathLine =
+        lines.firstOrNull { it.startsWith("path:") }
+            ?: throw AdbCommandFailedException(
+                "Could not read the installed apk of $packageName: \"$output\"",
+            )
+    val path = pathLine.removePrefix("path:").takeIf { it.isNotEmpty() }
+    // The first digest, as `ContentDigests.getJarManifestDigest` reads it locally.
+    val digest =
+        lines
+            .firstOrNull {
+              it.startsWith("SHA1-Digest-Manifest:") || it.startsWith("SHA-256-Digest-Manifest:")
+            }
+            ?.substringAfter(":")
+            ?.trim()
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9+/]+={0,2}")) }
+    return InstalledApkInfo(path, digest)
+  }
+
+  @Throws(Exception::class)
+  override fun getContentHash(path: String): String {
+    val output = executeAdbShellCommand("md5sum $path").trim()
+    val hash = output.split(Regex("\\s+")).first()
+    // `md5sum` can report an error on stdout (e.g. a missing file) while adb still exits 0, so
+    // the first token is not always a digest. Treat any non-hex output as a read failure so the
+    // caller surfaces ADB_COMMAND_FAILED rather than a misleading apk mismatch.
+    if (!hash.matches(Regex("[0-9a-fA-F]{32}"))) {
+      throw AdbCommandFailedException("md5sum returned unexpected output for $path: \"$output\"")
     }
-    return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    return hash
   }
 
   /**
@@ -188,17 +299,65 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
     }
   }
 
-  private fun buildInstallCommand(
+  private fun buildInstallArgs(
       apk: File,
       fastDeploy: Boolean,
       stagedInstallMode: Boolean,
       userId: String?,
+      forceQueryable: Boolean,
   ): String = buildString {
-    append("install -r -d")
+    append("-r -d")
+    if (forceQueryable) append(" --force-queryable")
     if (fastDeploy) append(" --fastdeploy")
     if (stagedInstallMode) append(" --staged")
     if (userId != null) append(" --user $userId")
     append(" ${apk.absolutePath}")
+  }
+
+  @Throws(Exception::class)
+  override fun isPackageQueryable(packageName: String): Boolean {
+    require(packageName.matches(Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*"))) {
+      "Invalid package name: $packageName"
+    }
+    if (!sdkSupportsForceQueryable()) {
+      return true
+    }
+    val lines = executeAdbShellCommand("dumpsys package queries $packageName").lines()
+    val queries = lines.indexOfFirst { it.trim() == "Queries:" }
+    if (queries >= 0 && lines.getOrNull(queries + 1)?.trim() == "DISABLED") {
+      return true
+    }
+    val start = lines.indexOfFirst {
+      it.trim() == "queries via forceQueryable:" || it.trim() == "forceQueryable:"
+    }
+    val end = lines.indexOfFirst { it.trim() == "queries via package name:" }
+    if (
+        start < 0 &&
+            queries >= 0 &&
+            end > queries &&
+            lines.subList(queries + 1, end).any { it.trim().startsWith("system apps queryable:") }
+    ) {
+      return false
+    }
+    if (queries < 0 || start <= queries || end <= start) {
+      throw AdbCommandFailedException("Could not read the forceQueryable set for $packageName")
+    }
+    return lines.subList(start + 1, end).any { line ->
+      line.trim().removeSurrounding("[", "]").split(',').any { it.trim() == packageName }
+    }
+  }
+
+  private fun sdkSupportsForceQueryable(): Boolean {
+    val sdkVersion =
+        try {
+          getProperty("ro.build.version.sdk").toInt()
+        } catch (e: Exception) {
+          throw AndroidInstallException.adbCommandFailedException(
+              "Unable to determine SDK version for --force-queryable.",
+              e.message,
+          )
+        }
+    return sdkVersion >= MIN_SDK_VERSION_FOR_FORCE_QUERYABLE
   }
 
   private fun sdkSupportsFastDeploy(): Boolean {
@@ -242,7 +401,7 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
     val elapsed = measureTimeMillis {
       try {
         val installArgs = "--apex ${if (softRebootAvailable) "--force-non-staged" else ""}".trim()
-        executeAdbCommand("install $installArgs ${apex.absolutePath}")
+        executeInstall("$installArgs ${apex.absolutePath}")
       } catch (e: AdbCommandFailedException) {
         if ((e.message ?: "").contains("INSTALL_FAILED_VERIFICATION_FAILURE: Staged session ")) {
           throw AndroidInstallException.rebootRequired(
@@ -258,8 +417,8 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
             )
         ) {
           // try install again without --force-non-staged
-          executeAdbCommandCatching(
-              "install -d --apex ${apex.absolutePath}",
+          executeInstallCatching(
+              "-d --apex ${apex.absolutePath}",
               "Failed to install ${apex.name}.",
           )
           throw AndroidInstallException.rebootRequired(
@@ -425,40 +584,8 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
   }
 
   @Throws(Exception::class)
-  override fun getPackageInfo(packageName: String): Optional<PackageInfo> {
-    val output: String =
-        try {
-          executeAdbShellCommand("pm path $packageName")
-        } catch (e: AdbCommandFailedException) {
-          LOG.warn("Failed to get package info for $packageName: ${e.message}")
-          return Optional.empty()
-        }
-    // `pm path` prints one `package:<path>` line per installed apk (base plus any config splits),
-    // and prints nothing for a package that is not installed. Use the base apk (first line); treat
-    // output with no `package:` line as "not installed".
-    val apkPath =
-        output
-            .lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("package:") }
-            ?.removePrefix("package:") ?: return Optional.empty()
-    return Optional.of(PackageInfo(apkPath, "", ""))
-  }
-
-  @Throws(Exception::class)
   override fun uninstallPackage(packageName: String) {
     executeAdbCommandCatching("uninstall $packageName", "Failed to uninstall $packageName.")
-  }
-
-  @Throws(Exception::class)
-  override fun getApkManifestDigest(packagePath: String): String {
-    val entry: String =
-        executeAdbShellCommand("unzip -l $packagePath | grep -E -o 'META-INF/[A-Z]+\\.SF'").trim()
-    val result: String = executeAdbShellCommand(
-        "unzip -p $packagePath $entry | grep -E 'SHA1-Digest-Manifest:|SHA-256-Digest-Manifest:'",
-    )
-    val (_, digest) = result.split(":", limit = 2)
-    return digest.trim()
   }
 
   @Throws(Exception::class)
@@ -655,13 +782,11 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
   @Throws(Exception::class)
   override fun getDeviceAbis(): List<String> {
     val abiListProperty = getProperty("ro.product.cpu.abilist")
-    if (abiListProperty.isNotEmpty()) {
-      return abiListProperty.split(',')
-    } else {
-      return listOf(getProperty("ro.product.cpu.abi"), getProperty("ro.product.cpu.abi2"))
-          .filter { it.isEmpty() }
-          .takeIf { it.isNotEmpty() } ?: throw AndroidInstallException.deviceAbiUnknown()
+    if (abiListProperty.isEmpty()) {
+      throw AndroidInstallException.deviceAbiUnknown()
     }
+    // Trimmed like AdbHelper.deviceAbisBySerial: " armeabi-v7a" matches no ABI directory.
+    return abiListProperty.split(',').map { it.trim() }.filter { it.isNotEmpty() }
   }
 
   @Throws(Exception::class)
@@ -702,11 +827,29 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
   }
 
   override fun setDebugAppPackageName(packageName: String?): Boolean {
-    if (packageName != null) {
+    if (packageName != null && !isPersistentDebugApp(packageName)) {
       executeAdbShellCommand(adbUtils.getAmSetDebugAppCommand(packageName))
     }
     return true
   }
+
+  /**
+   * Whether [packageName] is already the persistent debug app, not waiting for a debugger: the
+   * state `am set-debug-app --persistent` writes. That command force-stops the package even when it
+   * changes nothing, so it runs only when this is false. A query that adb reports as failed counts
+   * as false; if adb cannot run at all, the error propagates, as it would from `am set-debug-app`.
+   */
+  private fun isPersistentDebugApp(packageName: String): Boolean =
+      try {
+        readGlobalSetting("debug_app") == packageName &&
+            readGlobalSetting("wait_for_debugger") in setOf("0", "null")
+      } catch (e: AdbCommandFailedException) {
+        LOG.info("Could not read the debug app settings: ${e.message}")
+        false
+      }
+
+  private fun readGlobalSetting(name: String): String =
+      executeAdbShellCommand("settings get global $name").trim()
 
   override fun enableAppLinks(packageName: String?) {
     if (packageName != null) {
@@ -714,14 +857,12 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
     }
   }
 
-  override fun getDiskSpace(humanReadable: Boolean): List<String> {
-    // `-k` rather than a bare `df`: POSIX leaves the default block size to the implementation, so
-    // the unit has to be pinned for the numbers to mean anything.
-    val units = if (humanReadable) "-h" else "-k"
+  override fun getDiskSpace(): List<String> {
     try {
-      val result: String = executeAdbShellCommand("df $units /data | awk '{print \$2, \$3, \$4}'")
-      val (size, used, available) = result.lines()[1].split(" ", limit = 3)
-      return listOf(size, used, available)
+      // API 27 and below ship no `awk`. The toolbox `df` of API 23 and below rejects `-h` as a
+      // path, printing an error line ahead of the row. The `/data` row is always the last line.
+      val result: String = executeAdbShellCommand("df -h /data")
+      return result.lines().last { it.isNotBlank() }.trim().split(Regex("\\s+")).subList(1, 4)
     } catch (e: Exception) {
       LOG.warn("Failed to get disk space: $e")
       return listOf("_", "_", "_")
@@ -803,6 +944,42 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
     }
   }
 
+  /**
+   * Runs `adb install` with [installArgs] and fails it when the package manager reports failure,
+   * which adb does not always turn into a non-zero exit (on API 23 it exits 0). The first verdict
+   * line decides: one starting with `Success`, or one that is entirely `Failure [CODE]` or `Failure
+   * [CODE: detail]`. Without a verdict line the exit code alone decides, since some versions print
+   * none on success and adb adds lines of its own around the verdict.
+   */
+  private fun executeInstall(installArgs: String): String {
+    val command = "install $installArgs"
+    val output = executeAdbCommand(command)
+    // adb prints a verdict per attempt: a device that refuses an incremental install reports
+    // Failure, then adb retries as a streamed install and reports its own verdict. The last one is
+    // the outcome.
+    val verdict =
+        output
+            .lineSequence()
+            .map { it.trim() }
+            .lastOrNull {
+              it.startsWith("Success") || INSTALL_FAILURE_LINE.matches(it)
+            }
+    if (verdict != null && !verdict.startsWith("Success")) {
+      throw AdbCommandFailedException(
+          "Executing 'adb $command' on $serialNumber reported a failure.\nOutput:\n$output",
+      )
+    }
+    return output
+  }
+
+  private fun executeInstallCatching(installArgs: String, message: String): String {
+    try {
+      return executeInstall(installArgs)
+    } catch (e: AdbCommandFailedException) {
+      throw AndroidInstallException.adbCommandFailedException(message, e.message)
+    }
+  }
+
   private fun executeAdbCommandCatching(command: String, message: String): String {
     try {
       return adbUtils.executeAdbCommand(command, serialNumber)
@@ -824,8 +1001,11 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
     // --fastdeploy is only supported on Android 10+ (API 29+)
     // https://developer.android.com/tools/releases/platform-tools#2905_october_2019
     private const val MIN_SDK_VERSION_FOR_FASTDEPLOY = 29
+    private const val MIN_SDK_VERSION_FOR_FORCE_QUERYABLE = 30
 
     private const val INSTALL_FAILED_UPDATE_INCOMPATIBLE = "INSTALL_FAILED_UPDATE_INCOMPATIBLE"
+
+    private val INSTALL_FAILURE_LINE = Regex("Failure\\s+\\[(([^:]*)(:.*)?)\\]")
 
     // Matches the package name in adb's signature-mismatch message, which is phrased as either
     // "Existing package <pkg> signatures do not match ..." or "Package <pkg> signatures do not

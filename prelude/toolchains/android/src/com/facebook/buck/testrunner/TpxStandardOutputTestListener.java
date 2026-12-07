@@ -12,6 +12,7 @@ package com.facebook.buck.testrunner;
 
 import com.facebook.buck.testresultsoutput.TestResultsOutputEvent.TestStatus;
 import com.facebook.buck.testresultsoutput.TestResultsOutputSender;
+import com.facebook.infer.annotation.Nullsafe;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -20,13 +21,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 
 /**
  * TpxStandardOutputTestListener sends test results to the TPX standard output format. Meant to be
  * shared between different Java test runners that may need to implement specific interfaces.
  */
+@Nullsafe(Nullsafe.Mode.LOCAL)
 public class TpxStandardOutputTestListener {
   private final TestResultsOutputSender sender;
+  private final Map<String, String> resultMetadata;
 
   private Map<String, TestIdentifierStatus> testIdentifierStatuses = new HashMap<>();
   private Set<String> finishedTests = new HashSet<>();
@@ -36,8 +40,8 @@ public class TpxStandardOutputTestListener {
 
   private class TestIdentifierStatus {
     private long startTime;
-    private String trace;
-    private TestStatus status;
+    private @Nullable String trace;
+    private @Nullable TestStatus status;
 
     public TestIdentifierStatus(long startTime) {
       this.startTime = startTime;
@@ -60,7 +64,13 @@ public class TpxStandardOutputTestListener {
   }
 
   public TpxStandardOutputTestListener(TestResultsOutputSender sender) {
+    this(sender, Collections.emptyMap());
+  }
+
+  public TpxStandardOutputTestListener(
+      TestResultsOutputSender sender, Map<String, String> resultMetadata) {
     this.sender = sender;
+    this.resultMetadata = resultMetadata;
   }
 
   /**
@@ -169,7 +179,8 @@ public class TpxStandardOutputTestListener {
   public void testOmitted(String identifier, String reason) {
     long currentTime = System.currentTimeMillis();
     sender.sendTestStart(identifier, currentTime);
-    sender.sendTestFinish(identifier, TestStatus.OMIT, currentTime, 0, Optional.of(reason));
+    sender.sendTestFinish(
+        identifier, TestStatus.OMIT, currentTime, 0, Optional.of(reason), resultMetadata);
   }
 
   /**
@@ -230,7 +241,8 @@ public class TpxStandardOutputTestListener {
         resultStatus,
         endedTime,
         duration,
-        Optional.ofNullable(testIdentifierStatus.trace));
+        Optional.ofNullable(testIdentifierStatus.trace),
+        resultMetadata);
   }
 
   /**

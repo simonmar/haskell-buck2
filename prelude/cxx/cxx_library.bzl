@@ -8,7 +8,7 @@
 
 load(
     "@prelude//:artifact_tset.bzl",
-    "ArtifactTSet",  # @unused Used as a type
+    "ArtifactTSet",
     "make_artifact_tset",
 )
 load("@prelude//:attrs_validators.bzl", "get_attrs_validation_specs")
@@ -45,10 +45,12 @@ load(
     "CPrecompiledHeaderInfo",
     "CxxPrecompiledHeader",
     "cxx_attr_precompiled_headers",
+    "header_map_key",
 )
 load(
     "@prelude//ide_integrations/xcode:argsfiles.bzl",
     "XCODE_ARGSFILES_SUB_TARGET",
+    "XCODE_COMPILER_FLAGS_SUB_TARGET",
 )
 load(
     "@prelude//ide_integrations/xcode:data.bzl",
@@ -81,7 +83,7 @@ load(
     "LinkInfos",
     "LinkOrdering",
     "LinkStrategy",
-    "LinkableFlavor",  # @unused Used as a type
+    "LinkableFlavor",
     "LinkedObject",
     "ObjectsLinkable",
     "SharedLibLinkable",
@@ -143,6 +145,7 @@ load(
     ":argsfiles.bzl",
     "ARGSFILES_SUBTARGET",
     "get_argsfiles_output",
+    "get_xcode_compiler_flags_output",
 )
 load(":bitcode.bzl", "BitcodeBundle", "BitcodeBundleInfo", "BitcodeTSet", "make_bitcode_bundle")
 load(
@@ -160,15 +163,17 @@ load(
     "create_compile_cmds",
     "cxx_objects_sub_targets",
     "precompile_cxx",
+    "toolchain_has_flavor_flags",
     "toolchain_supports_flavor",
 )
 load(
     ":compile_types.bzl",
     "CxxCompileCommandOutput",
     "CxxCompileFlavor",
-    "CxxCompileOutput",  # @unused Used as a type
+    "CxxCompileOutput",
     "CxxExtension",
     "CxxSrcCompileCommand",
+    "CxxSrcPrecompileCommand",
 )
 load(":cxx_context.bzl", "get_cxx_platform_info", "get_cxx_toolchain_info")
 load(":cxx_utility.bzl", "cxx_attrs_get_allow_cache_upload")
@@ -207,7 +212,7 @@ load(
 load(
     ":cxx_types.bzl",
     "CxxLibraryInfo",
-    "CxxRuleConstructorParams",  # @unused Used as a type
+    "CxxRuleConstructorParams",
 )
 load(":diagnostics.bzl", "check_sub_target")
 load(":gcno.bzl", "GcnoFilesInfo")
@@ -215,7 +220,7 @@ load(":hip_debug_extract.bzl", "PRE_EXTRACT_SUFFIX", "hip_debug_extract_availabl
 load(":index_store.bzl", "IndexStoreInfo", "create_index_store_subtargets_and_provider")
 load(
     ":link.bzl",
-    "CxxLinkResult",  # @unused Used as a type
+    "CxxLinkResult",
     "CxxLinkerMapData",
     "cxx_link_shared_library",
     "link_args_have_hip_device_debug",
@@ -223,6 +228,7 @@ load(
 load(
     ":link_groups.bzl",
     "BuildLinkGroupsContext",
+    "LINK_GROUPS_INFO_SUB_TARGET",
     "LINK_GROUP_MAP_DATABASE_SUB_TARGET",
     "collect_linkables",
     "get_filtered_labels_to_links_map",
@@ -232,6 +238,7 @@ load(
     "get_link_group_info",
     "get_link_group_map_json",
     "get_link_group_preferred_linkage",
+    "get_link_groups_info_json",
 )
 load(
     ":link_types.bzl",
@@ -251,19 +258,21 @@ load(
 )
 load(
     ":preprocessor.bzl",
-    "CPreprocessor",  # @unused Used as a type
+    "CPreprocessor",
     "CPreprocessorArgs",
     "CPreprocessorForTestsInfo",
-    "CPreprocessorInfo",  # @unused Used as a type
+    "CPreprocessorInfo",
     "cxx_exported_preprocessor_info",
     "cxx_inherited_preprocessor_infos",
     "cxx_merge_cpreprocessors",
     "cxx_private_preprocessor_info",
 )
-load(
-    ":shared_library_interface.bzl",
-    "shared_library_interface",
-)
+
+# Interface modes in which the library's own link action yields the interface.
+_INTERFACE_FROM_LIBRARY_LINK_MODES = [
+    ShlibInterfacesMode("stub_from_linker_invocation"),
+    ShlibInterfacesMode("stub_from_library"),
+]
 
 # A possible output of a `cxx_library`. This could be an archive or a shared library. Generally for an archive
 # it represents just the sources of the library target itself, while a shared library will bundle multiple libraries
@@ -370,10 +379,13 @@ _CxxCompiledSourcesOutput = record(
     pic_optimized = field([_CxxLibraryCompileOutput, None]),
     # PIC debuggable compile outputs
     pic_debuggable = field([_CxxLibraryCompileOutput, None]),
+    # PIC compile outputs built with light/reduced optimizations (Experimental)
+    pic_light_opt_exp = field([_CxxLibraryCompileOutput, None]),
     # Non PIC compile outputs
     non_pic = field([_CxxLibraryCompileOutput, None]),
     # Header unit outputs
     header_unit_preprocessors = field(list[CPreprocessor]),
+    precompile_cmds = field(list[CxxSrcPrecompileCommand]),
 )
 
 # The outputs of a cxx_library_parameterized rule.
@@ -521,7 +533,7 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
 
     preferred_linkage = cxx_attr_preferred_linkage(ctx)
 
-    exported_needs_coverage = build_exported_needs_coverage(ctx, deps_all_exported_first)
+    compilation_needs_coverage = build_exported_needs_coverage(ctx, deps_all_exported_first)
     compiled_srcs = cxx_compile_srcs(
         actions = ctx.actions,
         target_label = ctx.label,
@@ -533,11 +545,18 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
         inherited_exported_preprocessor_infos = inherited_exported_preprocessor_infos,
         preferred_linkage = preferred_linkage,
         compile_pch = compile_pch,
-        add_coverage_instrumentation_compiler_flags = needs_coverage(exported_needs_coverage),
+        add_coverage_instrumentation_compiler_flags = needs_coverage(compilation_needs_coverage),
     )
 
     sub_targets = {}
     providers = []
+
+    for name, preprocessor in (
+        ("private-header-map", own_non_exported_preprocessor_info),
+        ("exported-header-map", own_exported_preprocessor_info),
+    ):
+        for header_map in preprocessor.args.header_maps:
+            sub_targets[name] = [DefaultInfo(default_output = header_map)]
 
     attr_validation_specs = get_attrs_validation_specs(ctx)
     if attr_validation_specs:
@@ -584,6 +603,11 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
 
         providers.append(pch_provider)
 
+    # Callers see exported headers; PCHs and reexport_all_header_dependencies can also expose private headers.
+    if impl_params.coverage_profile_list_srcs and not compile_pch and not impl_params.precompiled_header and not _attr_reexport_all_header_dependencies(ctx):
+        exported_needs_coverage = build_exported_needs_coverage(ctx, exported_deps)
+    else:
+        exported_needs_coverage = compilation_needs_coverage
     providers.append(exported_needs_coverage)
 
     if len(ctx.attrs.tests) > 0 and impl_params.generate_providers.preprocessor_for_tests:
@@ -598,6 +622,9 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
         sub_targets[ARGSFILES_SUBTARGET] = [get_argsfiles_output(ctx, compiled_srcs.compile_cmds.argsfiles.relative, ARGSFILES_SUBTARGET)]
     if impl_params.generate_sub_targets.xcode_data:
         sub_targets[XCODE_ARGSFILES_SUB_TARGET] = [get_argsfiles_output(ctx, compiled_srcs.compile_cmds.argsfiles.xcode, XCODE_ARGSFILES_SUB_TARGET)]
+        sub_targets[XCODE_COMPILER_FLAGS_SUB_TARGET] = [
+            get_xcode_compiler_flags_output(ctx, compiled_srcs.compile_cmds.argsfiles.xcode, XCODE_COMPILER_FLAGS_SUB_TARGET)
+        ]
 
     if impl_params.generate_sub_targets.clang_remarks:
         if compiled_srcs.non_pic and compiled_srcs.non_pic.clang_remarks:
@@ -720,7 +747,12 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
     # comp_db_compile_cmds can include header files being compiled as C++ which should not be exposed in the [compilation-database] subtarget
     comp_db_info = None
     if impl_params.generate_providers.compilation_database:
-        comp_db_info = make_compilation_db_info(compiled_srcs.compile_cmds.comp_db_compile_cmds, get_cxx_toolchain_info(ctx), get_cxx_platform_info(ctx))
+        comp_db_info = make_compilation_db_info(
+            src_compile_cmds = compiled_srcs.compile_cmds.comp_db_compile_cmds,
+            precompile_cmds = compiled_srcs.precompile_cmds,
+            toolchain_info = get_cxx_toolchain_info(ctx),
+            platform_info = get_cxx_platform_info(ctx),
+        )
         providers.append(comp_db_info)
 
     # Link Groups
@@ -751,7 +783,7 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
 
     frameworks_linkable = apple_create_frameworks_linkable(ctx)
     swiftmodule_linkable = impl_params.swiftmodule_linkable
-    dep_infos, link_group_map, link_execution_preference = _get_shared_library_links(
+    shared_library_links = _get_shared_library_links(
         ctx,
         partial(reduce_linkable_graph, deps_linkable_graph),
         link_group,
@@ -764,9 +796,12 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
         frameworks_linkable,
         swiftmodule_linkable,
         force_static_follows_dependents = impl_params.link_groups_force_static_follows_dependents,
+        link_groups_info_extras = impl_params.generate_sub_targets.xcode_data,
     )
-    if impl_params.generate_sub_targets.link_group_map and link_group_map:
-        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = [link_group_map]
+    if impl_params.generate_sub_targets.link_group_map and shared_library_links.link_group_map_database:
+        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = [shared_library_links.link_group_map_database]
+    if shared_library_links.link_groups_info:
+        sub_targets[LINK_GROUPS_INFO_SUB_TARGET] = [shared_library_links.link_groups_info]
 
     extra_static_linkables = []
     if frameworks_linkable:
@@ -779,10 +814,10 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
         impl_params = impl_params,
         compiled_srcs = compiled_srcs,
         preferred_linkage = preferred_linkage,
-        dep_infos = dep_infos,
+        dep_infos = shared_library_links.link_args,
         extra_static_linkables = extra_static_linkables,
         gnu_use_link_groups = cxx_is_gnu(ctx) and bool(link_group_mappings),
-        link_execution_preference = link_execution_preference,
+        link_execution_preference = shared_library_links.link_execution_preference,
         compile_pch = compile_pch,
     )
     shared_libs = create_flavored_shared_libraries(ctx, library_outputs.solibs)
@@ -824,6 +859,11 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
 
             if impl_params.generate_sub_targets.link_style_outputs:
                 if output:
+                    # Expose non-default flavor outputs (e.g. `optimized`) as nested
+                    # sub-targets: `:lib[static-pic][optimized]`.
+                    for flavor, flavor_output in library_outputs.outputs.get(output_style, {}).items():
+                        if flavor != LinkableFlavor("default") and flavor_output.default != None:
+                            output_style_sub_targets[flavor.value] = [DefaultInfo(default_output = flavor_output.default)]
                     sub_targets[subtarget_for_output_style(output_style)] = [
                         DefaultInfo(
                             default_output = output.default,
@@ -1092,10 +1132,7 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
         for records in propagated_preprocessor.set.traverse():
             for record in records:
                 for header in record.headers:
-                    header_path = header.name
-                    if header.namespace:
-                        header_path = paths.join(header.namespace, header_path)
-                    header_symlink_mapping[paths.normalize(header_path)] = header.artifact
+                    header_symlink_mapping[paths.normalize(header_map_key(header))] = header.artifact
 
                 all_include_dirs = record.include_dirs + (record.system_include_dirs.include_dirs if record.system_include_dirs else [])
                 for header in record.raw_headers:
@@ -1191,6 +1228,31 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
                     hip_arch_debug_files = compiled_srcs.pic.hip_arch_debug_files,
                     metadata = cxx_attr_dep_metadata(ctx),
                 ),
+                light_opt_exp = LinkInfo(
+                    pre_flags = linker_flags.flags + linker_flags.exported_flags,
+                    post_flags = linker_flags.post_flags + linker_flags.exported_post_flags,
+                    linkables = [
+                        ObjectsLinkable(
+                            objects = compiled_srcs.pic_light_opt_exp.objects,
+                            linker_type = linker_type,
+                            link_whole = True,
+                        )
+                    ],
+                    external_debug_info = make_artifact_tset(
+                        actions = ctx.actions,
+                        label = ctx.label,
+                        artifacts = (
+                            compiled_srcs.pic_light_opt_exp.external_debug_info
+                            + (compiled_srcs.pic_light_opt_exp.objects if compiled_srcs.pic_light_opt_exp.objects_have_external_debug_info else [])
+                        ),
+                        children = impl_params.additional.static_external_debug_info,
+                    ),
+                    has_hip_device_debug = compiled_srcs.pic_light_opt_exp.has_hip_device_debug,
+                    hip_arch_debug_files = compiled_srcs.pic_light_opt_exp.hip_arch_debug_files,
+                    metadata = cxx_attr_dep_metadata(ctx),
+                )
+                if compiled_srcs.pic_light_opt_exp
+                else None,
             ),
             deps = deps_all_non_exported_first,
         )
@@ -1603,21 +1665,20 @@ def cxx_compile_srcs(
 
     # Define header unit.
     header_unit_preprocessors = []
+    precompile_cmds = []
     if own_exported_preprocessors:
         header_preprocessor_info = cxx_merge_cpreprocessors(
             actions,
             own_exported_preprocessors,
             inherited_exported_preprocessor_infos,
         )
-        header_unit_preprocessors.extend(
-            precompile_cxx(
-                actions = actions,
-                target_label = target_label,
-                toolchain = cxx_toolchain_info,
-                impl_params = impl_params,
-                preprocessors = own_exported_preprocessors,
-                header_preprocessor_info = header_preprocessor_info,
-            )
+        header_unit_preprocessors, precompile_cmds = precompile_cxx(
+            actions = actions,
+            target_label = target_label,
+            toolchain = cxx_toolchain_info,
+            impl_params = impl_params,
+            preprocessors = own_exported_preprocessors,
+            header_preprocessor_info = header_preprocessor_info,
         )
 
     # Define object files.
@@ -1696,6 +1757,35 @@ def cxx_compile_srcs(
                 has_content_based_path = impl_params.use_content_based_paths,
             )
 
+    # Only create the light_opt_exp compile outputs if there are flags for it.
+    # For example, some flags may not work on the .cu extensions.
+    pic_light_opt_exp = None
+    if toolchain_supports_flavor(cxx_toolchain_info, CxxCompileFlavor("light_opt_exp")) and toolchain_has_flavor_flags(
+        cxx_toolchain_info, CxxCompileFlavor("light_opt_exp"), extensions = compile_cmd_output.base_compile_cmds.keys()
+    ):
+        light_opt_exp_cxx_outs = compile_cxx(
+            actions = actions,
+            target_label = target_label,
+            toolchain = cxx_toolchain_info,
+            src_compile_cmds = compile_cmd_output.src_compile_cmds,
+            flavors = set([CxxCompileFlavor("pic"), CxxCompileFlavor("light_opt_exp")]),
+            # Diagnostics from the pic and non-pic compilation would be
+            # identical. We can avoid instantiating a second set of actions.
+            provide_syntax_only = False,
+            separate_debug_info = impl_params.separate_debug_info,
+            use_header_units = impl_params.use_header_units,
+            cuda_compile_style = impl_params.cuda_compile_style,
+        )
+        pic_light_opt_exp = _get_library_compile_output(
+            actions = actions,
+            cxx_toolchain_info = cxx_toolchain_info,
+            src_compile_cmds = compile_cmd_output.src_compile_cmds,
+            outs = light_opt_exp_cxx_outs,
+            extra_link_input = impl_params.extra_link_input,
+            supports_stripping = impl_params.supports_stripping,
+            has_content_based_path = impl_params.use_content_based_paths,
+        )
+
     pic_debuggable = None
     if toolchain_supports_flavor(cxx_toolchain_info, CxxCompileFlavor("debug")):
         debuggable_cxx_outs = compile_cxx(
@@ -1725,8 +1815,10 @@ def cxx_compile_srcs(
         pic = pic,
         pic_optimized = pic_optimized,
         pic_debuggable = pic_debuggable,
+        pic_light_opt_exp = pic_light_opt_exp,
         non_pic = non_pic,
         header_unit_preprocessors = header_unit_preprocessors,
+        precompile_cmds = precompile_cmds,
     )
 
 def _form_library_outputs(
@@ -1765,7 +1857,7 @@ def _form_library_outputs(
         )
 
     def build_static_library(
-        compile_output: _CxxLibraryCompileOutput | None, pic: bool, optimized: bool, debuggable: bool, pch: bool, stripped: bool
+        compile_output: _CxxLibraryCompileOutput | None, pic: bool, optimized: bool, debuggable: bool, pch: bool, stripped: bool, light_opt_exp: bool = False
     ) -> (CxxLibraryOutput | None, LinkInfo | None):
         if not compile_output:
             return (None, None)
@@ -1790,6 +1882,7 @@ def _form_library_outputs(
             optimized = optimized,
             debuggable = debuggable,
             stripped = stripped,
+            light_opt_exp = light_opt_exp,
             extra_linkables = extra_static_linkables,
             bitcode_objects = compile_output.bitcode_objects,
             has_hip_device_debug = compile_output.has_hip_device_debug,
@@ -1898,6 +1991,7 @@ def _form_library_outputs(
         outputs_for_style = {}
         optimized_info = None
         debuggable_info = None
+        light_opt_exp_info = None
         stripped = None
         info = None
 
@@ -1941,6 +2035,23 @@ def _form_library_outputs(
             )
             if debuggable_output:
                 outputs_for_style[LinkableFlavor("debug")] = debuggable_output
+
+            if pic:
+                # Similar to optimized and debuggable (see comment above), there is only a PIC variant of light_opt_exp.
+                # This saves memory and light_opt_exp's use case is intended for link groups which only need PIC.
+                # Unlike optimized and debuggable, light_op_exp won't have an output for `LibOutputStyle("static")`,
+                # so it isn't avaliable to non-PIE static executables and the default/fallback (i.e., non-pic) will be used.
+                light_opt_exp_output, light_opt_exp_info = build_static_library(
+                    compile_output = compiled_srcs.pic_light_opt_exp,
+                    pic = pic,
+                    optimized = False,
+                    debuggable = False,
+                    pch = False,
+                    stripped = False,
+                    light_opt_exp = True,
+                )
+                if light_opt_exp_output:
+                    outputs_for_style[LinkableFlavor("light_opt_exp")] = light_opt_exp_output
 
             # Only generate an archive if we have objects to include
             if lib_compile_output.objects or (compile_pch and lib_compile_output.pch_object_output):
@@ -2026,6 +2137,15 @@ def _form_library_outputs(
                 outputs_for_style[LinkableFlavor("debug")] = debug_output
                 solibs[LinkableFlavor("debug")] = debug_solib
 
+            if compiled_srcs.pic_light_opt_exp and (compiled_srcs.pic_light_opt_exp.objects or impl_params.build_empty_so):
+                light_opt_exp_output, light_opt_exp_result, light_opt_exp_solib = build_shared_library(
+                    compile_output = compiled_srcs.pic_light_opt_exp,
+                    flavor = LinkableFlavor("light_opt_exp"),
+                )
+                light_opt_exp_info = light_opt_exp_result.info
+                outputs_for_style[LinkableFlavor("light_opt_exp")] = light_opt_exp_output
+                solibs[LinkableFlavor("light_opt_exp")] = light_opt_exp_solib
+
         if outputs_for_style:
             outputs[output_style] = outputs_for_style
 
@@ -2036,6 +2156,7 @@ def _form_library_outputs(
             default = ldflags(info),
             optimized = ldflags(optimized_info) if optimized_info != None else None,
             debuggable = ldflags(debuggable_info) if debuggable_info != None else None,
+            light_opt_exp = ldflags(light_opt_exp_info) if light_opt_exp_info != None else None,
             stripped = ldflags(stripped) if stripped != None else None,
         )
 
@@ -2090,6 +2211,16 @@ def _strip_objects(
 
     return stripped_objects
 
+_SharedLibraryLinks = record(
+    link_args = field(LinkArgs),
+    # The `[link-group-map-database]` output of a link group-aware link.
+    link_group_map_database = field(DefaultInfo | None),
+    # The `[link-groups-info]` output of a link group-aware link: every
+    # linkable of the shared library's link in link order.
+    link_groups_info = field(DefaultInfo | None),
+    link_execution_preference = field(LinkExecutionPreference),
+)
+
 def _get_shared_library_links(
     ctx: AnalysisContext,
     reduce_linkable_graph_func: typing.Callable[[], ReducedLinkableGraph],
@@ -2103,9 +2234,11 @@ def _get_shared_library_links(
     frameworks_linkable: [FrameworksLinkable, None],
     swiftmodule_linkable: [SwiftmoduleLinkable, None],
     force_static_follows_dependents: bool = True,
-) -> (LinkArgs, [DefaultInfo, None], LinkExecutionPreference):
+    link_groups_info_extras: bool = False,
+) -> _SharedLibraryLinks:
     """
-    Returns LinkArgs with the content to link, and a link group map json output if applicable.
+    Returns the link args of the library's shared output, with the link group
+    map database of a link group-aware link and the link execution preference.
 
     TODO(T110378116): Omnibus linking always creates shared libraries by linking
     against shared dependencies. This is not true for link groups and possibly
@@ -2131,8 +2264,8 @@ def _get_shared_library_links(
             get_link_execution_preference(ctx, []) if hasattr(ctx.attrs, "link_execution_preference") else LinkExecutionPreference("any")
         )
 
-        return (
-            apple_build_link_args_with_deduped_flags(
+        return _SharedLibraryLinks(
+            link_args = apple_build_link_args_with_deduped_flags(
                 ctx,
                 deps_merged_link_infos,
                 frameworks_linkable,
@@ -2144,8 +2277,9 @@ def _get_shared_library_links(
                 None,
                 swiftmodule_linkable,
             ),
-            None,
-            link_execution_preference,
+            link_group_map_database = None,
+            link_groups_info = None,
+            link_execution_preference = link_execution_preference,
         )
 
     # Else get filtered link group links
@@ -2200,7 +2334,12 @@ def _get_shared_library_links(
     if additional_links:
         filtered_links.append(additional_links)
 
-    return LinkArgs(infos = filtered_links), get_link_group_map_json(ctx, filtered_targets), link_execution_preference
+    return _SharedLibraryLinks(
+        link_args = LinkArgs(infos = filtered_links),
+        link_group_map_database = get_link_group_map_json(ctx, filtered_targets),
+        link_groups_info = get_link_groups_info_json(ctx, filtered_labels_to_links.map, link_groups_info_extras),
+        link_execution_preference = link_execution_preference,
+    )
 
 def _use_pic(output_style: LibOutputStyle) -> bool:
     """
@@ -2225,6 +2364,7 @@ def _static_library(
     bitcode_objects: [list[Artifact], None] = None,
     has_hip_device_debug: bool = False,
     hip_arch_debug_files: dict[str, list[Artifact]] = {},
+    light_opt_exp: bool = False,
 ) -> (CxxLibraryOutput, LinkInfo):
     if optimized and debuggable:
         fail("Pls pick optimized OR debuggable")
@@ -2240,14 +2380,14 @@ def _static_library(
     linker_info = get_cxx_toolchain_info(ctx).linker_info
     linker_type = linker_info.type
 
-    base_name = _base_static_library_name(ctx, optimized, debuggable, stripped)
+    base_name = _base_static_library_name(ctx, optimized, debuggable, stripped, light_opt_exp)
     name = _archive_name(base_name, pic = pic, extension = linker_info.static_library_extension)
 
     # If we have extra hidden deps of this target add them to the archive action
     # so they are forced to build for static library output.
     archive = make_archive(ctx, name, objects, impl_params.extra_hidden)
 
-    bitcode_bundle = _bitcode_bundle(ctx, bitcode_objects, optimized, debuggable, pic, stripped)
+    bitcode_bundle = _bitcode_bundle(ctx, bitcode_objects, optimized, debuggable, pic, stripped, light_opt_exp = light_opt_exp)
     if False:
         # TODO(nga): bitcode_bundle.artifact
         def unknown():
@@ -2337,12 +2477,19 @@ def _static_library(
 # A bitcode bundle is very much like a static library and is generated from object file
 # inputs, except the output is a combined bitcode file, which is not machine code.
 def _bitcode_bundle(
-    ctx: AnalysisContext, objects: [list[Artifact], None], optimized: bool, debuggable: bool, pic: bool, stripped: bool, name_extra = ""
+    ctx: AnalysisContext,
+    objects: [list[Artifact], None],
+    optimized: bool,
+    debuggable: bool,
+    pic: bool,
+    stripped: bool,
+    name_extra = "",
+    light_opt_exp: bool = False,
 ) -> [BitcodeBundle, None]:
     if objects == None or len(objects) == 0:
         return None
 
-    base_name = _base_static_library_name(ctx, optimized, debuggable, stripped = False)
+    base_name = _base_static_library_name(ctx, optimized, debuggable, stripped = False, light_opt_exp = light_opt_exp)
     name = name_extra + _bitcode_bundle_name(base_name, pic, stripped)
     return make_bitcode_bundle(ctx, name, objects)
 
@@ -2377,6 +2524,7 @@ def _shared_library(
         objects,
         optimized = flavor == LinkableFlavor("optimized"),
         debuggable = flavor == LinkableFlavor("debug"),
+        light_opt_exp = flavor == LinkableFlavor("light_opt_exp"),
         pic = False,
         stripped = flavor == LinkableFlavor("stripped"),
         name_extra = "objects-",
@@ -2444,7 +2592,7 @@ def _shared_library(
             extra_linker_outputs_factory = impl_params.extra_linker_outputs_factory,
             extra_linker_outputs_flags_factory = impl_params.extra_linker_outputs_flags_factory,
             extra_distributed_thin_lto_opt_outputs_merger = impl_params.extra_distributed_thin_lto_opt_outputs_merger,
-            produce_shared_library_interface = effective_shlib_interfaces_mode == ShlibInterfacesMode("stub_from_linker_invocation"),
+            produce_shared_library_interface = effective_shlib_interfaces_mode in _INTERFACE_FROM_LIBRARY_LINK_MODES,
             has_hip_device_debug = has_hip_device_debug,
         ),
         name = soname if impl_params.use_soname else None,
@@ -2452,16 +2600,10 @@ def _shared_library(
     )
     exported_shlib = link_result.linked_object.output
 
-    if effective_shlib_interfaces_mode == ShlibInterfacesMode("stub_from_linker_invocation"):
+    if effective_shlib_interfaces_mode in _INTERFACE_FROM_LIBRARY_LINK_MODES:
+        # Linking rdeps against the interface prevents relinking them when
+        # changes do not affect the library's symbols.
         exported_shlib = link_result.shared_library_interface
-    elif effective_shlib_interfaces_mode == ShlibInterfacesMode("stub_from_library"):
-        # Generate a library interface from the linked library output.
-        # This will prevent relinking rdeps when changes do not affect
-        # the library symbols.
-        exported_shlib = shared_library_interface(
-            ctx = ctx,
-            shared_lib = exported_shlib,
-        )
     elif effective_shlib_interfaces_mode == ShlibInterfacesMode("defined_only"):
         link_info = LinkInfo(
             pre_flags = link_info.pre_flags,
@@ -2489,15 +2631,12 @@ def _shared_library(
                 links = [LinkArgs(infos = [link_info])],
                 identifier = flavored_output(soname + "-interface", separator = "_"),
                 link_execution_preference = link_execution_preference,
-                strip = impl_params.strip_executable,
                 error_handler = impl_params.error_handler,
+                produce_shared_library_interface = True,
             ),
             name = soname,
         )
-        exported_shlib = shared_library_interface(
-            ctx = ctx,
-            shared_lib = intf_link_result.linked_object.output,
-        )
+        exported_shlib = intf_link_result.shared_library_interface
 
     # Link against import library on Windows.
     if link_result.linked_object.import_library:
@@ -2531,8 +2670,14 @@ def _soname(ctx: AnalysisContext, impl_params) -> str:
         return get_shared_library_name_for_param(linker_info, explicit_soname)
     return get_default_shared_library_name(linker_info, ctx.label)
 
-def _base_static_library_name(ctx: AnalysisContext, optimized: bool, debuggable: bool, stripped: bool) -> str:
-    return "{}{}{}{}".format(ctx.label.name, ".optimized" if optimized else "", ".debuggable" if debuggable else "", ".stripped" if stripped else "")
+def _base_static_library_name(ctx: AnalysisContext, optimized: bool, debuggable: bool, stripped: bool, light_opt_exp: bool = False) -> str:
+    return "{}{}{}{}{}".format(
+        ctx.label.name,
+        ".optimized" if optimized else "",
+        ".debuggable" if debuggable else "",
+        ".light_opt_exp" if light_opt_exp else "",
+        ".stripped" if stripped else "",
+    )
 
 def _archive_name(name: str, pic: bool, extension: str) -> str:
     return "lib{}{}.{}".format(name, ".pic" if pic else "", extension)

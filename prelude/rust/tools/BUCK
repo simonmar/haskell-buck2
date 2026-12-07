@@ -23,6 +23,25 @@ get_rustc_host_tuple(
     visibility = ["PUBLIC"],
 )
 
+# Twin of `fbsource//third-party/rust-toolchain/constraints:dual-arch-qualification`
+# for `select()`s in rule attr defaults (defaults are `within_view`-exempt, but
+# the `fbsource` cell does not exist in OSS). Platforms set both in lockstep.
+prelude.constraint(
+    name = "dual-arch-qualification",
+    default = "disabled",
+    values = [
+        "disabled",
+        "enabled",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+prelude.alias(
+    name = "dual-arch-stage2-toolchain",
+    actual = "fbsource//third-party/rust-toolchain:dual-arch-stage2-toolchain",
+    visibility = ["PUBLIC"],
+)
+
 prelude.python_bootstrap_binary(
     name = "extract_link_action",
     has_content_based_path = True,
@@ -31,10 +50,26 @@ prelude.python_bootstrap_binary(
 )
 
 prelude.python_bootstrap_binary(
+    name = "windows_export_def",
+    has_content_based_path = True,
+    main = "windows_export_def.py",
+    visibility = ["PUBLIC"],
+)
+
+prelude.python_bootstrap_binary(
     name = "rustc_action",
     has_content_based_path = True,
     main = "rustc_action.py",
     visibility = ["PUBLIC"],
+)
+
+prelude.python_test(
+    name = "test_rustc_action",
+    srcs = [
+        "rustc_action.py",
+        "rustc_action_test.py",
+    ],
+    base_module = "",
 )
 
 prelude.python_bootstrap_binary(
@@ -146,4 +181,41 @@ prelude.python_library(
         "transitive_dependency_symlinks.py",
     ],
     typing = True,
+)
+
+prelude.python_test(
+    name = "test_failure_filter",
+    srcs = [
+        "failure_filter_action.py",
+        "rustc_action.py",
+        "tests/test_failure_filter.py",
+    ],
+    base_module = "",
+)
+
+prelude.python_test(
+    name = "test_rustc_action_env",
+    srcs = [
+        "rustc_action.py",
+        "tests/test_rustc_action_env.py",
+    ],
+    base_module = "",
+)
+
+prelude.python_test(
+    name = "test_buildscript_run",
+    srcs = [
+        "buildscript_run.py",
+        "tests/test_buildscript_run.py",
+    ],
+    base_module = "",
+)
+
+prelude.python_test(
+    name = "test_shared_libraries_symlink_tree",
+    srcs = [
+        "shared_libraries_symlink_tree.py",
+        "tests/test_shared_libraries_symlink_tree.py",
+    ],
+    base_module = "",
 )

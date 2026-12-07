@@ -210,7 +210,6 @@ def _cxx_toolchain_override(ctx):
         push_pop_state_flags = base_linker_info.push_pop_state_flags,
         supports_content_based_paths_for_archiving = base_linker_info.supports_content_based_paths_for_archiving,
         supports_shared_libraries = base_linker_info.supports_shared_libraries,
-        thin_lto_premerger_enabled = base_linker_info.thin_lto_premerger_enabled,
         thin_lto_double_codegen_enabled = base_linker_info.thin_lto_double_codegen_enabled,
     )
 
@@ -255,6 +254,7 @@ def _cxx_toolchain_override(ctx):
         llvm_link = ctx.attrs.llvm_link[RunInfo] if ctx.attrs.llvm_link != None else base_toolchain.llvm_link,
         # the rest are used without overrides
         target_stats_tools = base_toolchain.target_stats_tools,
+        default_deps = base_toolchain.default_deps,
         cuda_compiler_info = base_toolchain.cuda_compiler_info,
         hip_compiler_info = base_toolchain.hip_compiler_info,
         hip_debug_extract = base_toolchain.hip_debug_extract,

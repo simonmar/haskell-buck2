@@ -7,6 +7,12 @@
 # above-listed licenses.
 
 load(
+    "@prelude//java:compiler_depth.bzl",
+    "JavaCompilerDepth",  # @unused Used as a type
+    "compiler_depth_for_action",
+    "max_compiler_depth",
+)
+load(
     "@prelude//java:java_providers.bzl",
     "JavaClasspathEntry",
     "JavaCompilingDepsTSet",  # @unused Used as type
@@ -20,6 +26,12 @@ load(
     "PluginParams",  # @unused Used as type
 )
 load("@prelude//java/utils:java_utils.bzl", "declare_prefixed_name")
+load(
+    "@prelude//jvm:launcher_runtime.bzl",
+    "JvmLauncherRuntimeInfo",  # @unused Used as type
+    "aot_jvm_args",
+    "in_aot_cache_arm",
+)
 load("@prelude//utils:expect.bzl", "expect")
 
 def declare_prefixed_output(actions: AnalysisActions, prefix: [str, None], output: str, has_content_based_path: bool, dir: bool = False) -> Artifact:
@@ -89,6 +101,8 @@ def encode_target_type(target_type: TargetType) -> str:
 OutputPaths = record(
     jar = Artifact,
     annotations = Artifact | None,
+    compiler_class_to_source_map = field(Artifact | None, default = None),
+    class_names = field(Artifact | None, default = None),
 )
 
 def qualified_name_with_subtarget(label: Label) -> str:
@@ -114,13 +128,19 @@ def define_output_paths(
     label: Label,
     uses_content_based_paths: bool,
     declare_annotations: bool = True,
+    emit_compiler_class_to_source_map: bool = False,
+    emit_class_names: bool = False,
 ) -> OutputPaths:
     # currently, javacd requires that at least some outputs are in the root
     # output dir. so we put all of them there. If javacd is updated we
     # could consolidate some of these into one subdir.
     return OutputPaths(
         jar = declare_prefixed_output(actions, prefix, "jar/{}.jar".format(label.name), uses_content_based_paths),
+        compiler_class_to_source_map = declare_prefixed_output(actions, prefix, "compiler-class-to-source.json", uses_content_based_paths)
+        if emit_compiler_class_to_source_map
+        else None,
         annotations = declare_prefixed_output(actions, prefix, "__gen__", uses_content_based_paths, dir = True) if declare_annotations else None,
+        class_names = declare_prefixed_output(actions, prefix, "class_names.txt", uses_content_based_paths) if emit_class_names else None,
     )
 
 def encode_output_paths(label: Label, paths: OutputPaths, target_type: TargetType) -> struct:
@@ -128,6 +148,7 @@ def encode_output_paths(label: Label, paths: OutputPaths, target_type: TargetTyp
         outputJarDirPath = cmd_args(paths.jar.as_output(), parent = 1),
         annotationPath = paths.annotations.as_output() if paths.annotations else None,
         outputJarPath = paths.jar.as_output(),
+        compilerClassToSourceMap = paths.compiler_class_to_source_map.as_output() if paths.compiler_class_to_source_map else None,
     )
 
     return struct(
@@ -161,11 +182,15 @@ def _source_only_abi_jars(entries: list[JavaClasspathEntry]):
 def _source_only_abi_and_dir(entries: list[JavaClasspathEntry]):
     return [path for entry in entries for path in (entry.abi, entry.abi_as_dir or "")]
 
+def _source_only_abi_compiler_depth(children, entries):
+    return max_compiler_depth(children + [entry.abi_compiler_depth for entry in (entries or [])])
+
 SourceOnlyAbiCompilingDepsTSet = transitive_set(
     args_projections = {
         "source_only_abi_and_dir": _source_only_abi_and_dir,
         "source_only_abi_jars": _source_only_abi_jars,
     },
+    reductions = {"source_only_abi_compiler_depth": _source_only_abi_compiler_depth},
 )
 
 def get_source_only_abi_compiling_deps(
@@ -191,6 +216,27 @@ def get_source_only_abi_compiling_deps(
         source_only_abi_compiling_deps = [compiling_dep for compiling_dep in list(compiling_deps_tset.traverse()) if filter_compiling_deps(compiling_dep)]
     return actions.tset(SourceOnlyAbiCompilingDepsTSet, value = source_only_abi_compiling_deps)
 
+def get_source_only_abi_jars(
+    source_only_abi_compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet,
+    compiling_deps_tset: [JavaCompilingDepsTSet, None],
+    source_only_abi_deps: list[Dependency],
+) -> list[Artifact]:
+    """
+    The jars of the `source_only_abi_jars` projection of `get_source_only_abi_compiling_deps`'s
+    result, in its order.
+    """
+    if not source_only_abi_deps and compiling_deps_tset != None:
+        # `get_source_only_abi_compiling_deps` returned the compiling deps themselves.
+        return [entry.abi for entry in source_only_abi_compiling_deps.traverse() if entry.required_for_source_only_abi]
+    return [entry.abi for entries in source_only_abi_compiling_deps.traverse() for entry in entries]
+
+def _apply_ap_param_overrides(params: list[str], overrides: dict[str, [str, None]]) -> list[str]:
+    result = [param for param in params if param.split("=", 1)[0].removeprefix("-A") not in overrides]
+    for key, value in overrides.items():
+        if value != None:
+            result.append(key + "=" + value)
+    return result
+
 # buildifier: disable=unused-variable
 def encode_ap_params(annotation_processor_properties: AnnotationProcessorProperties, target_type: TargetType) -> [struct, None]:
     # buck1 oddly only inspects annotation processors, not plugins for
@@ -198,8 +244,14 @@ def encode_ap_params(annotation_processor_properties: AnnotationProcessorPropert
     # support the flags. we apply it to both.
     encoded_ap_params = None
     if annotation_processor_properties.annotation_processors:
+        parameters = annotation_processor_properties.annotation_processor_params
+        if target_type == TargetType("source_only_abi"):
+            parameters = _apply_ap_param_overrides(
+                parameters,
+                annotation_processor_properties.source_only_abi_annotation_processor_param_overrides,
+            )
         encoded_ap_params = struct(
-            parameters = annotation_processor_properties.annotation_processor_params,
+            parameters = parameters,
             pluginProperties = [],
         )
         for ap in annotation_processor_properties.annotation_processors:
@@ -276,7 +328,7 @@ def encode_base_jar_command(
         if use_abi_dirs:
             compiling_classpath = cmd_args(compiling_deps_tset.project_as_args("abi_and_dir", ordering = "topological")) if compiling_deps_tset else []
         else:
-            compiling_classpath = compiling_deps_tset.project_as_json("javacd_json", ordering = "topological") if compiling_deps_tset else []
+            compiling_classpath = cmd_args(compiling_deps_tset.project_as_args("args_for_compiling", ordering = "topological")) if compiling_deps_tset else []
         # The snapshot inputs are tagged for association with dep_files, but they are not marked as used,
         # as they serve the incremental compiler's internal needs,
         # which are utilized after the build system has determined whether a rebuild is necessary.
@@ -343,6 +395,30 @@ def setup_dep_files(
 
 FORCE_PERSISTENT_WORKERS = read_root_config("build", "require_persistent_workers", "false").lower() == "true"
 
+def compiler_daemon_base_jvm_args(java_runtime_version: [int, None]) -> list[str]:
+    return ["-XX:-MaxFDLimit"] + unsafe_memory_access_jvm_args(java_runtime_version)
+
+def compiler_daemon_jdk_access_jvm_args(launcher_runtime: JvmLauncherRuntimeInfo | None) -> list[str]:
+    # Allow JVM compiler daemon to access internal jdk.compiler APIs. Launched from a launcher runtime, the
+    # bootstrapper's own classes are in a named module rather than the unnamed one.
+    jdk_compiler_readers = "ALL-UNNAMED,{}".format(launcher_runtime.module) if launcher_runtime else "ALL-UNNAMED"
+    return [
+        "--add-exports=jdk.compiler/com.sun.tools.javac.code={}".format(jdk_compiler_readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.comp={}".format(jdk_compiler_readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.file={}".format(jdk_compiler_readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.jvm={}".format(jdk_compiler_readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.main={}".format(jdk_compiler_readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.model={}".format(jdk_compiler_readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.processing={}".format(jdk_compiler_readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.parser={}".format(jdk_compiler_readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.tree={}".format(jdk_compiler_readers),
+        "--add-opens=jdk.compiler/com.sun.tools.javac.api={}".format(jdk_compiler_readers),
+        "--add-opens=jdk.compiler/com.sun.tools.javac.code={}".format(jdk_compiler_readers),
+        "--add-opens=jdk.compiler/com.sun.tools.javac.jvm={}".format(jdk_compiler_readers),
+        "--add-opens=jdk.compiler/com.sun.tools.javac.processing={}".format(jdk_compiler_readers),
+        "--add-opens=jdk.compiler/com.sun.tools.javac.util={}".format(jdk_compiler_readers),
+    ]
+
 def prepare_cd_exe(
     qualified_name: str,
     java: RunInfo,
@@ -357,9 +433,20 @@ def prepare_cd_exe(
     extra_jvm_args: list[str],
     extra_jvm_args_target: list[Label],
     java_runtime_version: [int, None],
+    non_worker_jvm_args: list[str] = [],
+    launcher_runtime: JvmLauncherRuntimeInfo | None = None,
+    aot_cache: Artifact | None = None,
+    aot_mode: str = "on",
+    aot_cache_target_percent: int | None = None,
 ) -> tuple:
+    if aot_cache and not in_aot_cache_arm(qualified_name, aot_cache_target_percent):
+        # The control arm of an A/B split keeps the classpath launch, so its actions are those of a build without
+        # the cache.
+        launcher_runtime = None
+        aot_cache = None
+
     local_only = False
-    jvm_args = ["-XX:-MaxFDLimit"] + unsafe_memory_access_jvm_args(java_runtime_version)
+    jvm_args = compiler_daemon_base_jvm_args(java_runtime_version)
 
     # The variables 'extra_jvm_args' and 'extra_jvm_args_target' are generally used, but they are primarily designed for profiling use-cases.
     # The following section is configured with the profiling use-case in mind.
@@ -384,23 +471,7 @@ def prepare_cd_exe(
         # If no specific target is provided, the extra JVM arguments are added to all targets that run on worker, local machine or RE.
         jvm_args = jvm_args + extra_jvm_args
 
-    # Allow JVM compiler daemon to access internal jdk.compiler APIs
-    jvm_args += [
-        "--add-exports=jdk.compiler/com.sun.tools.javac.code=ALL-UNNAMED",
-        "--add-exports=jdk.compiler/com.sun.tools.javac.comp=ALL-UNNAMED",
-        "--add-exports=jdk.compiler/com.sun.tools.javac.file=ALL-UNNAMED",
-        "--add-exports=jdk.compiler/com.sun.tools.javac.jvm=ALL-UNNAMED",
-        "--add-exports=jdk.compiler/com.sun.tools.javac.main=ALL-UNNAMED",
-        "--add-exports=jdk.compiler/com.sun.tools.javac.model=ALL-UNNAMED",
-        "--add-exports=jdk.compiler/com.sun.tools.javac.processing=ALL-UNNAMED",
-        "--add-exports=jdk.compiler/com.sun.tools.javac.parser=ALL-UNNAMED",
-        "--add-exports=jdk.compiler/com.sun.tools.javac.tree=ALL-UNNAMED",
-        "--add-opens=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED",
-        "--add-opens=jdk.compiler/com.sun.tools.javac.code=ALL-UNNAMED",
-        "--add-opens=jdk.compiler/com.sun.tools.javac.jvm=ALL-UNNAMED",
-        "--add-opens=jdk.compiler/com.sun.tools.javac.processing=ALL-UNNAMED",
-        "--add-opens=jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED",
-    ]
+    jvm_args += compiler_daemon_jdk_access_jvm_args(launcher_runtime)
 
     if target_specified_debug_port:
         debug_port = target_specified_debug_port
@@ -414,7 +485,17 @@ def prepare_cd_exe(
         local_only = True
         jvm_args.extend(["-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address={}".format(debug_port)])
 
-    non_worker_args = cmd_args([java, jvm_args, "-cp", compiler, "-jar", class_loader_bootstrapper, main_class])
+    # `non_worker_jvm_args` apply only to the one-shot JVM below (remote execution, or no worker), never to a
+    # persistent worker, whose long-lived JVM profits from the full JIT.
+    if launcher_runtime:
+        # The compiler is loaded from `BUCK_CLASSPATH` by the bootstrapper, so the application classpath stays
+        # empty and an AOT cache trained by one action can be mapped by another on any host.
+        non_worker_args = cmd_args(
+            [launcher_runtime.java, jvm_args, non_worker_jvm_args, aot_jvm_args(aot_cache, aot_mode), "-m", launcher_runtime.main_module, main_class]
+        )
+    else:
+        expect(aot_cache == None, "An AOT cache needs a launcher runtime: a classpath launch cannot map it on another host.")
+        non_worker_args = cmd_args([java, jvm_args, non_worker_jvm_args, "-cp", compiler, "-jar", class_loader_bootstrapper, main_class])
 
     if local_only or not worker:
         # buck doesn't support the case where remote_worker is provided but worker is not.
@@ -575,6 +656,9 @@ def generate_abi_jars(
     encode_abi_command: typing.Callable,
     define_action: typing.Callable,
     uses_content_based_paths: bool,
+    compiler_category: str,
+    full_library_compiler_depth: JavaCompilerDepth | None,
+    additional_compiler_depth: JavaCompilerDepth | None = None,
     kotlin_extra_params_builder: typing.Callable | None = None,
     source_only_abi_compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet | None = None,
 ) -> tuple:
@@ -583,6 +667,7 @@ def generate_abi_jars(
     source_only_abi = None
     classpath_abi = None
     classpath_abi_dir = None
+    classpath_compiler_depth = full_library_compiler_depth
 
     # If we are merging additional compiled_srcs, we can't produce source/source-only abis. Otherwise we
     # always generation the source/source-only abis and setup the classpath entry to use the appropriate
@@ -625,6 +710,13 @@ def generate_abi_jars(
             if abi_generation_mode == AbiGenerationMode("source"):
                 classpath_abi = source_abi
                 classpath_abi_dir = source_abi_dir
+                classpath_compiler_depth = compiler_depth_for_action(
+                    label,
+                    "source_abi_" + compiler_category,
+                    compiling_deps_tset,
+                    identifier = source_abi_identifier,
+                    additional_depth = additional_compiler_depth,
+                )
 
         if abi_generation_mode == AbiGenerationMode("source_only") or not is_building_android_binary:
             source_only_abi_identifier = declare_prefixed_name("source_only_abi", actions_identifier)
@@ -667,6 +759,14 @@ def generate_abi_jars(
             if abi_generation_mode == AbiGenerationMode("source_only"):
                 classpath_abi = source_only_abi
                 classpath_abi_dir = source_only_abi_dir
+                classpath_compiler_depth = compiler_depth_for_action(
+                    label,
+                    "source_only_abi_" + compiler_category,
+                    source_only_abi_compiling_deps,
+                    identifier = source_only_abi_identifier,
+                    source_only = True,
+                    additional_depth = additional_compiler_depth,
+                )
 
         if abi_generation_mode == AbiGenerationMode("none"):
             classpath_abi = final_jar
@@ -678,7 +778,7 @@ def generate_abi_jars(
             if class_abi_output_dir:
                 classpath_abi_dir = class_abi_output_dir
 
-    return class_abi, source_abi, source_only_abi, classpath_abi, classpath_abi_dir
+    return class_abi, source_abi, source_only_abi, classpath_abi, classpath_abi_dir, classpath_compiler_depth
 
 def postprocess_jar(
     actions: AnalysisActions,

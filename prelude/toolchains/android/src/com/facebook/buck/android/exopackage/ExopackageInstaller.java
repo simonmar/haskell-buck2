@@ -12,6 +12,7 @@ package com.facebook.buck.android.exopackage;
 
 import com.facebook.buck.android.AdbHelper;
 import com.facebook.buck.android.AndroidInstallPrinter;
+import com.facebook.buck.android.ContentDigests;
 import com.facebook.buck.android.IsolatedApkInfo;
 import com.facebook.buck.core.filesystems.AbsPath;
 import com.facebook.buck.core.util.log.Logger;
@@ -42,7 +43,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -83,8 +83,6 @@ public class ExopackageInstaller {
   //    max length of a path from the dataRoot for a well known app = 77
   private static final int RM_GROUPING_THRESHOLD = 10;
 
-  private static final long BYTES_PER_BLOCK = 1024L;
-
   private static final int MAX_CONCURRENT_PUSHES = 8;
 
   private static final long TARGET_SHARD_BYTES = 32L * 1024L * 1024L;
@@ -104,6 +102,7 @@ public class ExopackageInstaller {
   private final Optional<String> buck2BuildUuid;
   private final Path dataRoot;
   private final InstallTimings timings;
+  private boolean appStopped;
 
   public ExopackageInstaller(
       IsolatedExopackageInfo exoInfo,
@@ -142,8 +141,19 @@ public class ExopackageInstaller {
     Preconditions.checkArgument(AdbHelper.PACKAGE_NAME_PATTERN.matcher(packageName).matches());
   }
 
-  /** Installs an apk, restarting the running app if necessary. */
-  public void doInstall(IsolatedApkInfo isolatedApkInfo, SetDebugAppMode setDebugAppMode)
+  /**
+   * Installs an apk with its exopackage payloads.
+   *
+   * <p>Stops the running app only when something requires it: ahead of a change it could observe,
+   * or, with {@code restartApp}, so that the activity started after the install gets a fresh
+   * process. Replacing the apk needs no stop of its own, since the package manager kills the app to
+   * replace it.
+   */
+  public void doInstall(
+      IsolatedApkInfo isolatedApkInfo,
+      SetDebugAppMode setDebugAppMode,
+      boolean restartApp,
+      boolean forceQueryable)
       throws Exception {
     if (setDebugAppMode == SetDebugAppMode.SET) {
       device.setDebugAppPackageName(packageName);
@@ -154,66 +164,111 @@ public class ExopackageInstaller {
       ImmutableSortedSet<Path> filesOnDevice = device.listDirRecursive(dataRoot);
       timings.recordDeviceSetup(setupStart, System.currentTimeMillis());
       ImmutableList<ResolvedExoPayload> payloads = resolveExoPayloads();
+      // The running app may still load a file about to be deleted, and reads the metadata about to
+      // be rewritten, so it is stopped before either. New payload files need no stop: they are
+      // named by content hash, and nothing reads one until metadata names it.
+      ImmutableSortedSet<Path> filesToDelete = filesToDelete(filesOnDevice, payloads);
+      if (!filesToDelete.isEmpty()) {
+        stopApp();
+      }
 
       // Reclaim space before pushing so a device that is already full can free room for the
       // payload. Best effort on purpose: neither step is needed for the install to be correct.
       // Scratch is read by nothing, and filesToDelete is disjoint from filesToPush, so the new app
       // gets every file it needs either way -- a failure here leaves unreferenced files on the
       // device and costs disk, not correctness. That disjointness is also why the push below still
-      // reads the pre-delete listing: nothing deleted is a file any payload asks about. Whether
-      // there is still room to proceed is the preflight's answer to give, from the space the
-      // device actually has.
+      // reads the pre-delete listing: nothing deleted is a file any payload asks about. A push that
+      // still does not fit fails with ENOSPC, which is tagged NO_SPACE_LEFT_ON_DEVICE.
       try {
         device.rmStaleFiles(packageName);
-        deleteFiles(filesToDelete(filesOnDevice, payloads));
+        deleteFiles(filesToDelete);
       } catch (Exception e) {
         LOG.warn(e, "Could not reclaim exopackage space for %s; continuing", packageName);
       }
       pushMissingFiles(filesOnDevice, payloads);
 
       // Metadata is what the app reads to find these files, so it must not land before them.
-      installMetadata(
+      ImmutableMap<Path, String> metadata =
           payloads.stream()
               .flatMap(payload -> payload.metadataToInstall.entrySet().stream())
-              .collect(ImmutableMap.toImmutableMap(Map.Entry::getKey, Map.Entry::getValue)));
+              .collect(ImmutableMap.toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
+      if (metadataChanged(filesOnDevice, metadata)) {
+        stopApp();
+        installMetadata(metadata);
+        // The system may restart the app during the push; that process holds the old files.
+        appStopped = false;
+      }
     }
     if (buck2BuildUuid.isPresent()) {
       device.installBuildUuidFile(
           AdbHelper.BUILD_METADATA_INSTALL_ROOT, packageName, buck2BuildUuid.get());
     }
-    installAndRestartApk(isolatedApkInfo);
+    boolean apkInstalled = installApkIfNecessary(isolatedApkInfo, forceQueryable);
+    if (restartApp && !apkInstalled) {
+      stopApp();
+    }
   }
 
-  public void installAndRestartApk(IsolatedApkInfo isolatedApkInfo) throws Exception {
-    installApkIfNecessary(isolatedApkInfo);
-    killApp();
-  }
-
-  private void installApkIfNecessary(IsolatedApkInfo isolatedApkInfo) throws Exception {
+  /** Installs the apk if its contents or requested queryability differ. */
+  private boolean installApkIfNecessary(IsolatedApkInfo isolatedApkInfo, boolean forceQueryable)
+      throws Exception {
     File apk = isolatedApkInfo.getApkPath().toFile();
 
-    if (shouldAppBeInstalled(isolatedApkInfo)) {
+    if (AdbHelper.shouldAppBeInstalled(device, packageName, apk, androidPrinter, forceQueryable)) {
       long installStart = System.currentTimeMillis();
       boolean success =
           device.installApkOnDevice(
               apk,
               /* installViaSd= */ false,
-              /* quiet */ false,
+              /* quiet= */ false,
               /* verifyTempWritable= */ true,
               /* stagedInstallMode= */ false,
               /* userId= */ null,
               /* allowFastDeploy= */ false,
-              packageName);
+              packageName,
+              forceQueryable);
       timings.recordApkInstall(installStart, System.currentTimeMillis());
       if (!success) {
         throw AndroidInstallException.Companion.adbCommandFailedException(
             "Installing Apk failed.", null);
       }
+      return true;
+    }
+    return false;
+  }
+
+  /** Stops the running app unless it was already stopped since the last metadata write. */
+  private void stopApp() throws Exception {
+    if (!appStopped) {
+      device.stopPackage(packageName);
+      appStopped = true;
     }
   }
 
-  private void killApp() throws Exception {
-    device.stopPackage(packageName);
+  /**
+   * Whether any metadata file on the device differs from what this install would write. Compared by
+   * content hash, so it is byte-exact and independent of how adb transfers text.
+   */
+  private boolean metadataChanged(
+      ImmutableSortedSet<Path> filesOnDevice, ImmutableMap<Path, String> metadata) {
+    for (Map.Entry<Path, String> entry : metadata.entrySet()) {
+      if (!filesOnDevice.contains(entry.getKey())) {
+        return true;
+      }
+      String onDevice;
+      try {
+        onDevice = device.getContentHash(dataRoot.resolve(entry.getKey()).toString());
+      } catch (Exception e) {
+        LOG.info("Could not hash %s; rewriting it: %s", entry.getKey(), e.getMessage());
+        return true;
+      }
+      String wanted =
+          ContentDigests.getContentHash(entry.getValue().getBytes(StandardCharsets.UTF_8));
+      if (!onDevice.equalsIgnoreCase(wanted)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -262,8 +317,7 @@ public class ExopackageInstaller {
    * Pushes whatever of {@code payloads} the device does not already have.
    *
    * <p>Every payload byte reaches a device through here, whether it goes while the build is still
-   * running or as part of the install. Free space is checked first, so a device without room says
-   * so rather than filling up partway through.
+   * running or as part of the install.
    */
   private void pushMissingFiles(
       ImmutableSortedSet<Path> filesOnDevice, ImmutableList<ResolvedExoPayload> payloads)
@@ -275,8 +329,6 @@ public class ExopackageInstaller {
     }
     ImmutableMap<ResolvedExoPayload, ImmutableSortedMap<Path, Path>> filesToTransfer =
         transfers.build();
-
-    checkEnoughFreeSpace(filesToTransfer);
 
     ImmutableList.Builder<PushShard> shards = ImmutableList.builder();
     filesToTransfer.forEach(
@@ -443,58 +495,6 @@ public class ExopackageInstaller {
     }
   }
 
-  /**
-   * Fails the install if the payload cannot fit, rather than letting the push die partway through
-   * with a bare ENOSPC.
-   */
-  private void checkEnoughFreeSpace(
-      ImmutableMap<ResolvedExoPayload, ImmutableSortedMap<Path, Path>> filesToTransfer) {
-    OptionalLong availableBytes = availableBytesOnDevice();
-    if (availableBytes.isEmpty()) {
-      return;
-    }
-    long requiredBytes = 0L;
-    for (ImmutableSortedMap<Path, Path> files : filesToTransfer.values()) {
-      for (Path source : files.values()) {
-        File file = rootPath.resolve(source).toFile();
-        if (!file.isFile()) {
-          // Zero is what length() would answer, which would quietly shrink the estimate and let
-          // the check pass. The install cannot succeed without the file either way, so say which
-          // one is missing while there is still somewhere useful to say it.
-          throw AndroidInstallException.Companion.artifactMissing(file.toString());
-        }
-        requiredBytes += file.length();
-      }
-    }
-    if (requiredBytes > availableBytes.getAsLong()) {
-      throw AndroidInstallException.Companion.insufficientStorage(
-          requiredBytes, availableBytes.getAsLong());
-    }
-  }
-
-  /**
-   * Free space under the data partition, or empty if the device did not give a number for it.
-   *
-   * <p>Unsuffixed, {@link AndroidDevice#getDiskSpace} answers with three entries -- size, used,
-   * available -- each a count of 1K blocks, e.g. {@code ["32911312", "14799512", "17964344"]}. A
-   * device it cannot read reports {@code "_"} in their place.
-   */
-  private OptionalLong availableBytesOnDevice() {
-    List<String> diskSpace = device.getDiskSpace(/* humanReadable= */ false);
-    if (diskSpace.size() < 3) {
-      return OptionalLong.empty();
-    }
-    String availableBlocks = diskSpace.get(2).trim();
-    try {
-      return OptionalLong.of(Long.parseLong(availableBlocks) * BYTES_PER_BLOCK);
-    } catch (NumberFormatException e) {
-      // No number means nothing to check against, so the preflight is skipped rather than guessed
-      // at, and the install goes on to fail at the push if the space really is not there.
-      LOG.info("Could not read available device space from '%s'", availableBlocks);
-      return OptionalLong.empty();
-    }
-  }
-
   /** One exopackage payload class, with its contents resolved exactly once. */
   static final class ResolvedExoPayload {
     private final String type;
@@ -520,44 +520,6 @@ public class ExopackageInstaller {
     return exoInfo.getDexInfo().isPresent()
         || exoInfo.getNativeLibsInfo().isPresent()
         || exoInfo.getResourcesInfo().isPresent();
-  }
-
-  private Optional<PackageInfo> getPackageInfo(String packageName) throws Exception {
-    return device.getPackageInfo(packageName);
-  }
-
-  private boolean shouldAppBeInstalled(IsolatedApkInfo apkInfo) throws Exception {
-    Optional<PackageInfo> appPackageInfo = getPackageInfo(packageName);
-    if (appPackageInfo.isEmpty()) {
-      androidPrinter.printMessage("App not installed.  Installing now.");
-      return true;
-    }
-
-    LOG.debug("App path: %s", appPackageInfo.get().apkPath);
-    String installedAppManifestDigest = getInstalledAppManifestDigest(appPackageInfo.get().apkPath);
-    String localAppManifestDigest =
-        ExopackageUtil.getJarManifestDigest(apkInfo.getApkPath().toString());
-    LOG.info("Local APK manifest digest: %s", localAppManifestDigest);
-    LOG.info("Installed APK manifest digest: %s", installedAppManifestDigest);
-
-    if (!installedAppManifestDigest.equals(localAppManifestDigest)) {
-      LOG.info("APK manifest digests do not match.  Must re-install.");
-      return true;
-    }
-
-    LOG.info("APK manifest digests match.  No need to install.");
-    return false;
-  }
-
-  private String getInstalledAppManifestDigest(String packagePath) throws Exception {
-    String output = device.getApkManifestDigest(packagePath);
-
-    String result = output.trim();
-    if (result.contains("\n") || result.contains("\r")) {
-      throw new IllegalStateException("Unexpected APK manifest digest:\n" + output);
-    }
-
-    return result;
   }
 
   /** What the device holds that no payload wants. The lock file belongs to no payload and stays. */

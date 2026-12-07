@@ -6,8 +6,14 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@prelude//android:android_providers.bzl", "AndroidApkExopackageInfo", "AndroidApkInfo", "AndroidInstrumentationApkInfo")
+load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
+load("@prelude//:prelude_rule.bzl", "prelude_rule")
+load("@prelude//android:android_providers.bzl", "AndroidApkExopackageInfo", "AndroidApkInfo", "AndroidApkUnderTestInfo", "AndroidInstrumentationApkInfo")
 load("@prelude//android:android_toolchain.bzl", "AndroidToolchainInfo")
+load("@prelude//android:resource_source_map.bzl", "create_resource_source_map")
+load("@prelude//decls:common.bzl", "buck")
+load("@prelude//decls:test_common.bzl", "test_common")
+load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
 load("@prelude//java:class_to_srcs.bzl", "JavaClassToSourceMapInfo")
 load("@prelude//java:java_providers.bzl", "JavaPackagingInfo", "get_all_java_packaging_deps_tset")
 load("@prelude//java:java_toolchain.bzl", "JavaToolchainInfo")
@@ -24,7 +30,9 @@ load("@prelude//target_stats:target_stats_config.bzl", "TARGET_STATS_ENABLED")
 load("@prelude//test:inject_test_run_info.bzl", "inject_test_run_info")
 load("@prelude//tests:test_listing.bzl", "TestListingInfo")
 load("@prelude//utils:argfile.bzl", "at_argfile")
+load("@prelude//utils:clear_platform.bzl", "clear_platform_transition")
 load("@prelude//utils:expect.bzl", "expect")
+load(":attrs.bzl", "META_INTERNAL_EXTRA_PARAMS", "RE_CAPS", "RE_USE_CASE")
 
 ANDROID_EMULATOR_ABI_LABEL_PREFIX = "tpx-re-config::"
 DEFAULT_ANDROID_SUBPLATFORM = "android-30"
@@ -40,11 +48,15 @@ RIOT_USE_CASES = [
     "vr-diff",
     "wearables-diff",
     "wearables-human-lease",
+    "wearables-mqb",
     "wearables-other",
 ]
 SUPPORTED_POOLS = ["EUREKA_POOL", "HOLLYWOOD_POOL", "STAGE_DELPHI_POOL", "PANTHER_POOL", "SEACLIFF_POOL"]
 SUPPORTED_PLATFORMS = ["riot", "android-emulator", "rl-emulator"]
 SUPPORTED_USE_CASES = RIOT_USE_CASES + [DEFAULT_ANDROID_INSTRUMENTATION_TESTS_USE_CASE]
+
+_AOSP_REPLAY_OBI_BUILD = read_root_config("android_instrumentation", "aosp_replay_obi_build", None)
+_AOSP_REPLAY_OBI_BUILD_LABEL_PREFIX = "aosp_replay_obi_build="
 
 def android_instrumentation_test_impl(ctx: AnalysisContext):
     android_toolchain = ctx.attrs._android_toolchain[AndroidToolchainInfo]
@@ -55,8 +67,9 @@ def android_instrumentation_test_impl(ctx: AnalysisContext):
 
     classpath_args = cmd_args()
     classpath_args.add("-classpath")
-    env = ctx.attrs.env or {}
+    env = dict(ctx.attrs.env or {})
     extra_classpath = []
+    extra_sub_targets = {}
     if ctx.attrs.instrumentation_test_listener != None:
         extra_classpath.extend([
             get_all_java_packaging_deps_tset(ctx, java_packaging_infos = [ctx.attrs.instrumentation_test_listener[JavaPackagingInfo]]).project_as_args(
@@ -92,7 +105,39 @@ def android_instrumentation_test_impl(ctx: AnalysisContext):
         cmd.extend(["--apk-under-test-path", instrumentation_apk_info.apk_under_test])
     if ctx.attrs.is_self_instrumenting:
         cmd.extend(["--is-self-instrumenting"])
-    extra_instrumentation_args = ctx.attrs.extra_instrumentation_args
+
+    extra_instrumentation_args = dict(ctx.attrs.extra_instrumentation_args or {})
+    resource_source_map_jar = env.pop("ANDROID_RESOURCE_SOURCE_MAP_JAR", None)
+    apk_under_test_info = ctx.attrs.apk.get(AndroidApkUnderTestInfo)
+    resource_source_infos = (
+        instrumentation_apk_info.resource_source_infos
+        if instrumentation_apk_info != None and instrumentation_apk_info.resource_source_infos != None
+        else apk_under_test_info.resource_source_infos
+        if apk_under_test_info != None
+        else []
+    )
+    resource_id_map = (
+        instrumentation_apk_info.resource_id_map
+        if instrumentation_apk_info != None and instrumentation_apk_info.resource_id_map != None
+        else apk_under_test_info.resource_id_map
+        if apk_under_test_info != None
+        else None
+    )
+    if resource_source_map_jar:
+        resource_source_map = create_resource_source_map(
+            ctx,
+            resource_source_infos or [],
+            resource_source_map_jar,
+            name = "instrumentation_resource_source_map",
+            r_dot_txt = resource_id_map,
+        )
+        env["ANDROID_RESOURCE_SOURCE_MAP"] = resource_source_map
+        extra_sub_targets["resource_source_map"] = [DefaultInfo(default_output = resource_source_map)]
+        resource_usage_extension = "com.facebook.testing.instrumentation.resourceusage.InstrumentationResourceUsage"
+        existing_extensions = extra_instrumentation_args.get("PER_TEST_COVERAGE_EXTENSION_CLASSES")
+        extra_instrumentation_args["PER_TEST_COVERAGE_EXTENSION_CLASSES"] = (
+            resource_usage_extension if not existing_extensions else existing_extensions + "," + resource_usage_extension
+        )
     if extra_instrumentation_args:
         for arg_name, arg_value in extra_instrumentation_args.items():
             cmd.extend(
@@ -155,11 +200,15 @@ def android_instrumentation_test_impl(ctx: AnalysisContext):
     cmd.extend(
         [
             "--adb-executable-path",
-            "required_but_unused",
+            "required_but_unused" if is_full_meta_repo() else (android_toolchain.adb or "adb"),
             "--instrumentation-apk-path",
             apk_info.apk,
         ],
     )
+
+    # Open-source `buck2 test` picks no device and reads the result from the exit code.
+    if not is_full_meta_repo():
+        cmd.extend(["--auto-run-on-connected-device", "--fail-on-test-failure"])
 
     # Exopackage secondary dexes live out-of-band, not in base.apk. Pass the build's secondary-dex
     # dir so the runner pushes them to /data/local/tmp/exopackage/<pkg>/secondary-dex before
@@ -183,9 +232,14 @@ def android_instrumentation_test_impl(ctx: AnalysisContext):
         ])
         env["TPX_LIST_TESTS_COMMAND"] = list_tests_command
 
-    labels = ctx.attrs.labels
+    labels = list(ctx.attrs.labels)
     if "tpx:supports-test-result-output-spec" not in labels:
         labels.append("tpx:supports-test-result-output-spec")
+    if _AOSP_REPLAY_OBI_BUILD:
+        labels = [label for label in labels if not label.startswith(_AOSP_REPLAY_OBI_BUILD_LABEL_PREFIX)]
+        # FIXME: `format` instead of `+` because the typechecker types a module-level value by what
+        # it holds at load, `None` when the config is unset, and does not narrow on the `if`.
+        labels.append("{}{}".format(_AOSP_REPLAY_OBI_BUILD_LABEL_PREFIX, _AOSP_REPLAY_OBI_BUILD))
 
     test_info = ExternalRunnerTestInfo(
         type = "android_instrumentation",
@@ -225,11 +279,12 @@ def android_instrumentation_test_impl(ctx: AnalysisContext):
 
     # We append additional args so that "buck2 run" will work with sane defaults
     run_info.args.add(cmd_args(["--auto-run-on-connected-device", "--output", ".", "--adb-executable-path", "adb"]))
+    extra_sub_targets.update(target_stats_subtargets)
     return (
         [
             test_info,
             run_info,
-            DefaultInfo(sub_targets = target_stats_subtargets),
+            DefaultInfo(sub_targets = extra_sub_targets),
         ]
         + classmap_source_info
         + target_stats_providers
@@ -250,6 +305,7 @@ def _compute_executor_overrides(ctx: AnalysisContext, instrumentation_test_can_r
         remote_enabled = True,
         remote_execution_properties = remote_execution_properties,
         remote_execution_use_case = _compute_re_use_case(ctx.attrs.labels or []),
+        meta_internal_extra_params = _meta_internal_extra_params_for(remote_execution_properties, None),
     )
     dynamic_listing_executor_override = default_executor_override
     test_execution_executor_override = default_executor_override
@@ -262,7 +318,7 @@ def _compute_executor_overrides(ctx: AnalysisContext, instrumentation_test_can_r
                 remote_enabled = True,
                 remote_execution_properties = ctx.attrs.re_caps["dynamic-listing"],
                 remote_execution_use_case = ctx.attrs.re_use_case["dynamic-listing"],
-                meta_internal_extra_params = ctx.attrs.meta_internal_extra_params,
+                meta_internal_extra_params = _meta_internal_extra_params_for(ctx.attrs.re_caps["dynamic-listing"], ctx.attrs.meta_internal_extra_params),
             )
         if "test-execution" in ctx.attrs.re_caps and "test-execution" in ctx.attrs.re_use_case:
             _validate_executor_override_re_config(ctx.attrs.re_caps["test-execution"], ctx.attrs.re_use_case["test-execution"])
@@ -271,7 +327,7 @@ def _compute_executor_overrides(ctx: AnalysisContext, instrumentation_test_can_r
                 remote_enabled = True,
                 remote_execution_properties = ctx.attrs.re_caps["test-execution"],
                 remote_execution_use_case = ctx.attrs.re_use_case["test-execution"],
-                meta_internal_extra_params = ctx.attrs.meta_internal_extra_params,
+                meta_internal_extra_params = _meta_internal_extra_params_for(ctx.attrs.re_caps["test-execution"], ctx.attrs.meta_internal_extra_params),
             )
 
     return {
@@ -337,6 +393,12 @@ def _compute_re_use_case(labels: list[str]) -> str:
     else:  # len(re_use_case_labels) == 1:
         return re_use_case_labels[0].replace("re_opts_use_case=", "")
 
+# A `riot` run holds a lab device until it ends, so have RE stop it once buck2 disconnects.
+def _meta_internal_extra_params_for(re_caps: dict[str, str], meta_internal_extra_params: dict[str, typing.Any] | None) -> dict[str, typing.Any] | None:
+    if re_caps.get("platform") != "riot":
+        return meta_internal_extra_params
+    return (meta_internal_extra_params or {}) | {"cancel_on_client_disconnect": True}
+
 def _validate_executor_override_re_config(re_caps: dict[str, str], re_use_case: str):
     expect(
         re_use_case in SUPPORTED_USE_CASES,
@@ -358,3 +420,103 @@ def _validate_executor_override_re_config(re_caps: dict[str, str], re_use_case: 
             re_caps["platform"],
             ", ".join(SUPPORTED_PLATFORMS),
         )
+
+android_instrumentation_test = prelude_rule(
+    name = "android_instrumentation_test",
+    impl = android_instrumentation_test_impl,
+    docs = """
+        An `android_instrumentation_test()` rule is used to define
+         apks that should be used to run Android instrumentation tests.
+    """,
+    examples = """
+        Here is an example of an `android_instrumentation_test()`
+         rule that tests an `android_binary()`.
+
+        ```
+        android_binary(
+          name = 'messenger',
+          manifest = 'AndroidManifest.xml',
+          keystore = '//keystores:prod',
+          package_type = 'release',
+          proguard_config = 'proguard.cfg',
+          deps = [
+            ...
+          ],
+        )
+
+        android_instrumentation_apk(
+          name = 'messenger_test',
+          manifest = 'AndroidInstrumentationManifest.xml',
+          apk = ':messenger',
+          deps = [
+            ...
+          ],
+        )
+
+        android_instrumentation_test(
+          name = 'messenger_instrumentation_test',
+          apk = ':messenger_test',
+        )
+        ```
+    """,
+    further = None,
+    attrs = (
+        # @unsorted-dict-items
+        buck.inject_test_env_arg()
+        | {
+            "apk": attrs.dep(
+                doc = """
+                The APK containing the tests. Can be an `android_binary()`,
+                 an `apk_genrule()` or an `android_instrumentation_apk()`.
+            """,
+            ),
+        }
+        | buck.test_label_arg()
+        | buck.test_rule_timeout_ms()
+        | buck.licenses_arg()
+        | buck.contacts_arg()
+        | {
+            "clear_package_data": attrs.bool(
+                default = False,
+                doc = """
+                Runs `pm clear` on the app and test packages before the test run if set to True.
+            """,
+            ),
+            "collect_tombstones": attrs.bool(
+                default = False,
+                doc = """
+                Checks whether the test generated any tombstones, and downloads them from the emulator if true.
+            """,
+            ),
+            "disable_animations": attrs.bool(
+                default = False,
+                doc = """
+                Disables animations on the emulator if set to True.
+            """,
+            ),
+            "env": attrs.dict(key = attrs.string(), value = attrs.arg(), sorted = False, default = {}),
+            "extra_instrumentation_args": attrs.option(attrs.dict(key = attrs.string(), value = attrs.arg()), default = None),
+            "instrumentation_test_listener": attrs.option(attrs.exec_dep(), default = None),
+            "instrumentation_test_listener_class": attrs.option(attrs.string(), default = None),
+            "is_self_instrumenting": attrs.bool(default = False),
+            "log_extractors": attrs.dict(key = attrs.string(), value = attrs.string(), sorted = False, default = {}),
+            "meta_internal_extra_params": META_INTERNAL_EXTRA_PARAMS,
+            "re_caps": RE_CAPS,
+            "re_use_case": RE_USE_CASE,
+            "record_video": attrs.bool(default = False, doc = "Record video of test run and collect it as TRA"),
+            "_android_emulators": attrs.option(
+                attrs.transition_dep(cfg = clear_platform_transition, providers = [LocalResourceInfo]),
+                default = None,
+                doc = """
+                If provided, local resource of "android_emulators" type will be required to run this test locally and this target will be used to manage it. If omitted, local resource of "android_emulators" type will be ignored even if requested by the test runner.
+            """,
+            ),
+            "_android_toolchain": toolchains_common.android(),
+            "_exec_os_type": buck.exec_os_type_arg(),
+            "_java_test_toolchain": toolchains_common.java_for_host_test(),
+            "_java_toolchain": toolchains_common.java_for_android(),
+            "_test_srcs": attrs.list(attrs.source(allow_directory = True), default = []),
+        }
+        | test_common.attributes()
+    ),
+)

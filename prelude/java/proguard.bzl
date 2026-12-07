@@ -9,10 +9,12 @@
 load(
     "@prelude//java:java_providers.bzl",
     "JavaPackagingDep",  # @unused Used as type
+    "compile_time_read_marker_output",
 )
 load("@prelude//java:java_toolchain.bzl", "JavaToolchainInfo")
 load("@prelude//java/utils:java_more_utils.bzl", "get_path_separator_for_exec_os")
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
+load("@prelude//utils:argfile.bzl", "at_argfile")
 load("@prelude//utils:expect.bzl", "expect")
 
 ProguardOutput = record(
@@ -159,6 +161,33 @@ def get_proguard_output(
         proguard_configs.append(ctx.attrs.proguard_config)
     proguard_configs.extend(additional_proguard_configs)
 
+    # A prebuilt jar's consumer rules are already its `proguard_config`.
+    consumer_proguard_rules_extractor = ctx.attrs._java_toolchain[JavaToolchainInfo].consumer_proguard_rules_extractor
+    library_jars = [packaging_dep.jar for packaging_dep in java_packaging_deps if packaging_dep.jar and not packaging_dep.is_prebuilt_jar]
+    if consumer_proguard_rules_extractor and library_jars:
+        library_consumer_rules = ctx.actions.declare_output("proguard/library_consumer_rules.pro", has_content_based_path = True)
+        ctx.actions.run(
+            cmd_args(
+                consumer_proguard_rules_extractor[RunInfo],
+                at_argfile(
+                    actions = ctx.actions,
+                    name = "proguard/library_jars.args",
+                    args = cmd_args([cmd_args("--jar", jar) for jar in library_jars]),
+                ),
+                "--output",
+                library_consumer_rules.as_output(),
+            ),
+            category = "extract_consumer_proguard_rules",
+            identifier = "libraries",
+        )
+        proguard_configs.append(library_consumer_rules)
+
+    # Packaged annotations can carry the compile-only `@CompileTimeRead` marker; ProGuard must
+    # resolve it without packaging it.
+    compile_time_read_marker = ctx.attrs._java_toolchain[JavaToolchainInfo].compile_time_read_marker
+    if compile_time_read_marker != None:
+        additional_jars = additional_jars + [compile_time_read_marker_output(compile_time_read_marker).full_library]
+
     if skip_proguard:
         input_jars_to_output_jars = {input_jar: input_jar for input_jar in input_jars.keys()}
         mapping = ctx.actions.write("proguard/mapping.txt", [], has_content_based_path = False)
@@ -166,13 +195,20 @@ def get_proguard_output(
         seeds = None
         usage = None
     else:
-        input_jars_to_output_jars = {
-            input_jar: ctx.actions.declare_output(
-                "proguard_output_jars/{}_{}_obfuscated.jar".format(input_jar.short_path, i),
+        # Name each jar by a hash of its owner and its short path, numbered only among the jars that
+        # share both, so that adding or removing an unrelated library does not rename it. Starlark's
+        # hash() of a string is deterministic, and the count keeps names unique even if two owners'
+        # hashes collide.
+        input_jars_to_output_jars = {}
+        name_counts = {}
+        for input_jar, owner in input_jars.items():
+            name = "{}/{}".format(hash(str(owner)) & 0xFFFFFFFF, input_jar.short_path)
+            count = name_counts.get(name, 0)
+            name_counts[name] = count + 1
+            input_jars_to_output_jars[input_jar] = ctx.actions.declare_output(
+                "proguard_output_jars/{}_{}_obfuscated.jar".format(name, count),
                 has_content_based_path = False,
             )
-            for i, input_jar in enumerate(input_jars.keys())
-        }
         mapping = ctx.actions.declare_output("proguard/mapping.txt", has_content_based_path = True)
         configuration = ctx.actions.declare_output("proguard/configuration.txt", has_content_based_path = True)
         seeds = ctx.actions.declare_output("proguard/seeds.txt", has_content_based_path = True)

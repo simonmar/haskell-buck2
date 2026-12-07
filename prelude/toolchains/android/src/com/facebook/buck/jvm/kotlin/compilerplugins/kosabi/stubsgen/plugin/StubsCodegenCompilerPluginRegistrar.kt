@@ -10,17 +10,17 @@
 
 package com.facebook.kotlin.compilerplugins.kosabi.stubsgen.plugin.stubsgen_k2
 
-import com.facebook.kotlin.compilercompat.CompilerPluginRegistrarCompat
 import com.facebook.kotlin.compilerplugins.kosabi.common.Logger
 import java.io.File
 import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
+import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.fir.extensions.FirAnalysisHandlerExtension
 
 @OptIn(org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi::class)
-class StubsCodegenCompilerPluginRegistrar : CompilerPluginRegistrarCompat() {
+class StubsCodegenCompilerPluginRegistrar : CompilerPluginRegistrar() {
 
-  override val pluginIdCompat: String = "com.facebook.kotlin.compilerplugins.kosabi.stubsgen"
+  override val pluginId: String = "com.facebook.kotlin.compilerplugins.kosabi.stubsgen"
 
   override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
 
@@ -39,6 +39,7 @@ class StubsCodegenCompilerPluginRegistrar : CompilerPluginRegistrarCompat() {
             stubsDumpDir = stubsGenDir,
             stubsClassOutputDir = stubsClassOutputDir,
             classPaths = classPaths,
+            skipJavaImports = configuration.get(skipJavaImportsKey).toBoolean(),
         ),
     )
   }
