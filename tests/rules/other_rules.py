@@ -14,6 +14,28 @@ import urllib.request
 from harness import IDENTITY, LOG_DIR, COMPILES, append, buck2, build, compiled_modules, configured, expect, expect_output, expect_set, compiles_module, module_name, replace, tail, target_name, what_ran, write
 
 
+def check_library_less_conf(st):
+    """library_less_conf.py leaves out of a conf the fields that name the
+    package's libraries, whatever their case and however many lines their
+    values take, and keeps the others."""
+    conf = (
+        "name: p\n"
+        "import-dirs:\n"
+        "    /p/imports\n"
+        "library-dirs: /p/lib\n"
+        "    /p/lib2\n"
+        "Hs-Libraries: HSp\n"
+        "extra-libraries:\n"
+        "    z\n"
+        "depends: base\n"
+    )
+    write("library-less-in.conf", conf)
+    buck2("run", "prelude//haskell/tools:library_less_conf", "--", os.path.abspath("library-less-in.conf"), os.path.abspath("library-less-out.conf"))
+    with open("library-less-out.conf") as f:
+        out = f.read()
+    expect("the library fields are gone (got:\n{})".format(out), out == "name: p\nimport-dirs:\n    /p/imports\ndepends: base\n")
+
+
 def check_test_build_tools(st):
     """Tests and executables run with their run_tool_depends on PATH.
     uses-tool and uses-run-tool are tests that run //test-suite:tool by

@@ -21,6 +21,7 @@ haskell_library(
     name = "a",
     srcs = {"A.C": "A/C.hs", "A.S": "A/S.hs"},
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     deps = [":c-a"],
     compile_granularity = COMPILE_GRANULARITY,
 )
@@ -29,6 +30,7 @@ haskell_library(
     name = "b",
     srcs = {"B.C": "B/C.hs", "B.S": "B/S.hs"},
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     deps = [":c-b"],
     compile_granularity = COMPILE_GRANULARITY,
 )

@@ -68,10 +68,10 @@ PerModuleClosures = provider(fields = {"by_module": provider_field(dict)})
 # with them. `libs` are all of the target's dependencies, direct and
 # transitive. See Note [Libraries of the early package dbs].
 #
-# A prebuilt dependency, or a local one named in `final`, is on its final
-# db, with its interface directories as inputs. Every other local
-# dependency is on a db that names no library, so that the compile doesn't
-# wait for its library to be built:
+# A dependency named in `final` is on its final db, with its interface
+# directories as inputs. Every other dependency is on a db that names no
+# library, so that the compile doesn't wait for its library to be built, or
+# depend on it:
 #
 # - A dependency compiled per-module: its early db. This adds no inputs,
 #   because each module's compile adds the particular interfaces it imports
@@ -457,37 +457,41 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     # dependencies, it gets library-less dbs.
     narrowed_splice_packages = {}
 
-    # A splice can run code of any prebuilt package, since all their
-    # libraries are there from the start (see Note [Libraries of the early
-    # package dbs]). So only local packages are checked here.
-    prebuilt = s.prebuilt_ids
-
     # The package flags of a Template Haskell module. That is the target's
     # set, unless the module has explicit level imports, which may narrow it.
     def splice_packages(n):
         if n not in splice_imports:
             return target_splice_packages
-        libs = {lib: m for lib, m in splice_imports[n] if lib != s.this_pkg}
+        # The splice imports name units by id, and the splice sets name
+        # libraries by name, which for a prebuilt library is another thing.
+        libs = {s.prebuilt_names.get(lib, lib): m for lib, m in splice_imports[n] if lib != s.this_pkg}
         imports_own = len([lib for lib, _ in splice_imports[n] if lib == s.this_pkg]) > 0
         # An import of a module that several dependencies re-export, or that
         # its own package exposes as well, comes through each of them, and
         # any one would do. But each of them has to be covered here. That is
         # stricter than it needs to be, in a case that should be rare.
         for lib, m in libs.items():
-            if lib not in target_splice_packages.final and lib not in prebuilt:
+            if lib not in target_splice_packages.final:
                 fail("{}: {}'s splice import of {} runs code from {}, but splice_depends doesn't list it".format(s.label, _module_of(n), m, lib))
         # A dependency that isn't listed, but that a listed one's closure
         # brings in, has no closure of its own here. A module that imports
         # from one gets the target's whole set, as does a module that imports
         # one of the target's own modules.
-        if [l for l in libs if l not in splice_infos.listed and l not in prebuilt] or imports_own:
+        if [l for l in libs if l not in splice_infos.listed] or imports_own:
             return target_splice_packages
         names = sorted([l for l in libs if l in splice_infos.listed])
         key = " ".join(names)
         if key not in narrowed_splice_packages:
+            # The prebuilt libraries of the target's set stay in, as the
+            # target's other modules have them (see early_packages). They
+            # exist before the build starts, so leaving them out would gain
+            # nothing, and a module whose splices import only prebuilt code
+            # then has the same flags as those modules, and so shares their
+            # worker session.
+            final = set(list(splice_libraries(actions, splice_infos, names)) + list(early_packages.final))
             # Named by position, since a name made from the libraries' names
             # could be the same for two sets: "a-b" from both [a, b] and [a-b].
-            narrowed_splice_packages[key] = packages("splice-" + str(len(narrowed_splice_packages)), splice_libraries(actions, splice_infos, names))
+            narrowed_splice_packages[key] = packages("splice-" + str(len(narrowed_splice_packages)), final)
         return narrowed_splice_packages[key]
 
     # The package flags of a compile, from a response file that is a phantom
@@ -841,9 +845,9 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     tag = ctx.actions.artifact_tag()
 
     # A module's package flags (see _package_dbs). They have the final dbs
-    # of the prebuilt dependencies and of the local ones in `final`, and dbs
-    # that name no library for the other local ones. A module that runs no
-    # Template Haskell compiles against no local library.
+    # of the dependencies in `final`, and dbs that name no library for the
+    # others. A module that runs no Template Haskell compiles against no
+    # library.
     direct_sets = direct_dependency_libs(ctx, link_style, enable_profiling)
     dep_libs = list(ctx.actions.tset(HaskellLibraryInfoTSet, children = direct_sets).traverse())
 
@@ -872,8 +876,6 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             data_dirs = {var: d for lib in dep_libs if lib.name in final for var, d in lib.data_dirs.items()},
         )
 
-    early_packages = packages("early", set(), runs_th = False)
-
     # Only the actions of Template Haskell modules depend on the
     # dependencies' libraries, because only those modules load them, and so
     # only they have to wait for the libraries to be linked. Most Template
@@ -881,7 +883,16 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # explicit level imports narrows it to what its splices import (see Note
     # [Explicit level imports]).
     splice_infos = splice_dep_infos(ctx, link_style, enable_profiling)
-    target_splice_packages = packages("splice", splice_libraries(ctx.actions, splice_infos))
+    target_final = splice_libraries(ctx.actions, splice_infos)
+    target_splice_packages = packages("splice", target_final)
+
+    # The other modules can in principle just use all the library-less dbs. 
+    # But instead we give them the final dbs of the prebuilt libraries that 
+    # the Template Haskell modules get.  Thiis costs nothing (a prebuilt 
+    # library exists before the build starts), and it makes it more likely 
+    # that we use the exact same set of libraries for both TH and non-TH modules, 
+    # which reduces the chance that the worker needs to split the session.
+    early_packages = packages("early", set([lib.name for lib in dep_libs if lib.is_prebuilt and lib.name in target_final]), runs_th = False)
     module_libs = {lib.name: lib for lib in dep_libs if lib.modules != None}
     this_pkg = pkgname or haskell_library_unit_id(ctx.label)
 
@@ -996,9 +1007,9 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 
     module_lib_dirs = {name: out_dir_of(lib) for name, lib in module_libs.items()}
 
-    # The unit ids of the prebuilt dependencies. The deps tool names the
-    # packages that splice imports come through by unit id.
-    prebuilt_ids = set([lib.id for lib in dep_libs if lib.is_prebuilt])
+    # The names of the prebuilt dependencies by unit id. The deps tool names
+    # the packages that splice imports come through by unit id.
+    prebuilt_names = {lib.id: lib.name for lib in dep_libs if lib.is_prebuilt}
 
     modules = {
         n: HaskellModuleFiles(hi = hi_of[n], abi = abi_of[n], dyn_hi = dyn_hi_of[n] if dynamic_too else None)
@@ -1019,7 +1030,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             modules = modules,
             module_libs = module_libs,
             module_lib_dirs = module_lib_dirs,
-            prebuilt_ids = prebuilt_ids,
+            prebuilt_names = prebuilt_names,
             splice_infos = splice_infos,
             packages = packages,
             early_packages = early_packages,
@@ -1388,13 +1399,12 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # 2. What it waits for
 #
 # A Template Haskell module compiles against the final package dbs of the
-# local dependencies that the target's splice_depends lists (see
-# target_splice_libraries in compile.bzl), with their libraries and the native
-# libraries they depend on as inputs. So it waits only for those libraries
-# (and those of their own dependencies), and compiles against library-less
-# dbs for the other local dependencies, like any other module. The prebuilt packages'
-# libraries are there from the start, so a Template Haskell module gets
-# them all.
+# dependencies that the target's splice_depends lists, local or prebuilt,
+# and of their closures (see target_splice_libraries in compile.bzl), with
+# their libraries and the native libraries they depend on as inputs. So it
+# waits only for those libraries, and compiles again only when they change,
+# and it compiles against library-less dbs for the other dependencies, like
+# any other module.
 #
 # A module with explicit level imports narrows the target's list further,
 # to the libraries that its splices import. See Note [Explicit level
@@ -1559,18 +1569,23 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # gets either a db that names no library (the early db of one compiled
 # per-module, or the library-less db of one built with --make), or its
 # final db, which names the library and brings it as an input of the
-# compile. The prebuilt packages share one db, whose libraries exist before
-# the build starts:
+# compile. A prebuilt dependency has a db that names no library too, the
+# same conf without the fields that name its libraries:
 #
-#                                 local dependency         prebuilt
-#                                 (per-module, --make)     dependency
-#   module that runs no TH        no library               final
-#   TH module                     final if listed,         final
-#                                 else no library
-#   TH module, explicit level     final if listed and      final
-#   imports                       its splice imports
-#                                 need it,
-#                                 else no library
+#                               local dependency      prebuilt dependency
+#   module that runs no TH      no library            final if listed,
+#                                                     else no library
+#   TH module                   final if listed,      final if listed,
+#                               else no library       else no library
+#   TH module, explicit level   final if listed and   final if listed,
+#   imports                     its splice imports    else no library
+#                               need it, else no
+#                               library
+#
+# "Listed" means in the closure of what the target's splice_depends lists.
+# A prebuilt library exists before the build starts, so its final db costs
+# a compile nothing, and every module gets the same prebuilt dbs, which
+# keeps the target's modules in one worker session.
 #
 # A final db comes with the final dbs of the dependency's closure. A module
 # that runs no Template Haskell never starts the interpreter, so it doesn't
@@ -1596,11 +1611,14 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #
 # The splice imports refine the target's splice_depends, as a module's
 # imports refine its target's dependencies. The module compiles against the
-# final dbs of the listed dependencies, local or prebuilt, that its splice
-# imports come through, and against dbs that name no library for the
-# others. So it waits only for those libraries, even if its target lists
-# more. A module that a dependency re-exports comes through that
-# dependency, whose closure has the package that defines it.
+# final dbs of the listed local dependencies that its splice imports come
+# through, and against dbs that name no library for the other local ones.
+# So it waits only for those libraries, even if its target lists more. It
+# keeps the final dbs of all the listed prebuilt ones, as every module of
+# the target does (see Note [Libraries of the early package dbs]): those
+# libraries exist before the build starts. A module that a dependency
+# re-exports comes through that dependency, whose closure has the package
+# that defines it.
 #
 # A splice import from a dependency outside the closures of the listed ones
 # is an error, as an import from a package that isn't a dependency is. A

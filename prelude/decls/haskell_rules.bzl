@@ -203,14 +203,17 @@ haskell_library = prelude_rule(
             # Tools for per-module compilation
             "_per_module_compile": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:per_module_compile")),
             "_per_module_deps": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:per_module_deps")),
-            # The local dependencies (compiled per-module or built with
-            # --make) whose code the target's Template Haskell splices and
-            # ANN pragmas run. The target's compile (a Template Haskell
-            # module's, with per_module) waits until these libraries, and
-            # the libraries they depend on, are linked. Its splices can't run
-            # code of any other local library. Splices can always run code of prebuilt packages, so
-            # listing those makes no difference. The default, an empty list,
-            # means that splices run no local library's code.
+            # The dependencies, local or prebuilt, whose code the target's
+            # Template Haskell splices and ANN pragmas run, including GHC's
+            # own packages: template-haskell for splices that call its API or
+            # use quotes, and base for splices that run code of their own
+            # target. The target's compile (a Template Haskell module's,
+            # with per_module) waits until the local ones, and the libraries
+            # they depend on, are linked. Its splices can't run code of any
+            # other library. (A dynamically linked GHC has its own packages
+            # loaded already, so it doesn't enforce this for GHC's packages.)
+            # The default, an empty list, means that splices run no
+            # library's code.
             "splice_depends": attrs.list(attrs.dep(), default = []),
             # Libraries that are part of this one, as the C of a Cabal package
             # is part of its library: their objects are in its archive, and
