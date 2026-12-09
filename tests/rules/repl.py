@@ -38,10 +38,15 @@ def check_repl_unit(st):
     """The output of //lib-user:lib-user[repl] is the options of the target
     as one unit, with its dependencies from their package dbs, which
     building it builds: GHCi loads it and evaluates B.M.m, which uses lib's
-    A.Mid."""
+    A.Mid. With -fwrite-ide-info, the session writes B.M's .hie file under
+    buck-out/repl, not next to the module's source."""
     out = buck2("build", "//lib-user:lib-user[repl]", "--show-full-simple-output").stdout.strip().splitlines()[-1]
-    p = ghci(["@" + out, "-e", "B.M.m"], "")
+    p = ghci(["@" + out, "-fwrite-ide-info", "-e", "B.M.m"], "")
     expect("GHCi evaluates B.M.m to 4 (got:\n{})".format(tail(p.stdout + p.stderr, 10)), p.returncode == 0 and p.stdout.strip().endswith("4"))
+    beside = [os.path.join(d, f) for d, _, fs in os.walk("lib-user") for f in fs if f.endswith(".hie")]
+    expect("no .hie file is written among lib-user's sources (got: {})".format(beside), not beside)
+    under = [os.path.join(d, f) for d, _, fs in os.walk("buck-out/repl") for f in fs if f == "M.hie"]
+    expect("B.M's .hie file is under buck-out/repl", len(under) > 0)
 
 
 def check_repl_run(st):
