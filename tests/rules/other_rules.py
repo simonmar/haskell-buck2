@@ -11,7 +11,7 @@ import tempfile
 import time
 import urllib.request
 
-from harness import IDENTITY, LOG_DIR, COMPILES, append, buck2, build, compiled_modules, configured, expect, expect_output, expect_set, compiles_module, module_name, replace, tail, target_name, what_ran, write
+from harness import IDENTITY, LOG_DIR, COMPILES, append, buck2, build, compiled_modules, configured, expect, expect_output, expect_set, compiles_module, module_name, replace, restoring, tail, target_name, what_ran, write
 
 
 def check_test_build_tools(st):
@@ -154,6 +154,12 @@ def check_cache(st):
     clean build finds them all there. Without `[buck2]
     default_allow_cache_upload`, nothing is uploaded.
 
+    th-internal-splice's static library is built and uploaded, and then
+    built again after a clean and an edit to P.Use. P.Use compiles again,
+    and its splice runs P.Gen. P.Gen's compile is found in the cache, so
+    buck2 fetches only the P.Gen outputs that P.Use's compile has as
+    inputs. The splice must still find P.Gen's code.
+
     The per-module compiles' dep files are in the cache too. After a clean
     and a new export of A.Base, B.M, which imports A.Mid, is found by its dep
     file. Its dep file lists A.Mid's ABI alone, which the edit leaves the
@@ -223,6 +229,17 @@ def check_cache(st):
         }
         expect_set("kinds of action found in the cache",
                    {k for k, is_kind in kinds.items() if any(is_kind(c, i) for c, i in cached)}, set(kinds))
+
+        def splice_from_cached_module():
+            buck2("clean")
+            build("//th-internal-splice:static-main")
+            buck2("clean")
+            append("th-internal-splice/P/Use.hs", "\n-- An edit that doesn't change P.Use's code.\n")
+            build("//th-internal-splice:static-main")
+            expect_set("modules compiled after an edit to P.Use, with the cache",
+                       compiled_modules(what_ran()), {"static:P.Use"})
+            expect_output("//th-internal-splice:static-main", "after an edit to P.Use, with the cache", "42")
+        restoring("th-internal-splice/P/Use.hs", splice_from_cached_module)
 
         buck2("clean")
         # Earlier checks may have edited A.Base's exports already.
