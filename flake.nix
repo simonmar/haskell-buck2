@@ -11,10 +11,48 @@
       # prelude/haskell/tools/worker/buck2-ghc-worker.cabal and the matrices of
       # .github/workflows/buck2-ghc-worker.yml and rules.yml.
       ghcs = [ "ghc967" "ghc984" "ghc9103" "ghc9124" "ghc9141" ];
+      # The release of buck2 that version.bzl names.
+      versionBzl = builtins.readFile ./version.bzl;
+      bzlString = name:
+        let m = builtins.match ".*\n${name} = \"([^\"]*)\"\n.*" versionBzl;
+        in if m == null then throw "flake.nix: version.bzl has no ${name}" else builtins.head m;
+      buck2Release = bzlString "BUCK2_RELEASE";
+      # The hashes of the release's buck2 binaries. When version.bzl names a
+      # new release, replace them. For each platform, get the new hash with
+      #   nix store prefetch-file https://github.com/facebook/buck2/releases/download/RELEASE/buck2-TARGET.zst
+      buck2Binaries = {
+        release = "2026-12-01";
+        aarch64-darwin = { target = "aarch64-apple-darwin"; hash = "sha256-S8XMu5u1NiORtQCXNeavsw9Zs7IkB92vWBm1ZtZ4+Tc="; };
+        aarch64-linux = { target = "aarch64-unknown-linux-gnu"; hash = "sha256-Zaymrfrm1WZC6rWe7x9c1p8Ujo+L7y62AaCWNnR4Kh8="; };
+        x86_64-linux = { target = "x86_64-unknown-linux-gnu"; hash = "sha256-vugRe3kLa/OfbJSuLE46EQXblAwv1O3i6GJLNKyw2Og="; };
+      };
+      # nixpkgs's buck2, with the binary of the release that version.bzl
+      # names. nixpkgs can lag behind buck2's releases, so the flake doesn't
+      # rely on it having this one. The other binaries of nixpkgs's package
+      # (rust-project and starlark_fmt) aren't needed here.
+      buck2 = pkgs:
+        assert buck2Binaries.release == buck2Release
+          || throw "flake.nix: buck2Binaries has the hashes of buck2 ${buck2Binaries.release}, but version.bzl names ${buck2Release}";
+        let binary = buck2Binaries.${pkgs.stdenv.hostPlatform.system}
+          or (throw "flake.nix: buck2 has no release binary for ${pkgs.stdenv.hostPlatform.system}");
+        in pkgs.buck2.overrideAttrs {
+          version = buck2Release;
+          srcs = [
+            (pkgs.fetchurl {
+              url = "https://github.com/facebook/buck2/releases/download/${buck2Release}/buck2-${binary.target}.zst";
+              inherit (binary) hash;
+            })
+          ];
+          installPhase = ''
+            runHook preInstall
+            install -D buck2* $out/bin/buck2
+            runHook postInstall
+          '';
+        };
       # What tests/rules/run.sh needs besides GHC. clang: the C compiler of
       # buck2's default C toolchain. bazel-remote: the remote cache of
       # check_cache (BAZEL_REMOTE).
-      testTools = pkgs: [ pkgs.buck2 pkgs.python3 pkgs.clang pkgs.bazel-remote ];
+      testTools = pkgs: [ (buck2 pkgs) pkgs.python3 pkgs.clang pkgs.bazel-remote ];
     in
     {
       checks = forAllSystems (pkgs:

@@ -68,10 +68,8 @@ jobs:
           cabal-update: false
 
       # The release of buck2 that the prelude is for, which version.bzl
-      # names. `nix flake check` tests with the buck2 of the nixpkgs that
-      # flake.lock pins instead, which can be an older release until nixpkgs
-      # has this one. When nixpkgs has it, update flake.lock too, so that the
-      # two test with the same buck2.
+      # names. The flake installs the same release, but it also needs the
+      # hashes of the release's binaries, which are kept in flake.nix.
       - name: Install buck2
         run: |
           BUCK2_VERSION=$(sed -n 's/^BUCK2_RELEASE = "\(.*\)"$/\1/p' version.bzl)
