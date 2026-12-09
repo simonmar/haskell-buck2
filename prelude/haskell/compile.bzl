@@ -29,6 +29,7 @@ load(
     "attr_deps",
     "attr_deps_haskell_lib_infos",
     "attr_deps_haskell_link_infos",
+    "compile_identifier",
     "variant_name",
     "is_haskell_src",
     "output_extensions",
@@ -524,6 +525,7 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
     splices = target_splice_env(ctx, link_style, enable_profiling)
     args = compile_args(ctx, link_style, enable_profiling, pkgname, dynamic_too = dynamic_too, final = splices.final)
     import_dir = "hi-" + args.variant
+    identifier = compile_identifier(args.variant, dynamic_too)
     # The outputs are at fixed paths, where the next run finds them to reuse
     # (see run_ghc).
     result = CompileResultInfo(
@@ -538,7 +540,7 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
         ctx.actions.run(
             cmd_args("mkdir", "-p", result.objects.as_output(), result.hi.as_output(), result.stubs.as_output()),
             category = "haskell_compile",
-            identifier = args.variant,
+            identifier = identifier,
         )
         return result
 
@@ -568,7 +570,7 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
     # GHC >= 9.4 tracks file changes with hashes rather than
     # timestamps, so this is safe even though Buck doesn't preserve
     # timestamps on artifacts.
-    run_ghc(ctx, compile_cmd, splices, args.variant, args.variant, steps, step_args, "haskell_compile")
+    run_ghc(ctx, compile_cmd, splices, identifier, args.variant, steps, step_args, "haskell_compile")
 
     return result
 
@@ -588,7 +590,8 @@ def target_splice_env(ctx: AnalysisContext, link_style: LinkStyle, enable_profil
 #
 # Before `cmd`, the shell runs `steps`, which are shell commands. They take
 # `step_args` from the front of the positional parameters and shift them
-# off. `variant` is the action's identifier (see variant_name). `name` names
+# off. `variant` is the action's identifier (see variant_name and
+# compile_identifier). `name` names
 # the directories that the action makes, and has to be unique among the
 # target's run_ghc actions.
 #

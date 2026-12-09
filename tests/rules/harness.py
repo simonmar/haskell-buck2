@@ -22,6 +22,18 @@ LOG_DIR = "buck-logs"
 DEV_STYLE = "static_pic" if sys.platform == "darwin" else "shared"
 OPT_STATIC_STYLE = "static_pic" if sys.platform == "darwin" else "static"
 
+# The identifier of a dev mode compile of a library that is built both
+# static and shared. On macOS, dev mode builds static_pic, and the compile
+# also makes the shared variant's objects with -dynamic-too, so the
+# identifier is "static_pic+shared". Elsewhere, dev mode builds only the
+# shared variant, so the identifier is "shared".
+DEV_LIBRARY_COMPILE = DEV_STYLE + "+shared" if sys.platform == "darwin" else DEV_STYLE
+
+# The identifier of an opt mode static compile that also makes the shared
+# variant's objects with -dynamic-too, such as that of a library that is
+# built both ways.
+OPT_STATIC_DYNAMIC_TOO = OPT_STATIC_STYLE + "+shared"
+
 
 class CheckFailed(Exception):
     pass

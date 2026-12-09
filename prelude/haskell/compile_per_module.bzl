@@ -35,6 +35,7 @@ load(
 load(
     "@prelude//haskell:util.bzl",
     "attr_deps",
+    "compile_identifier",
     "variant_name",
     "haskell_library_unit_id",
     "is_haskell_src",
@@ -191,7 +192,7 @@ def per_module_out_dir(link_style: LinkStyle, enable_profiling: bool) -> str:
 #
 # The links are made before any module compiles, so most of them dangle at
 # first, and GHC finds a module only once its interface is written.
-def _declare_interface_view(ctx: AnalysisContext, out_dir: str, variant: str, nodes: list, hisuf: str, dynamic_too: bool) -> struct:
+def _declare_interface_view(ctx: AnalysisContext, out_dir: str, identifier: str, nodes: list, hisuf: str, dynamic_too: bool) -> struct:
     # The view is beside the output directory.
     base = paths.dirname(out_dir)
     view = ctx.actions.declare_output(paths.join(base, "interface-view"), dir = True, has_content_based_path = False)
@@ -212,7 +213,7 @@ def _declare_interface_view(ctx: AnalysisContext, out_dir: str, variant: str, no
     ctx.actions.run(
         cmd_args("sh", "-c", 'script=$PWD/$2; mkdir -p "$1" && cd "$1" && sh -e "$script"', "sh", view.as_output(), links),
         category = "haskell_view",
-        identifier = variant,
+        identifier = identifier,
     )
     # The script that makes the links also lists the target's modules.
     return struct(dir = view, links = links)
@@ -409,7 +410,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     hi = s.hi
     stubs = s.stubs
     prefix = s.prefix
-    variant = s.variant
+    compile_id = s.compile_id
     osuf = s.osuf
     hisuf = s.hisuf
     tag = s.tag
@@ -680,7 +681,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         needs_data = len(module_data_dirs) > 0
         script = in_env(env_with(module_tools), cmd_args(compile_script))
         category = "haskell_compile"
-        identifier = variant + "/" + n
+        identifier = compile_id + "/" + n
         in_worker = worker_info != None and not module_tools and not needs_data
         if worker_info != None and not in_worker:
             outside_worker[n] = struct(tools = module_tools, data_dirs = needs_data)
@@ -840,6 +841,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # (see Note [Template Haskell modules], section 6).
     if link_style != LinkStyle("shared") and not enable_profiling and splice_objects_kind(ctx, False) == "dynamic":
         dynamic_too = True
+    compile_id = compile_identifier(variant, dynamic_too)
 
     # The tag of every input a module's dep file may list: see Note [Early
     # cut-off by dep files].
@@ -937,7 +939,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 
     out_dir = per_module_out_dir(link_style, enable_profiling)
     module_outputs = _declare_module_outputs(ctx, out_dir, nodes, osuf, hisuf, dynamic_too)
-    interface_view = _declare_interface_view(ctx, out_dir, variant, nodes, hisuf, dynamic_too)
+    interface_view = _declare_interface_view(ctx, out_dir, compile_id, nodes, hisuf, dynamic_too)
     o_of = module_outputs.o
     hi_of = module_outputs.hi
     abi_of = module_outputs.abi
@@ -989,7 +991,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             hidden = haskell_toolchain.compiler,
         )),
         category = "haskell_deps",
-        identifier = variant,
+        identifier = compile_id,
     )
 
     # The output directory of each dependency compiled per-module, where the
@@ -1044,7 +1046,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             hi = hi,
             stubs = stubs,
             prefix = prefix,
-            variant = variant,
+            compile_id = compile_id,
             osuf = osuf,
             hisuf = hisuf,
             tag = tag,
