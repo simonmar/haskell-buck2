@@ -162,3 +162,11 @@ def variant_name(link_style: LinkStyle, enable_profiling: bool) -> str:
     if enable_profiling:
         variant += "-prof"
     return variant
+
+# The identifier of a compile's actions. It is the compile's variant, with
+# "+shared" added when the compile also makes the objects of the shared
+# variant with -dynamic-too. For example, a library that is built both
+# static and shared is compiled once, and the compile of its module
+# GHC.Hs.Expr is "static+shared/GHC.Hs.Expr", not "static/GHC.Hs.Expr".
+def compile_identifier(variant: str, dynamic_too: bool) -> str:
+    return variant + "+shared" if dynamic_too else variant

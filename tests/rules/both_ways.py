@@ -12,7 +12,7 @@ from harness import (
     append,
     compiled_modules,
     CheckFailed,
-    DEV_STYLE,
+    DEV_LIBRARY_COMPILE,
     is_module_compile,
     Skipped,
     buck2,
@@ -192,7 +192,7 @@ def make_compile_dbs(target):
     with -m, and it prints the command as one string."""
     out = buck2("aquery", "-m", "//compile:make", "all_actions({})".format(target), "--output-attribute", "category", "--output-attribute", "identifier", "--output-attribute", "cmd", "--json").stdout
     for action in json.loads(out).values():
-        if action.get("category") == "haskell_compile" and action.get("identifier") == DEV_STYLE:
+        if action.get("category") == "haskell_compile" and action.get("identifier") == DEV_LIBRARY_COMPILE:
             cmd = action["cmd"].strip("[]").split(", ")
             return db_names(cmd[n + 1] for n, a in enumerate(cmd) if a == "-package-db")
     raise CheckFailed("no --make compile of {}".format(target))
