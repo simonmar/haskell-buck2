@@ -531,6 +531,13 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             if runs_th[n] and d in splice_objects:
                 # The objects a splice may load (see _splice_objects).
                 closure_files.append(splice_objects[d])
+                if splice_objects[d] != o_of[d]:
+                    # GHC finds a module's dynamic object through its
+                    # object for the compile's way. It first checks that the
+                    # object file for that way exists, and only then loads
+                    # the .dyn_o next to it. So the compile needs that object
+                    # as well. See Note [Template Haskell modules], section 6.
+                    closure_files.append(o_of[d])
         mod_packages = splice_packages(n) if runs_th[n] else early_packages
         # These are the build tools that the module's compile may run. Only
         # these tools are on the compile's PATH, so the compile depends only
@@ -1500,6 +1507,16 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #   instead, which compile() also arranges for --make.
 # - With -fexternal-interpreter, the interpreter is built in the same way
 #   as the compile, so it loads the objects that the compile makes itself.
+#
+# When the interpreter loads dynamic objects, GHC still looks for each
+# module's object for the compile's way first, such as P.Gen.o in a static
+# compile or P.Gen.p_o in a profiled one. If that file is missing, the splice
+# fails with "cannot find object file", even though GHC would then load
+# P.Gen.dyn_o instead. So the compile has both objects as inputs. A local
+# build usually has the first object on disk anyway, because the module's
+# own compile wrote it there. But when that compile's result comes from a
+# remote cache, buck2 fetches only the outputs that later actions have as
+# inputs.
 #
 # --make gets GHC to add -dynamic-too for just the modules that splices
 # need. A per-module compile can't do that, because it learns which modules
