@@ -85,6 +85,8 @@ main = do
              [testCase "compiles a target one-shot, and one with boot files with --make" $ getW >>= \w -> autoModes w ghc]
          , withTestWorker "a new worker's first splices, two at once" "auto" worker ghc libdir $ \getW ->
              [testCase "both compile" $ getW >>= \w -> firstSplices (sendOwn w) (twDir w)]
+         , withTestWorker "two targets whose splices make the same libraries" "auto" worker ghc libdir $ \getW ->
+             [testCase "each target's splices load that target's own libraries" $ getW >>= \w -> sameLibraries w ghc]
          , withResource (newPackage ghc "orphan") removePathForcibly $ \getDir ->
              dependentTestGroup "a worker whose parent has gone ends" AllFinish
                [testCase (show when') $ getDir >>= \dir -> orphan when' dir worker ghc libdir | when' <- [Idle, AfterASplice, DuringASplice]]
@@ -563,6 +565,28 @@ firstSplices send dir = do
     case r of
       Nothing -> assertBool (m ++ " compiles, in one of two sessions at once: its splice still waits for the other's") False
       Just (code, err) -> assertBool (m ++ " compiles, in one of two sessions at once: " ++ err) (code == 0)
+
+-- | Two targets have the same modules, and the worker compiles them in the
+-- same order, one target after the other. F.S's splice loads F.G's object,
+-- and F.T's splice loads F.H's object, which uses F.G. So each target's
+-- session makes one temporary library for F.G and then one for F.H, which
+-- depends on the first. If both sessions numbered their libraries from the
+-- same start, the second target's library for F.H would be linked against
+-- the first target's library for F.G, which has the same soname. F.T's
+-- splice would then fail to find the second target's F.G (see Note [A
+-- temporary directory per session] in Session).
+sameLibraries :: TestWorker -> String -> IO ()
+sameLibraries w ghc =
+  forM_ ["liba", "libb"] $ \name -> do
+    pkg <- targetOf w ghc name
+      [ ("G", "module F.G where\ng :: Int\ng = 1\n")
+      , ("H", "module F.H where\nimport F.G (g)\nh :: Int\nh = g + 1\n")
+      , ("S", "{-# LANGUAGE TemplateHaskell #-}\nmodule F.S where\nimport F.G (g)\nimport Language.Haskell.TH.Syntax (lift)\ns :: Int\ns = $(lift g)\n")
+      , ("T", "{-# LANGUAGE TemplateHaskell #-}\nmodule F.T where\nimport F.H (h)\nimport Language.Haskell.TH.Syntax (lift)\nt :: Int\nt = $(lift h)\n")
+      ]
+    forM_ [("G", []), ("H", []), ("S", ["F.G"]), ("T", ["F.H", "F.G"])] $ \(m, closure) -> do
+      (code, err) <- twSendIn w pkg (req ("F." ++ m) ("F/" ++ m)){extraFlags = ["-this-unit-id", pkg, "-dynamic", "-package", "template-haskell"], loadable = closure}
+      assertBool ("F." ++ m ++ " of " ++ pkg ++ " compiles: " ++ err) (code == 0)
 
 
 -- | Where modules have boot files, a compile must see each home module in
