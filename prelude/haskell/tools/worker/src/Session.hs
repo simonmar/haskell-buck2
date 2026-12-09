@@ -51,7 +51,7 @@ import GHC.Unit.Types (GenWithIsBoot (..), UnitId)
 import GHC.Utils.Logger (LogFlags (..))
 import GHC.Utils.Outputable (empty, renderWithContext, ($+$))
 import GHC.Utils.Panic (throwGhcExceptionIO)
-import GHC.Utils.TmpFs (cleanCurrentModuleTempFiles, cleanTempDirs, cleanTempFiles, forkTmpFsFrom, mergeTmpFsInto)
+import GHC.Utils.TmpFs (TmpFs, cleanCurrentModuleTempFiles, cleanTempFiles, forkTmpFsFrom, initTmpFs, mergeTmpFsInto)
 
 import Compat
 import DepFile (writeDepFiles)
@@ -82,10 +82,11 @@ data Shared = Shared
   { shDbs :: MVar (M.Map FilePath (UnitDatabase UnitId)) -- the package databases read so far, keyed by path (see Note [One copy of each package database])
   , shExternal :: MVar (M.Map [String] ExternalUnitCache) -- the external package states of the one-shot sessions, keyed by 'interfaceKey'
   , shUnits :: MVar (M.Map [String] (UnitState, Maybe HomeUnit)) -- the unit state of the one-shot sessions, keyed by session flags (see Note [One-shot sessions])
+  , shTmpFs :: TmpFs -- the temporary-file state that every session's own state is forked from, so that the sessions number their temporary files with one counter (see Note [A temporary directory per session])
   }
 
 newShared :: IO Shared
-newShared = Shared <$> newMVar M.empty <*> newMVar M.empty <*> newMVar M.empty
+newShared = Shared <$> newMVar M.empty <*> newMVar M.empty <*> newMVar M.empty <*> initTmpFs
 
 -- | A diagnostic that a compile reported: whether it is an error, and its
 -- rendered text.
@@ -103,7 +104,8 @@ newSession libdir files names shared mode r = do
   ref <- newIORef (error "buck2-ghc-worker: the session isn't made yet")
   let session = Session ref
   unGhc (initGhcMonad (Just libdir)) session
-  modifyIORef' ref (\hsc -> hsc{hsc_NC = names})
+  tmpfs <- forkTmpFsFrom (shTmpFs shared)
+  modifyIORef' ref (\hsc -> hsc{hsc_NC = names, hsc_tmpfs = tmpfs})
   dflags0 <- unGhc getSessionDynFlags session
   unGhc (modifyLogger (pushLogHook (\_ lf _ _ doc -> hPutStrLn stderr (renderWithContext (log_default_user_context lf) doc)))) session
   logger <- hsc_logger <$> readIORef ref
@@ -306,11 +308,17 @@ dbPaths dflags = concatMap path (reverse (foldr flag [UserPkgDb, GlobalPkgDb] (p
 
 -- | Remove the session's temporary files and directories, and stop its
 -- external interpreter if it started one, as GHC does when a session ends.
+--
+-- GHC's cleanTempDirs isn't called here. A session's temporary-file state
+-- shares its list of temporary directories with every other session (see
+-- Note [A temporary directory per session]), so cleanTempDirs would also
+-- remove the directories of the sessions that are still alive. GHC makes
+-- the session's own temporary directory inside gsTmpDir, so removing
+-- gsTmpDir removes it too.
 endSession :: GhcSession -> IO ()
 endSession s = do
   let hsc = gsEnv s
   cleanTempFiles (hsc_logger hsc) (hsc_tmpfs hsc)
-  cleanTempDirs (hsc_logger hsc) (hsc_tmpfs hsc)
   mapM_ stopInterp (hsc_interp hsc)
   removePathForcibly (gsTmpDir s)
 
@@ -896,10 +904,30 @@ loaded. The new session's splice would get the old library, and fail to
 find the new library's symbols ("During interactive linking, GHCi couldn't
 find the following symbol").
 
+The dynamic linker also matches libraries by their soname. GHC gives each
+temporary library the soname libghc_N.so, where N is the counter's value.
+A library that a splice loads records the earlier libraries of its session
+as dependencies, by soname. When the dynamic linker loads the library, it
+resolves each of those dependencies to the first library that it has
+loaded with that soname, in any session of the worker. So if two sessions,
+alive or dropped, had each made a libghc_12.so, one session's library could
+be linked against the other session's libghc_12.so. A splice then failed
+with the same error, naming a symbol of a module that the session's own
+libghc_12.so held.
+
 2. The solution
 
 Each session puts its temporary files in a directory of its own, which is
-never reused.
+never reused. Each session's temporary-file state is also forked from one
+state that the worker keeps for its whole life (shTmpFs). A forked state
+shares its counter with the state it was forked from, so every temporary
+library in the worker has a different file name and soname.
+
+A forked state also shares its list of temporary directories, so the list
+holds the directory of every session that the worker has made. That is why
+endSession removes only its own session's directory, and not every
+directory in the list. The list keeps the entries of dropped sessions, but
+each entry is only a pair of paths.
 -}
 
 {- Note [Hashing the libraries]
