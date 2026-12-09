@@ -9,6 +9,8 @@ import Control.Exception (SomeException, catch, displayException, throwIO, try)
 import System.Timeout (timeout)
 import Control.Monad (forever, void, when)
 import qualified Data.ByteString.Char8 as B8
+import qualified Data.Map.Strict as M
+import GHC.Fingerprint (getFileHash)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (BufferMode (..), hPutStrLn, hSetBuffering, stderr)
@@ -16,7 +18,8 @@ import System.Posix.Process (exitImmediately, getParentProcessID)
 
 import GHC.Utils.Panic (GhcException (..))
 import Grpc (serve)
-import Request (parseRequest)
+import GHC.ResponseFile (expandResponse)
+import Request (commandSessionArgs, parseRequest, sessionFlagsWith)
 import Worker
 
 main :: IO ()
@@ -62,14 +65,34 @@ persistent path = do
     p <- getParentProcessID
     when (p /= parent) end
   first <- newEmptyMVar
-  let handle argv = case parseRequest (map B8.unpack argv) of
-        Left err -> pure (2, B8.pack ("buck2-ghc-worker: " ++ err ++ "\n"))
-        Right req -> do
-          _ <- tryPutMVar first req
-          w <- readMVar worker
-          case w of
-            Left err -> pure (2, B8.pack (err ++ "\n"))
-            Right wk -> (\(code, err) -> (code, B8.pack err)) <$> compileRequest wk req
+  -- The rules pass some of a request's arguments in response files (@file),
+  -- which the GHC API doesn't read. See Note [Response files].
+  responses <- newMVar M.empty
+  let response file = modifyMVar responses $ \m -> case M.lookup file m of
+        Just v -> pure (m, v)
+        Nothing -> do
+          args <- expandResponse ['@' : file]
+          hash <- getFileHash file
+          let v = (args, '@' : show hash)
+          sum (map length args) `seq` pure (M.insert file v m, v)
+      expand arg = case arg of
+        '@' : file -> fst <$> response file
+        _ -> pure [arg]
+      keyArg arg = case arg of
+        '@' : file -> snd <$> response file
+        _ -> pure arg
+      handle argv = do
+        let command = map B8.unpack argv
+        args <- concat <$> mapM expand command
+        case parseRequest args of
+          Left err -> pure (2, B8.pack ("buck2-ghc-worker: " ++ err ++ "\n"))
+          Right req -> do
+            _ <- tryPutMVar first req
+            key <- (`sessionFlagsWith` req) <$> mapM keyArg (commandSessionArgs command)
+            w <- readMVar worker
+            case w of
+              Left err -> pure (2, B8.pack (err ++ "\n"))
+              Right wk -> (\(code, err) -> (code, B8.pack err)) <$> compileRequest wk key req
   void . forkIO $ serve path handle `catch` \(e :: SomeException) -> do
     hPutStrLn stderr ("buck2-ghc-worker: " ++ displayException e)
     exitImmediately (ExitFailure 1)
@@ -90,3 +113,18 @@ persistent path = do
       -- the exception (an interrupt, for example) ends the process.
       failed <- tryPutMVar worker (Left err)
       if failed then forever (threadDelay maxBound) else end
+
+-- Note [Response files]
+--
+-- The rules pass a target's package flags and its dependencies' interface
+-- directories in response files, which are the same for every module of
+-- the target. With hundreds of dependencies they hold thousands of
+-- arguments, which take several milliseconds to expand. So the worker
+-- expands each file once, which is safe because a worker lives for one
+-- build, and buck2 doesn't change a file during a build.
+--
+-- Comparing the expanded session flags on every request would be slow too.
+-- So a request's session key is its session flags with each response file
+-- replaced by the hash of its contents. Files with the same contents give
+-- the same key, so modules whose flags come from different files with the
+-- same contents share a session.
