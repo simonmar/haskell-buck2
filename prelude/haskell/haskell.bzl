@@ -890,7 +890,13 @@ def _repl(ctx: AnalysisContext, unit_id: str, native_libs: [_NamedNativeLibs, No
     if static_lib != None:
         native_flags += [cmd_args(static_lib, parent = 1, format = "-L{}"), "-lrepl-" + unit_id]
 
-    unit_args = cmd_args(ghc_flags, args.args_for_file, roots.values(), native_flags, args.srcs)
+    # Whatever a session writes for the unit, such as .hie files with
+    # -fwrite-ide-info or objects with -fobject-code, goes under buck-out,
+    # Otherwise it will be written next to the sources! It's fine to have an 
+    # unmanaged directory like this under buck2, it'll get cleaned up 
+    # by `buck2 clean` etc. 
+    output_dir = ["-outputdir", "buck-out/repl/" + unit_id]
+    unit_args = cmd_args(ghc_flags, args.args_for_file, roots.values(), native_flags, output_dir, args.srcs)
     unit, _ = ctx.actions.write("repl/" + unit_id + ".rsp", unit_args, allow_args = True, with_inputs = True)
 
     # GHCi runs with the target's build tools on PATH, and the variables of
