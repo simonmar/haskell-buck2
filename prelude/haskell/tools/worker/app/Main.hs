@@ -9,6 +9,8 @@ import Control.Exception (SomeException, catch, displayException, throwIO, try)
 import System.Timeout (timeout)
 import Control.Monad (forever, void, when)
 import qualified Data.ByteString.Char8 as B8
+import qualified Data.Text as Text
+import Data.Text.Encoding (encodeUtf8)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (BufferMode (..), hPutStrLn, hSetBuffering, stderr)
@@ -62,14 +64,15 @@ persistent path = do
     p <- getParentProcessID
     when (p /= parent) end
   first <- newEmptyMVar
+  let utf8 = encodeUtf8 . Text.pack
   let handle argv = case parseRequest (map B8.unpack argv) of
-        Left err -> pure (2, B8.pack ("buck2-ghc-worker: " ++ err ++ "\n"))
+        Left err -> pure (2, utf8 ("buck2-ghc-worker: " ++ err ++ "\n"))
         Right req -> do
           _ <- tryPutMVar first req
           w <- readMVar worker
           case w of
-            Left err -> pure (2, B8.pack (err ++ "\n"))
-            Right wk -> (\(code, err) -> (code, B8.pack err)) <$> compileRequest wk req
+            Left err -> pure (2, utf8 (err ++ "\n"))
+            Right wk -> (\(code, err) -> (code, utf8 err)) <$> compileRequest wk req
   void . forkIO $ serve path handle `catch` \(e :: SomeException) -> do
     hPutStrLn stderr ("buck2-ghc-worker: " ++ displayException e)
     exitImmediately (ExitFailure 1)
