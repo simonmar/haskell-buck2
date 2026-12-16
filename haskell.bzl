@@ -45,9 +45,11 @@ def _cabal_macros_hsc_flags(cabal_component):
     # hsc2hs wants the package's macros too (MIN_VERSION_base, say).
     return [f for m in _cabal_macros(cabal_component) for f in ["--cflag=-include", "--cflag=$(location " + m + ")"]]
 
-# Link style for executables: the linking constraint's (static or shared), or
-# else dynamic, but static for opt, and for prof, which must be static: GHC
-# doesn't support prof/dynamic.
+# The link style of executables. It is the linking constraint's (static or
+# shared) if there is one. Otherwise it is shared, except in the opt and prof
+# modes, where it is static. A profiled executable can only be linked shared
+# when the Haskell toolchain has profiled_shared. Without it, the executable
+# is linked statically whatever its link style.
 _BUILD_MODE_LINK_STYLE = select({
     "root//buck2/constraints:static": "static",
     "root//buck2/constraints:shared": "shared",
