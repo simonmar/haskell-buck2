@@ -3,7 +3,7 @@
 -- keeps them.
 module Imports (Import, ordinaryImports, textualImports, sourceImports, importName, importLocated, spliceImport, findImport, findModuleByName) where
 
-import GHC (GenLocated (..), Located, ModSummary, ModuleName, PkgQual (..))
+import GHC (GenLocated (..), Located, ModSummary, ModuleName, PkgQual (..), unLoc)
 import GHC.Driver.Env (HscEnv)
 import GHC.Unit.Finder (FindResult, findImportedModule)
 import GHC.Unit.Module.ModSummary (ModSummary (ms_textual_imps), ms_imps, ms_srcimps)
@@ -11,7 +11,7 @@ import GHC.Unit.Module.ModSummary (ModSummary (ms_textual_imps), ms_imps, ms_src
 import GHC.Types.Basic (ImportLevel (..))
 #endif
 #if MIN_VERSION_ghc(10,1,0)
-import GHC.Unit.Finder (resolveImport)
+import GHC.Unit.Finder (resolveImport, runFinderM)
 import GHC.Types.UnresolvedImport (UnresolvedImport (..))
 import GHC.Unit.Types (IsBootInterface (..), ModuleLookupScope (..))
 #endif
@@ -19,7 +19,7 @@ import GHC.Unit.Types (IsBootInterface (..), ModuleLookupScope (..))
 -- | An import of a module summary. GHC 9.14 added an import level to each
 -- import, which only spliceImport reads.
 #if MIN_VERSION_ghc(10,1,0)
-type Import = UnresolvedImport PkgQual
+type Import = Located (UnresolvedImport PkgQual)
 #elif MIN_VERSION_ghc(9,14,0)
 type Import = (ImportLevel, PkgQual, Located ModuleName)
 #else
@@ -59,15 +59,17 @@ findImport :: HscEnv -> Import -> IO FindResult
 findModuleByName :: HscEnv -> ModuleName -> IO FindResult
 
 #if MIN_VERSION_ghc(10,1,0)
--- Since GHC 10.1, ms_imps has the {-# SOURCE #-} imports too.
-ordinaryImports = filter ((== NotBoot) . ui_boot) . ms_imps
-textualImports = filter ((== NotBoot) . ui_boot) . ms_textual_imps
-sourceImports ms = [mn | UnresolvedImport{ui_mod_name = L _ mn} <- ms_srcimps ms]
-importName i = let L _ mn = ui_mod_name i in (mn, ui_pkg_qual i)
-importLocated = ui_mod_name
-spliceImport = (== SpliceLevel) . ui_level
-findImport = resolveImport
-findModuleByName hsc mn = findImportedModule hsc LookupUser mn NoPkgQual
+-- Since GHC 10.1, ms_imps has the {-# SOURCE #-} imports too. Each import's
+-- source location is kept outside its UnresolvedImport, and the finder's
+-- lookups run in the finder's own monad.
+ordinaryImports = filter ((== NotBoot) . ui_boot . unLoc) . ms_imps
+textualImports = filter ((== NotBoot) . ui_boot . unLoc) . ms_textual_imps
+sourceImports ms = [ui_mod_name (unLoc i) | i <- ms_srcimps ms]
+importName (L _ i) = (ui_mod_name i, ui_pkg_qual i)
+importLocated (L loc i) = L loc (ui_mod_name i)
+spliceImport = (== SpliceLevel) . ui_level . unLoc
+findImport hsc (L _ i) = runFinderM (resolveImport hsc i)
+findModuleByName hsc mn = runFinderM (findImportedModule hsc LookupUser mn NoPkgQual)
 #elif MIN_VERSION_ghc(9,14,0)
 ordinaryImports = ms_imps
 textualImports = ms_textual_imps
