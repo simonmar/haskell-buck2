@@ -1,0 +1,36 @@
+load("//buck2:haskell.bzl", "haskell_binary", "haskell_library")
+load("//compile:defs.bzl", "COMPILE_GRANULARITY")
+
+# A library that is only linked statically, under a library that can be
+# linked shared. The shared variant of b compiles against a's shared package,
+# although nothing links a's shared library: a's code is linked into b's
+# shared library from a's archive. The same holds for the profiled variants.
+haskell_library(
+    name = "a",
+    srcs = {"SD.A": "SD/A.hs"},
+    packages = ["base"],
+    preferred_linkage = "static",
+    compile_granularity = COMPILE_GRANULARITY,
+)
+
+haskell_library(
+    name = "b",
+    srcs = {"SD.B": "SD/B.hs"},
+    packages = ["base"],
+    deps = [":a"],
+    preferred_linkage = "any",
+    compile_granularity = COMPILE_GRANULARITY,
+)
+
+[
+    haskell_binary(
+        name = name,
+        srcs = {"Main": "Main.hs"},
+        packages = ["base"],
+        deps = [":b"],
+        link_style = "shared",
+        enable_profiling = profiled,
+        compile_granularity = COMPILE_GRANULARITY,
+    )
+    for name, profiled in [("shared", False), ("prof-shared", True)]
+]

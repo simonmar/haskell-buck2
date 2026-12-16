@@ -11,7 +11,7 @@ import tempfile
 import time
 import urllib.request
 
-from harness import IDENTITY, LOG_DIR, COMPILES, append, buck2, build, compiled_modules, configured, expect, expect_output, expect_set, compiles_module, module_name, replace, restoring, tail, target_name, what_ran, write
+from harness import Skipped, IDENTITY, LOG_DIR, COMPILES, append, buck2, build, compiled_modules, configured, expect, expect_output, expect_set, compiles_module, module_name, replace, restoring, tail, target_name, what_ran, write
 
 
 def check_test_build_tools(st):
@@ -63,11 +63,81 @@ def check_test_labels(st):
 
 
 def check_profiled_shared_only(st):
-    """A profiled binary, linked static or static_pic, links the profiled
-    archive of a library that is otherwise only shared."""
+    """A profiled binary links the profiled archive of a library that is
+    otherwise only shared. Without profiled shared libraries, that is so
+    even for a binary whose link_style is shared."""
     for c in COMPILES:
-        for binary in ["static", "static-pic"]:
+        for binary in ["static", "static-pic", "shared"]:
             expect_output(configured("//prof-shared:" + binary, c), "compiled {}".format(c), "7")
+
+
+def check_profiled_shared(st):
+    """With the toolchain's profiled_shared, a profiled binary whose
+    link_style is shared links the profiled shared library of a library,
+    and the binary runs. The library is only linked shared, so its profiled
+    shared variant is compiled on its own, without a profiled static
+    compile."""
+    if not st.profiled_shared:
+        raise Skipped("profiled shared libraries need GHC 9.12 or later")
+    option = ["-c", "haskell.profiled_shared=true"]
+
+    def check():
+        for c in COMPILES:
+            # The edit makes the library compile again, in case an earlier
+            # check has built it in the same configuration.
+            append("prof-shared/PS/Lib.hs", "\n-- an edit\n")
+            target = configured("//prof-shared:shared", c)
+            out = buck2("run", *option, target).stdout.strip()
+            expect("{} should print 7 compiled {}; it printed {}".format(target, c, out), out == "7")
+            variants = {identifier.split("/")[0] for t, category, identifier, _ in what_ran() if t == "prof-shared:lib" and category == "haskell_compile"}
+            expect("//prof-shared:lib compiled {} has a profiled shared compile and no profiled static one (it compiled {})".format(c, ", ".join(sorted(variants))),
+                   "shared-prof" in variants and not any(v.startswith("static-prof") for v in variants))
+            binary = list(json.loads(buck2("build", *option, target, "--show-full-json-output").stdout).values())[0]
+            libraries = _needed_libraries(binary)
+            expect("{} compiled {} links the library's profiled shared library (it needs {})".format(target, c, ", ".join(libraries)),
+                   any(l.endswith("_p.so") and "prof-shared" in l for l in libraries))
+
+    restoring("prof-shared/PS/Lib.hs", check)
+
+
+def check_static_dep_of_shared(st):
+    """A library that can be linked shared depends on a library that is only
+    linked statically. A binary linked shared runs, and it needs the first
+    library's shared library but not one of the second's, whose code is in
+    the first's. With the toolchain's profiled_shared, the same holds for a
+    profiled binary linked shared, and its profiled shared libraries. The
+    profiled shared variant of the first library compiles against a profiled
+    shared package of the second, which nothing links."""
+    binaries = [("//static-dep:shared", [], ".")]
+    if st.profiled_shared:
+        binaries.append(("//static-dep:prof-shared", ["-c", "haskell.profiled_shared=true"], "_p."))
+    for c in COMPILES:
+        for name, option, suffix in binaries:
+            target = configured(name, c)
+            out = buck2("run", *option, target).stdout.strip()
+            expect("{} should print 7 compiled {}; it printed {}".format(target, c, out), out == "7")
+            binary = list(json.loads(buck2("build", *option, target, "--show-full-json-output").stdout).values())[0]
+            libraries = [l for l in _needed_libraries(binary) if "static-dep" in l]
+            expect("{} compiled {} needs b's library, with {} before its extension, and none of a's (it needs {})".format(target, c, suffix, ", ".join(libraries)),
+                   len(libraries) == 1 and "static-dep_b" + suffix in libraries[0])
+            if suffix == "_p.":
+                # A profiled shared library has to be linked against the
+                # profiled shared libraries of GHC's packages. On macOS, a
+                # library linked against the unprofiled ones calls their
+                # code, which crashes or gives wrong results.
+                # The library is in the binary's tree of shared libraries,
+                # next to the binary.
+                lib_name = os.path.basename(libraries[0])
+                lib = next(os.path.join(d, lib_name) for d, _, files in os.walk(os.path.dirname(binary)) if lib_name in files)
+                unprofiled = [l for l in _needed_libraries(lib) if l.startswith("libHS") and "_p-" not in l]
+                expect("{} compiled {}: b's profiled shared library needs only profiled GHC libraries (it needs {})".format(target, c, ", ".join(unprofiled)),
+                       not unprofiled)
+
+
+def _needed_libraries(binary):
+    """The names of the shared libraries that the binary needs."""
+    out = subprocess.run(["readelf", "-d", binary], capture_output=True, text=True, check=True).stdout
+    return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", out)
 
 
 def _link_package_flags(target):

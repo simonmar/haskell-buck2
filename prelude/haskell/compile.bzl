@@ -321,6 +321,17 @@ def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: boo
         # tolerating two compiles.
         compile_args.add("-dynamic-too")
 
+        # GHC names the dynamic outputs .dyn_o and .dyn_hi, whatever the
+        # way. A profiled compile's dynamic outputs are profiled code, so
+        # they get their own suffixes, .p_dyn_o and .p_dyn_hi, as with Cabal.
+        # That also keeps them apart from the unprofiled .dyn_o files that
+        # are copied into a profiled compile's output directory for its
+        # splices to load (see `dynamic_from` on compile()). An unprofiled
+        # compile gets GHC's own suffixes, so that every compile names its
+        # outputs in the same way.
+        dyn_osuf, dyn_hisuf = output_extensions(LinkStyle("shared"), enable_profiling)
+        compile_args.add("-dynosuf", dyn_osuf, "-dynhisuf", dyn_hisuf)
+
     # We want maximum determinism, so we turn this on when it's available.
     if _ghc_at_least(haskell_toolchain, (9, 12)):
         compile_args.add("-fobject-determinism")

@@ -2,8 +2,9 @@ load("//buck2:haskell.bzl", "haskell_binary", "haskell_library")
 load("//compile:defs.bzl", "COMPILE_GRANULARITY")
 
 # A library that is only linked shared, and profiled binaries that link it.
-# GHC has no profiled shared libraries, so the binaries link its profiled
-# archive.
+# Without profiled shared libraries (the toolchain's profiled_shared), the
+# binaries link its profiled archive, even the one whose link_style is
+# "shared". With them, that one links its profiled shared library.
 haskell_library(
     name = "lib",
     srcs = {"PS.Lib": "PS/Lib.hs"},
@@ -28,6 +29,16 @@ haskell_binary(
     packages = ["base"],
     deps = [":lib"],
     link_style = "static_pic",
+    enable_profiling = True,
+    compile_granularity = COMPILE_GRANULARITY,
+)
+
+haskell_binary(
+    name = "shared",
+    srcs = {"Main": "Main.hs"},
+    packages = ["base"],
+    deps = [":lib"],
+    link_style = "shared",
     enable_profiling = True,
     compile_granularity = COMPILE_GRANULARITY,
 )
