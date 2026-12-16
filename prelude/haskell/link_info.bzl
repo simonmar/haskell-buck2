@@ -34,6 +34,12 @@ HaskellLinkInfo = provider(
 HaskellProfLinkInfo = provider(
     fields = {
         "prof_infos": provider_field(typing.Any, default = None),  # MergedLinkInfo
+        # The shared libraries that a profiled executable linked with
+        # prof_infos needs at runtime: the profiled shared libraries of the
+        # Haskell libraries, and the shared libraries of the native ones.
+        # It is None when the library has no profiled shared library (see
+        # profiled_shared on HaskellToolchainInfo).
+        "prof_shared_libs": provider_field(typing.Any, default = None),  # SharedLibraryInfo
     },
 )
 

@@ -340,12 +340,15 @@ def write(path, text):
 # --- What the checks share -------------------------------------------------------
 
 class State:
-    def __init__(self, bazel_remote=None, eli=False, worker=False, external_interpreter=False, haddock_reads_interfaces=False, accept_golden=False):
+    def __init__(self, bazel_remote=None, eli=False, worker=False, external_interpreter=False, haddock_reads_interfaces=False, profiled_shared=False, accept_golden=False):
         self.bazel_remote = bazel_remote
         self.eli = eli
         # Whether haddock can read docs from interfaces (--no-compilation),
         # which it can from GHC 9.12.
         self.haddock_reads_interfaces = haddock_reads_interfaces
+        # Whether GHC can link profiled code dynamically, which it can from
+        # GHC 9.12.
+        self.profiled_shared = profiled_shared
         self.worker = worker
         self.external_interpreter = external_interpreter
         self.accept_golden = accept_golden

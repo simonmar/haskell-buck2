@@ -58,6 +58,8 @@ from other_rules import (
     check_haddock_build_tools,
     check_own_rts,
     check_profiled_shared_only,
+    check_profiled_shared,
+    check_static_dep_of_shared,
     check_test_build_tools,
     check_test_labels,
     check_cache,
@@ -187,6 +189,8 @@ CHECKS = [
     check_own_rts,
     check_test_labels,
     check_profiled_shared_only,
+    check_profiled_shared,
+    check_static_dep_of_shared,
     check_toolchain_th,
     check_toolchain_index,
     check_toolchain_paths,
@@ -219,7 +223,7 @@ def main():
     if unknown:
         ap.error("no such check: " + " ".join(sorted(unknown)))
     major, minor = (int(x) for x in args.ghc_version.split(".")[:2])
-    st = State(bazel_remote=args.bazel_remote, eli=(major, minor) >= (9, 14), worker=args.worker, external_interpreter=args.external_interpreter, haddock_reads_interfaces=(major, minor) >= (9, 12), accept_golden=args.accept_golden)
+    st = State(bazel_remote=args.bazel_remote, eli=(major, minor) >= (9, 14), worker=args.worker, external_interpreter=args.external_interpreter, haddock_reads_interfaces=(major, minor) >= (9, 12), profiled_shared=(major, minor) >= (9, 12), accept_golden=args.accept_golden)
     failed = []
     for check in CHECKS:
         name = check.__name__[len("check_"):]
