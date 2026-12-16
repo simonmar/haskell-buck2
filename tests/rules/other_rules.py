@@ -7,6 +7,7 @@ import re
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -74,9 +75,12 @@ def check_profiled_shared_only(st):
 def check_profiled_shared(st):
     """With the toolchain's profiled_shared, a profiled binary whose
     link_style is shared links the profiled shared library of a library,
-    and the binary runs. The library is only linked shared, so its profiled
-    shared variant is compiled on its own, without a profiled static
-    compile."""
+    and the binary runs. The library is only linked shared, so on Linux its
+    profiled shared variant has a compile of its own, with no profiled static
+    compile. On macOS, executables link static_pic, which a library that is
+    only linked shared still has, so there the profiled shared variant comes
+    from the profiled static_pic compile, with -dynamic-too, as the
+    unprofiled shared variant does."""
     if not st.profiled_shared:
         raise Skipped("profiled shared libraries need GHC 9.12 or later")
     option = ["-c", "haskell.profiled_shared=true"]
@@ -87,14 +91,27 @@ def check_profiled_shared(st):
         target = configured("//prof-shared:shared", c)
         out = buck2("run", *option, target).stdout.strip()
         expect("{} should print 7 compiled {}; it printed {}".format(target, c, out), out == "7")
+        # A compile's identifier starts with its variant, such as
+        # "shared-prof". It may have "+shared" after the variant when the
+        # compile uses -dynamic-too, and "/<module>" for a compile per module.
         variants = {identifier.split("/")[0] for t, category, identifier, _ in what_ran() if t == "prof-shared:lib" and category == "haskell_compile"}
-        expect("//prof-shared:lib compiled {} has a profiled shared compile and no profiled static one (it compiled {})".format(c, ", ".join(sorted(variants))),
-               "shared-prof" in variants and "static-prof" not in variants)
-        binary = json.loads(buck2("build", *option, target, "--show-full-json-output").stdout)
-        needed = subprocess.run(["readelf", "-d", list(binary.values())[0]], capture_output=True, text=True, check=True).stdout
-        libraries = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", needed)
+        profiled = {v.replace("+shared", "").replace("-prof", "") for v in variants if "-prof" in v}
+        expected = "static_pic" if sys.platform == "darwin" else "shared"
+        expect("//prof-shared:lib compiled {} has one profiled compile, of its {} variant (it compiled {})".format(c, expected, ", ".join(sorted(variants))),
+               profiled == {expected})
+        binary = list(json.loads(buck2("build", *option, target, "--show-full-json-output").stdout).values())[0]
+        libraries = _needed_libraries(binary)
         expect("{} compiled {} links the library's profiled shared library (it needs {})".format(target, c, ", ".join(libraries)),
-               any(l.endswith("_p.so") and "prof-shared" in l for l in libraries))
+               any("prof-shared" in l and re.search(r"_p\.(so|dylib)$", l) for l in libraries))
+
+
+def _needed_libraries(binary):
+    """The names of the shared libraries that the binary needs."""
+    if sys.platform == "darwin":
+        out = subprocess.run(["otool", "-L", binary], capture_output=True, text=True, check=True).stdout
+        return [os.path.basename(line.split()[0]) for line in out.splitlines()[1:] if line.strip()]
+    out = subprocess.run(["readelf", "-d", binary], capture_output=True, text=True, check=True).stdout
+    return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", out)
 
 
 def _link_package_flags(target):
