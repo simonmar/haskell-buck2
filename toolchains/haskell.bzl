@@ -7,6 +7,8 @@ def _tool(tool):
     return tool
 
 def _haskell_toolchain_impl(ctx):
+    if ctx.attrs.profiled_shared and _version_tuple(ctx.attrs.ghc_version) < (9, 12):
+        fail("profiled_shared needs GHC 9.12 or later, but the toolchain's GHC is {}".format(ctx.attrs.ghc_version))
     compiler = _tool(ctx.attrs.compiler)
     worker = _worker(ctx, compiler)
     sessions = int(ctx.attrs.per_module_worker_sessions) if ctx.attrs.per_module_worker_sessions else None
@@ -25,6 +27,7 @@ def _haskell_toolchain_impl(ctx):
             compile_env = ctx.attrs.compile_env,
             link_env = ctx.attrs.link_env,
             dynamic_ghc = ctx.attrs.dynamic_ghc,
+            profiled_shared = ctx.attrs.profiled_shared,
             ghc_version = ctx.attrs.ghc_version,
             make_jobs = ctx.attrs.make_jobs,
             make_rts_options = ctx.attrs.make_rts_options,
@@ -41,6 +44,11 @@ def _haskell_toolchain_impl(ctx):
         ),
         HaskellPlatformInfo(name = host_info().arch),
     ]
+
+# The major and minor numbers of a GHC version, such as (9, 12) for "9.12.2".
+def _version_tuple(version: str) -> (int, int):
+    parts = version.split(".")
+    return (int(parts[0]), int(parts[1]))
 
 # The toolchain's persistent worker, or None if it has none (see
 # prelude/haskell/per_module_worker.bzl). It is the toolchain's
@@ -74,6 +82,9 @@ haskell_toolchain = rule(
         # code needs to be compiled. It can be found by running `ghc
         # --info`: look for the "GHC Dynamic" value.
         "dynamic_ghc": attrs.bool(default = True),
+        # See HaskellToolchainInfo. `[haskell] profiled_shared` in the
+        # buckconfig sets the default.
+        "profiled_shared": attrs.bool(default = read_root_config("haskell", "profiled_shared", "false").lower() == "true"),
         # The version of the `compiler` above, as `ghc --numeric-version`
         # prints it (see HaskellToolchainInfo).
         "ghc_version": attrs.string(),

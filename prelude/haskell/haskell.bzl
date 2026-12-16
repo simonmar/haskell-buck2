@@ -94,6 +94,7 @@ load(
     "attr_deps",
     "attr_deps_haskell_link_infos_sans_template_deps",
     "attr_deps_merged_link_infos",
+    "attr_deps_profiling_link_infos",
     "attr_deps_shared_library_infos",
     "variant_name",
     "haskell_library_name",
@@ -637,7 +638,10 @@ def _link_library(
     variant = variant_name(link_style, enable_profiling)
 
     if link_style == LinkStyle("shared"):
-        libfile = "lib" + libname + "." + LINKERS[linker_info.type].default_shared_library_extension
+        # A profiled shared library has its own soname, as in GHC's
+        # libHS<pkg>_p-ghc<version>.so, because an executable's shared
+        # libraries are found by soname.
+        libfile = "lib" + libname + ("_p" if enable_profiling else "") + "." + LINKERS[linker_info.type].default_shared_library_extension
     else:
         libfile = "lib" + libname + ".a"
 
@@ -662,7 +666,7 @@ def _link_library(
                 ),
             ]
             # The objects of its internal_deps are part of it, as in its archive.
-            + [objfiles, _internal_objects(ctx, LinkStyle("shared"))],
+            + [objfiles, _internal_objects(ctx, LinkStyle("shared"), enable_profiling)],
             hidden = compiled.stubs,
         )
 
@@ -798,6 +802,16 @@ def _register_library(
     )
 
     return HaskellLibBuildOutput(library = library, hlib = hlib)
+
+# The shared libraries that a profiled executable that depends on `dep`
+# needs at runtime, by way of `dep`. A Haskell library gives its profiled
+# shared libraries, when it has them, and a native library gives its
+# ordinary ones.
+def _prof_shared_libs(dep: Dependency) -> SharedLibraryInfo:
+    prof = dep.get(HaskellProfLinkInfo)
+    if prof != None and prof.prof_shared_libs != None:
+        return prof.prof_shared_libs
+    return dep[SharedLibraryInfo]
 
 # The shared libraries in `info`, each after the ones that it depends on.
 def _dependencies_first(info: SharedLibraryInfo) -> list:
@@ -951,6 +965,7 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
     shared_library_infos = attr_deps_shared_library_infos(ctx)
 
     solibs = {}
+    prof_solibs = {}
     link_infos = {}
     prof_link_infos = {}
     hlib_infos = {}
@@ -976,15 +991,41 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
         process_output_style_for_pic_behavior(LibOutputStyle("archive"), pic_behavior),
     )
 
+    # The library always has profiled static and static_pic variants,
+    # whatever its preferred_linkage. A profiled executable that is linked
+    # statically links one of these archives, even when the library is
+    # otherwise only linked shared (preferred_linkage "shared").
+    #
+    # With the toolchain's profiled_shared, the library also has a profiled
+    # shared variant. It always has one, because the profiled shared
+    # packages of the libraries that depend on it need its package. A
+    # profiled executable that is linked shared links the profiled shared
+    # library only when the library also has an unprofiled shared variant
+    # (prof_linkage). Otherwise it links the profiled archive, as an
+    # unprofiled executable would link the unprofiled one.
+    #
+    # Like every variant, these are only built when something needs them.
+    # See Note [Link styles and profiling].
+    profiled_shared = ctx.attrs._haskell_toolchain[HaskellToolchainInfo].profiled_shared
+    prof_link_styles = [legacy_output_style_to_link_style(o) for o in get_output_styles_for_linkage(Linkage("static"))]
+    if profiled_shared:
+        prof_link_styles.append(LinkStyle("shared"))
+    prof_linkage = Linkage("any") if profiled_shared and LinkStyle("shared") in link_styles else Linkage("static")
+
+    # The profiled variants that a profiled executable may link. The profiled
+    # shared variant isn't one of them when the library has no unprofiled
+    # shared variant (see above).
+    linked_prof_link_styles = [s for s in prof_link_styles if s != LinkStyle("shared") or prof_linkage != Linkage("static")]
+
     # Records one variant's outputs in the dicts above. A variant that the
     # library builds only to be a splice variant has a package, for its
     # dependents' splice variants to compile against, but nothing links it,
     # so it has no link infos, shared libraries or sub-target.
     def record(link_style: LinkStyle, enable_profiling: bool, hlib_build_out: HaskellLibBuildOutput):
         hlib = hlib_build_out.hlib
-        splice_only = not enable_profiling and link_style not in link_styles
+        splice_only = link_style not in (linked_prof_link_styles if enable_profiling else link_styles)
         if not splice_only:
-            solibs.update(hlib_build_out.library.solibs)
+            (prof_solibs if enable_profiling else solibs).update(hlib_build_out.library.solibs)
         compiled = hlib_build_out.library.compiled
         libs = hlib_build_out.library.libs
 
@@ -995,7 +1036,8 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
                 value = hlib,
                 children = [li.prof_info[link_style] for li in hlis],
             )
-            prof_link_infos[link_style] = hlib_build_out.library.link_infos
+            if not splice_only:
+                prof_link_infos[link_style] = hlib_build_out.library.link_infos
         else:
             hlib_infos[link_style] = hlib
             hlib_compiled[link_style] = compiled
@@ -1033,13 +1075,6 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
                 )
             ]
 
-    # Profiled code can only be linked statically, so whatever the library's
-    # preferred_linkage, a profiled link wants a profiled archive of it: a
-    # library that is otherwise only shared (preferred_linkage "shared") is a
-    # profiled archive to a profiled executable. These are only built when a
-    # profiled link asks for them. See Note [Link styles and profiling].
-    prof_link_styles = [legacy_output_style_to_link_style(o) for o in get_output_styles_for_linkage(Linkage("static"))]
-
     unprof_link_styles = list(link_styles)
     for style in link_styles + prof_link_styles:
         splice_style = _splice_variant_style(ctx, style)
@@ -1054,6 +1089,17 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
         LinkStyle("shared") in unprof_link_styles
     )
 
+    # The profiled shared variant comes from the profiled static compile in
+    # the same way, when the library's preferred_linkage offers the static
+    # style that executables use. A library that is only linked shared still
+    # has profiled archives, but nothing usually links them. So its profiled
+    # shared variant has a compile of its own, which saves generating code
+    # twice when only the profiled shared library is needed.
+    build_prof_shared_too = profiled_shared and consumed_static_link_style in link_styles
+
+    def shared_from_static(enable_profiling: bool) -> bool:
+        return build_prof_shared_too if enable_profiling else build_shared_too
+
     compiles = {}
 
     def compile_variant(link_style: LinkStyle, enable_profiling: bool, dynamic_from: [CompileResultInfo, None]) -> CompileResultInfo:
@@ -1064,7 +1110,7 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
                 link_style,
                 enable_profiling = enable_profiling,
                 pkgname = pkgname,
-                dynamic_too = build_shared_too and link_style == consumed_static_link_style and not enable_profiling,
+                dynamic_too = shared_from_static(enable_profiling) and link_style == consumed_static_link_style,
                 dynamic_from = dynamic_from,
             )
         return compiles[key]
@@ -1080,17 +1126,25 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
     libraries = {}
     for enable_profiling, link_style in variants:
         splice_style = _splice_variant_style(ctx, link_style)
-        if build_shared_too and link_style == LinkStyle("shared"):
-            compiled = _dynamic_view(compile_variant(consumed_static_link_style, False, None))
-        else:
-            # A profiled compile can't make the dynamic objects that its
-            # splices load, so it takes them from its splice variant's compile
-            # (see `dynamic_from` on compile).
-            compiled = compile_variant(link_style, enable_profiling, libraries[splice_style].compiled if enable_profiling else None)
+        compile_style = link_style
+        if shared_from_static(enable_profiling) and link_style == LinkStyle("shared"):
+            compile_style = consumed_static_link_style
 
-        library = _link_library(ctx, libname, nlis, link_style, enable_profiling, compiled)
+        # A profiled compile can't make the dynamic objects that its splices
+        # load, so it takes them from the compile of its splice variant (see
+        # `dynamic_from` on compile), which is built already.
+        dynamic_from = libraries[_splice_variant_style(ctx, compile_style)].compiled if enable_profiling else None
+        compiled = compile_variant(compile_style, enable_profiling, dynamic_from)
+        if compile_style != link_style:
+            compiled = _dynamic_view(compiled)
+
+        # A profiled shared library is linked with the profiled libraries of
+        # its dependencies.
+        link_deps = attr_deps_profiling_link_infos(ctx, ctx.attrs.deps) if enable_profiling else nlis
+        library = _link_library(ctx, libname, link_deps, link_style, enable_profiling, compiled)
         if not enable_profiling:
             libraries[link_style] = library
+
         record(link_style, enable_profiling, _register_library(
             ctx,
             libname,
@@ -1119,8 +1173,8 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
 
     # The link info for this library as a dependency of a non-Haskell target
     # (a cxx_binary(), say). When the library is profiled and that target
-    # links it shared, there is no profiled shared library (GHC doesn't
-    # support profiling with dynamic linking), so it gets the non-profiled
+    # links it shared, there is no profiled shared library (its linkage is
+    # "static", which has no shared variants), so it gets the non-profiled
     # one. A profiled Haskell link uses prof_merged_link_info, which never
     # does.
     default_link_infos = link_infos
@@ -1144,8 +1198,10 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
         ctx,
         pic_behavior = pic_behavior,
         link_infos = {_to_lib_output_style(s): v for s, v in prof_link_infos.items()},
-        # A profiled archive, for any link strategy (see prof_link_styles).
-        preferred_linkage = Linkage("static"),
+        # The profiled archive for a static link strategy, and the profiled
+        # shared library, if there is one, for a shared one (see
+        # prof_link_styles).
+        preferred_linkage = prof_linkage,
         exported_deps = _exported_link_infos(ctx, enable_profiling = True),
     )
 
@@ -1204,6 +1260,11 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
         merged_link_info,
         HaskellProfLinkInfo(
             prof_infos = prof_merged_link_info,
+            prof_shared_libs = merge_shared_libraries(
+                ctx.actions,
+                create_shared_libraries(ctx, prof_solibs),
+                [_prof_shared_libs(d) for d in ctx.attrs.deps if SharedLibraryInfo in d],
+            ) if profiled_shared else None,
         ),
         linkable_graph,
         cxx_merge_cpreprocessors(ctx.actions, pp, inherited_pp_info),
@@ -1324,14 +1385,17 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         to_link_strategy(link_style),
     )
 
-    # Profiling doesn't support shared libraries
-    if enable_profiling and link_style == LinkStyle("shared"):
+    haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
+    pic_behavior = get_cxx_toolchain_info(ctx).pic_behavior
+
+    # Without profiled shared libraries, a profiled binary can only be
+    # linked statically.
+    if enable_profiling and link_style == LinkStyle("shared") and not haskell_toolchain.profiled_shared:
         link_style = LinkStyle("static")
 
     link_style = LinkStyle(
-        process_link_strategy_for_pic_behavior(to_link_strategy(link_style), get_cxx_toolchain_info(ctx).pic_behavior).value
+        process_link_strategy_for_pic_behavior(to_link_strategy(link_style), pic_behavior).value
     )
-    haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
 
     # A profiled compile of a binary takes the dynamic objects that its
     # splices load from its splice variant's compile, as a library's does
@@ -1405,9 +1469,8 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 
     slis = []
     for lib in attr_deps(ctx):
-        li = lib.get(SharedLibraryInfo)
-        if li != None:
-            slis.append(li)
+        if lib.get(SharedLibraryInfo) != None:
+            slis.append(_prof_shared_libs(lib) if enable_profiling else lib[SharedLibraryInfo])
     shlib_info = merge_shared_libraries(
         ctx.actions,
         deps = slis,
@@ -1708,10 +1771,14 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 #   static_pic  archives of position-independent code
 #   shared      shared libraries (.so, .dylib)
 #
-# and, independently, profiled or not. Profiled code can only be linked
-# statically: GHC doesn't support profiling with dynamic linking. So there are
-# five variants of a library: static, static_pic and shared unprofiled, and
-# static and static_pic profiled.
+# and, independently, profiled or not. So there are six variants of a
+# library: static, static_pic and shared, unprofiled and profiled.
+#
+# The profiled shared variant needs GHC 9.12 or later, and is enabled
+# by the toolchain's profiled_shared option. (equivalently, Cabal has
+# an --enable-profiling-shared flag). When profiled_shared is false,
+# profiled code can only be linked statically, and there are five
+# variants.
 #
 # Two parties decide how a library is linked, separately:
 #
@@ -1728,10 +1795,10 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 # library whose preferred_linkage is "shared" is linked shared whatever the
 # executable asks for.
 #
-# Profiling breaks that rule, because a profiled executable can't link a
-# shared library: to it, every library is linked statically. The rest of this
-# Note is about how each side does its part, and how profiling and Template
-# Haskell fit in.
+# Without profiled shared libraries, profiling breaks that rule, because a
+# profiled executable can't link a shared library: to it, every library is
+# linked statically. The rest of this Note is about how each side does its
+# part, and how profiling and Template Haskell fit in.
 #
 # What a library offers
 # ---------------------
@@ -1749,8 +1816,15 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 #      "static"  static, static_pic
 #      "shared"  static_pic, shared
 #
-#  * The profiled variants are always static and static_pic, whatever its
-#    preferred_linkage (prof_link_styles).
+#  * The profiled variants are static and static_pic, whatever its
+#    preferred_linkage (prof_link_styles). With profiled_shared, there is a
+#    profiled shared variant too. When the preferred_linkage offers the
+#    static style, the profiled shared variant is made from the profiled
+#    static variant's compile, with -dynamic-too, as the unprofiled shared
+#    variant is made from the unprofiled static one (see below). Otherwise
+#    it has a compile of its own. Its library is named as GHC names one,
+#    lib<name>_p.so, so that its soname differs from the unprofiled
+#    library's.
 #
 # What it offers is described by these providers:
 #
@@ -1764,11 +1838,16 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 #    unprofiled link uses, and what any non-Haskell target that depends on the
 #    library uses (a cxx_binary, say).
 #
-#  * HaskellProfLinkInfo: the same for a profiled link, made as if the
-#    library's preferred_linkage were "static", so that it gives the profiled
-#    archive of the same style for every link strategy (prof_merged_link_info).
-#    It never gives a shared library: there is no profiled one, and an
-#    unprofiled one linked into a profiled executable fails at runtime.
+#  * HaskellProfLinkInfo: the same for a profiled link
+#    (prof_merged_link_info). It gives the profiled archive of the link's
+#    style to a static link strategy, whatever the library's
+#    preferred_linkage. With profiled shared libraries, it gives the
+#    profiled shared library to a shared link strategy when the library
+#    has an unprofiled shared variant of its own (prof_linkage), and its
+#    prof_shared_libs are the shared libraries that a profiled executable
+#    linked that way loads. Otherwise it gives the profiled archive to every
+#    link strategy. It never gives an unprofiled shared library,
+#    because one linked into a profiled executable fails at runtime.
 #
 # A library can itself have enable_profiling = True. Then its "any" linkage
 # becomes "static", and its MergedLinkInfo is that of its profiled variants,
@@ -1782,7 +1861,8 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 # haskell_binary_impl takes its link_style from the attribute, or else from the
 # C++ toolchain's default, and then adjusts it:
 #
-#  * A profiled executable asking for "shared" is linked "static".
+#  * If profiled_shared is false, a profiled executable asking for
+#    "shared" is linked "static".
 #
 #  * Where all code is position-independent (macOS: the toolchain's
 #    pic_behavior is "always_enabled"), "static" is "static_pic".

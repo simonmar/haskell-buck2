@@ -276,7 +276,7 @@ def _nodes(ctx: AnalysisContext) -> list:
 # the dynamic output that registers the compiles. That way the target can
 # give them to its dependents directly (in HaskellModuleFiles), and not only
 # through the objects and hi directories that the dynamic output builds.
-def _declare_module_outputs(ctx: AnalysisContext, out_dir: str, nodes: list, osuf: str, hisuf: str, dynamic_too: bool):
+def _declare_module_outputs(ctx: AnalysisContext, out_dir: str, nodes: list, osuf: str, hisuf: str, dynamic_too: bool, dyn_osuf: str, dyn_hisuf: str):
     def declare(n, ext):
         return ctx.actions.declare_output(out_dir + "/" + _node_file(n, ext), has_content_based_path = False)
 
@@ -285,8 +285,8 @@ def _declare_module_outputs(ctx: AnalysisContext, out_dir: str, nodes: list, osu
         hi = {n: declare(n, hisuf) for n, _ in nodes},
         abi = {n: declare(n, "abi") for n, _ in nodes},
         diagnostics = {n: declare(n, "diag") for n, _ in nodes},
-        dyn_o = {n: declare(n, "dyn_o") for n, _ in nodes} if dynamic_too else {},
-        dyn_hi = {n: declare(n, "dyn_hi") for n, _ in nodes} if dynamic_too else {},
+        dyn_o = {n: declare(n, dyn_osuf) for n, _ in nodes} if dynamic_too else {},
+        dyn_hi = {n: declare(n, dyn_hisuf) for n, _ in nodes} if dynamic_too else {},
     )
 
 # For each node, the object that a splice loads to run that module's code
@@ -578,8 +578,8 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         if n in hie_of:
             hi_map[_node_file(n, "hie")] = hie_of[n]
         if dynamic_too:
-            obj_map[_node_file(n, "dyn_o")] = dyn_o_of[n]
-            hi_map[_node_file(n, "dyn_hi")] = dyn_hi_of[n]
+            obj_map[_node_file(n, s.dyn_osuf)] = dyn_o_of[n]
+            hi_map[_node_file(n, s.dyn_hisuf)] = dyn_hi_of[n]
     actions.symlinked_dir(out[objects], obj_map, has_content_based_path = False)
     actions.symlinked_dir(out[hi], hi_map, has_content_based_path = False)
     # The target's stubs directory is left empty. Each module writes its
@@ -712,6 +712,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
     variant = variant_name(link_style, enable_profiling)
     osuf, hisuf = output_extensions(link_style, enable_profiling)
+    # The suffixes of the outputs of -dynamic-too (see ghc_flags).
+    dyn_osuf, dyn_hisuf = output_extensions(LinkStyle("shared"), enable_profiling)
     prefix = per_module_dir(link_style, enable_profiling)
 
     # When GHC's internal interpreter loads dynamic objects, a static compile
@@ -808,14 +810,16 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
         )
 
     out_dir = per_module_out_dir(ctx, link_style, enable_profiling)
-    module_outputs = _declare_module_outputs(ctx, out_dir, nodes, osuf, hisuf, dynamic_too)
+    module_outputs = _declare_module_outputs(ctx, out_dir, nodes, osuf, hisuf, dynamic_too, dyn_osuf, dyn_hisuf)
     o_of = module_outputs.o
     hi_of = module_outputs.hi
     abi_of = module_outputs.abi
     dyn_o_of = module_outputs.dyn_o
     dyn_hi_of = module_outputs.dyn_hi
     diag_of = module_outputs.diagnostics
-    dynamic_objects = o_of if link_style == LinkStyle("shared") else dyn_o_of
+    # A profiled compile's dynamic objects are profiled code, which GHC's
+    # internal interpreter can't load.
+    dynamic_objects = {} if enable_profiling else o_of if link_style == LinkStyle("shared") else dyn_o_of
     splice_objects = _splice_objects(ctx, out_dir, nodes, o_of, dynamic_objects, enable_profiling, dynamic_from)
     objects = ctx.actions.declare_output("objects-" + variant, dir = True, has_content_based_path = False)
     hi = ctx.actions.declare_output("hi-" + variant, dir = True, has_content_based_path = False)
@@ -914,6 +918,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             variant = variant,
             osuf = osuf,
             hisuf = hisuf,
+            dyn_osuf = dyn_osuf,
+            dyn_hisuf = dyn_hisuf,
             tag = tag,
             producing_indices = producing_indices,
             src_tree = src_tree,

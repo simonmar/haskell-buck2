@@ -311,6 +311,15 @@ def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: boo
         # this matters enough to ask for explicitly rather than just
         # tolerating two compiles.
         compile_args.add("-dynamic-too")
+        if enable_profiling:
+            # GHC names the dynamic outputs .dyn_o and .dyn_hi, whatever
+            # the way. A profiled compile's dynamic outputs are profiled
+            # code, so they get their own suffixes, as with Cabal. That also
+            # keeps them apart from the unprofiled .dyn_o files that are
+            # copied into a profiled compile's output directory for its
+            # splices to load (see `dynamic_from` on compile()).
+            dyn_osuf, dyn_hisuf = output_extensions(LinkStyle("shared"), True)
+            compile_args.add("-dynosuf", dyn_osuf, "-dynhisuf", dyn_hisuf)
 
     # We want maximum determinism, so we turn this on when it's available.
     if _ghc_at_least(haskell_toolchain, (9, 12)):

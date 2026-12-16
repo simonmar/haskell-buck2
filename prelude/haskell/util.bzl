@@ -12,6 +12,7 @@ load(
     "HaskellLibraryInfo",
     "HaskellLibraryProvider",
 )
+load("@prelude//haskell:toolchain.bzl", "HaskellToolchainInfo")
 load(
     "@prelude//haskell:link_info.bzl",
     "HaskellLinkInfo",
@@ -100,8 +101,8 @@ def attr_deps_haskell_link_infos_sans_template_deps(ctx: AnalysisContext) -> lis
     )
 
 def attr_deps_haskell_lib_infos(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool) -> list[HaskellLibraryInfo]:
-    if enable_profiling and link_style == LinkStyle("shared"):
-        fail("Profiling isn't supported when using dynamic linking")
+    if enable_profiling and link_style == LinkStyle("shared") and not ctx.attrs._haskell_toolchain[HaskellToolchainInfo].profiled_shared:
+        fail("Profiling with dynamic linking needs the Haskell toolchain's profiled_shared")
     return [
         x.prof_lib[link_style] if enable_profiling else x.lib[link_style]
         for x in filter(None, [d.get(HaskellLibraryProvider) for d in attr_deps(ctx) + ctx.attrs.template_deps])

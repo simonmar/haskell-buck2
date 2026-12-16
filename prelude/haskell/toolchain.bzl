@@ -82,6 +82,12 @@ HaskellToolchainInfo = provider(
         # (not shell-evaluated).
         "link_env": provider_field(typing.Any, default = {}),
         "dynamic_ghc": provider_field(bool, default = True),
+        # Whether to enable profiled shared libraries, which allows a
+        # profiled executable to be linked dynamically. Uses
+        # -dynamic-too to compile shared+static profiled objects
+        # together. Requires GHC 9.12 or later. See Note [Link styles
+        # and profiling] in haskell.bzl.
+        "profiled_shared": provider_field(bool, default = False),
         # The version of `compiler`, such as "9.12.2", so that the rules can
         # use the flags that it supports.
         "ghc_version": provider_field(str),
