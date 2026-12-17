@@ -8,9 +8,8 @@ import Control.Concurrent.MVar
 import Control.Exception (SomeException, catch, displayException, throwIO, try)
 import System.Timeout (timeout)
 import Control.Monad (forever, void, when)
+import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Char8 as B8
-import qualified Data.Text as Text
-import Data.Text.Encoding (encodeUtf8)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (BufferMode (..), hPutStrLn, hSetBuffering, stderr)
@@ -64,7 +63,7 @@ persistent path = do
     p <- getParentProcessID
     when (p /= parent) end
   first <- newEmptyMVar
-  let utf8 = encodeUtf8 . Text.pack
+  let utf8 = B8.toStrict . Builder.toLazyByteString . Builder.stringUtf8
   let handle argv = case parseRequest (map B8.unpack argv) of
         Left err -> pure (2, utf8 ("buck2-ghc-worker: " ++ err ++ "\n"))
         Right req -> do

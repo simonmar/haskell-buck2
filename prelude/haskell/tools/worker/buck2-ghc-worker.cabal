@@ -35,7 +35,6 @@ library
     , stm
     , process
     , unix
-    , text
 
 executable buck2-ghc-worker
   main-is:          Main.hs
@@ -52,7 +51,6 @@ executable buck2-ghc-worker
     , ghc
     , buck2-ghc-worker
     , unix
-    , text
 
 -- Compiles a small package through the worker that this package builds.
 test-suite spec
