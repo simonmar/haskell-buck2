@@ -49,7 +49,7 @@ from both_ways import (
     check_toolchain_index,
     check_toolchain_th,
 )
-from cabal import check_cabal_include_dirs, check_cabal_targets, check_cabal_test
+from cabal import check_cabal_hook_rules, check_cabal_include_dirs, check_cabal_targets, check_cabal_test
 from harness import CheckFailed, Skipped, State
 from repl import check_repl_c, check_repl_closure, check_repl_environment, check_repl_hie_bios, check_repl_home_units, check_repl_run, check_repl_splices, check_repl_targets, check_repl_unit
 from other_rules import (
@@ -191,6 +191,7 @@ CHECKS = [
     check_cabal_targets,
     check_cabal_test,
     check_cabal_include_dirs,
+    check_cabal_hook_rules,
     check_repl_unit,
     check_repl_run,
     check_repl_environment,
