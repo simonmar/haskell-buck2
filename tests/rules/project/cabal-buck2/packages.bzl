@@ -7,7 +7,8 @@ OVERRIDES = {}
 
 PACKAGES = {
     "cabal-example": "cabal-example",
+    "cabal-hooks": "cabal-hooks",
     "cabal-include": "cabal-include",
 }
 
-DATA_PACKAGES = {}
+DATA_PACKAGES = {"cabal-hooks": ["cabal-hooks"]}
