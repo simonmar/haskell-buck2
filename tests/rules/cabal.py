@@ -47,6 +47,18 @@ def check_cabal_test(st):
     buck2("test", "//cabal-example:tests")
 
 
+def check_cabal_hook_rules(st):
+    """The pre-build rules of a package with build-type: Hooks generate two
+    of its library's modules. The rule gen runs a build tool of the package,
+    which reads a data-file of the package, and the rule count reads gen's output. Both are run by the package's
+    hooks executable, which buck2 builds."""
+    out = buck2("run", "//cabal-hooks:cabal-hooks-total").stdout.strip()
+    # 42 + 7, plus the 7 lines of the module Gen (two of them from the
+    # data-file).
+    if out != "56":
+        raise CheckFailed(f"cabal-hooks-total printed {out!r}, not '56'")
+
+
 def check_cabal_include_dirs(st):
     """A module can #include any file in its component's include-dirs, not
     only a C header: cabal-include's Fragment includes fragment.txt."""
