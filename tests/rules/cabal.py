@@ -48,15 +48,18 @@ def check_cabal_test(st):
 
 
 def check_cabal_hook_rules(st):
-    """The pre-build rules of a package with build-type: Hooks generate two
-    of its library's modules. The rule gen runs a build tool of the package,
-    which reads a data-file of the package, and the rule count reads gen's output. Both are run by the package's
-    hooks executable, which buck2 builds."""
+    """The pre-build rules of a package with build-type: Hooks generate
+    sources of its library. The rule gen runs a build tool of the package,
+    which reads a data-file of the package, and the rule count reads gen's output. Both generate modules. The rule
+    cgen generates a C source, a header that the C source includes, and a
+    header that the library installs, which the executable includes. The
+    rules are run by the package's hooks executable, which buck2 builds."""
     out = buck2("run", "//cabal-hooks:cabal-hooks-total").stdout.strip()
     # 42 + 7, plus the 7 lines of the module Gen (two of them from the
-    # data-file).
-    if out != "56":
-        raise CheckFailed(f"cabal-hooks-total printed {out!r}, not '56'")
+    # data-file), plus 5 from the C source, plus 100 from the installed
+    # header.
+    if out != "161":
+        raise CheckFailed(f"cabal-hooks-total printed {out!r}, not '161'")
 
 
 def check_cabal_include_dirs(st):
