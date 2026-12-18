@@ -33,7 +33,8 @@ library
     , filepath
     , ghc >= 9.6 && < 9.15
     , stm
-    , process, unix
+    , process
+    , unix
 
 executable buck2-ghc-worker
   main-is:          Main.hs
