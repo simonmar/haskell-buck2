@@ -25,10 +25,11 @@ def _hook_rule_impl(ctx: AnalysisContext) -> list[Provider]:
     bin = ctx.actions.symlinked_dir("bin", tools, has_content_based_path = False)
 
     # The command runs in a copy of the inputs, because it writes its outputs
-    # among them. The directories of the outputs exist before it runs, as
-    # they do when Cabal runs it. The hooks executable reads the command from
-    # file descriptor 3. It would write a result to file descriptor 4, but
-    # runPreBuildRule has none.
+    # among them. Cabal makes the build directory and the autogen directories
+    # before it runs a rule, and a command may expect them to exist. So the
+    # directories of the outputs are made first. The hooks executable reads
+    # the command from file descriptor 3. It would write a result to file
+    # descriptor 4, but runPreBuildRule has none.
     script = "\n".join([
         "set -eu",
         'abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }',

@@ -1,7 +1,9 @@
 # A build spec as `cabal buck2` would write it for a package with
-# build-type: Hooks, whose two pre-build rules generate modules of its
-# library. The rule gen runs the build tool gentool on defs.txt, and the rule
-# count reads gen's output.
+# build-type: Hooks, whose pre-build rules generate sources of its library.
+# The rule gen runs the build tool gentool on defs.txt, and the rule count
+# reads gen's output. Both generate modules. The rule cgen generates a C
+# source, a header that the C source includes, and the header that the
+# library installs, which the executable includes.
 #
 # The hooks executable is a stand-in (SetupHooks.hs), so that the test needs
 # neither Cabal nor Cabal-hooks.
@@ -23,7 +25,18 @@ local_build_spec = {
             "language": "Haskell2010",
             "deps": [{"package": "base"}],
             "build_tools": [{"exe": "gentool", "package": "cabal-hooks"}],
+            "c_sources": [{"hook_rule": "lib-rule-cgen", "output": "dist/build/autogen/num.c"}],
+            "include_dirs": ["include"],
+            "install_includes": [
+                {"path": "hooked.h", "src": {"hook_rule": "lib-rule-cgen", "output": "dist/build/include/hooked.h"}},
+            ],
             "hook_rules": [
+                {
+                    "name": "lib-rule-cgen",
+                    "command": "lib-rule-cgen-command",
+                    "inputs": [],
+                    "outputs": ["dist/build/autogen/Num.h", "dist/build/autogen/num.c", "dist/build/include/hooked.h"],
+                },
                 {
                     "name": "lib-rule-count",
                     "command": "lib-rule-count-command",
@@ -37,6 +50,10 @@ local_build_spec = {
                     "outputs": ["dist/build/autogen/Gen.hs"],
                 },
             ],
+            "hook_rule_includes": {
+                "Num.h": {"hook_rule": "lib-rule-cgen", "output": "dist/build/autogen/Num.h"},
+                "hooked.h": {"hook_rule": "lib-rule-cgen", "output": "dist/build/include/hooked.h"},
+            },
         },
         {
             "kind": "executable",

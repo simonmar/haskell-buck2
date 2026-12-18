@@ -22,5 +22,9 @@ setupHooks = do
         ["count"] -> do
           n <- length . lines <$> readFile "dist/build/autogen/Gen.hs"
           writeFile "dist/build/autogen/Count.hs" ("module Count where\ngenLines :: Int\ngenLines = " ++ show n ++ "\n")
+        ["cgen"] -> do
+          writeFile "dist/build/autogen/Num.h" "#define NUM 5\n"
+          writeFile "dist/build/autogen/num.c" "#include \"Num.h\"\nint num(void) { return NUM; }\n"
+          writeFile "dist/build/include/hooked.h" "#define HOOKED 100\n"
         _ -> fail ("unknown command: " ++ command)
     _ -> fail ("unexpected arguments: " ++ unwords args)
