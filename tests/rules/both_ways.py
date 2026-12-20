@@ -8,11 +8,13 @@ import re
 import sys
 
 from harness import (
+    needs_dynamic_ghc,
     COMPILES,
     append,
     compiled_modules,
     CheckFailed,
     DEV_LIBRARY_COMPILE,
+    DYNAMIC_GHC,
     is_module_compile,
     Skipped,
     buck2,
@@ -160,6 +162,7 @@ def check_cpp_include_change(st):
         expect_set("compiles after an edit to macros.h, compiled {}".format(c), compiled(what_ran()), expected[c])
 
 
+@needs_dynamic_ghc("the static test GHC's interpreter crashes on code that calls into libc (see ghcStatic in flake.nix)")
 def check_th_files(st):
     """An edit to a file of extra_srcs that a splice declared with
     addDependentFile compiles again the module whose splice read it, which
@@ -254,6 +257,7 @@ def check_th_body_change(st):
         expect_output(configured("//th-local-splice:show", c), "after the edit to TH.Gen, compiled {}".format(c), "44")
 
 
+@needs_dynamic_ghc("its splices call a C library that is only linked shared, which a GHC that isn't dynamically linked can't load")
 def check_native_soname_for_splices(st):
     """Splices find a native library whose soname isn't of the form
     libfoo.so: V.S's runs code that calls libver.so.1. (Not on macOS, whose
@@ -268,10 +272,13 @@ def check_static_only_splices(st):
     """Splices run the code of two libraries that are only linked
     statically, gen2 and gen, which gen2 calls, from binaries linked with
     either static style. The libraries' packages of both styles name their
-    shared libraries, so that GHC loads those rather than archives."""
+    shared libraries, so that GHC loads those rather than archives (a GHC
+    that isn't dynamically linked loads archives anyway)."""
     for c in COMPILES:
         for binary in ["static", "static-pic"]:
             expect_output(configured("//th-static-only:" + binary, c), "compiled {}".format(c), "7")
+    if not DYNAMIC_GHC:
+        return
     for lib in ["gen", "gen2"]:
         out = buck2("aquery", "all_actions(root//th-static-only:{})".format(lib), "--output-all-attributes").stdout
         confs = {v.get("identifier"): v.get("contents", "") for v in json.loads(out).values() if v.get("kind") == "write"}
@@ -351,6 +358,7 @@ def check_haddock(st):
                ("--no-compilation" in cmd) == from_interfaces)
 
 
+@needs_dynamic_ghc("the static test GHC's interpreter crashes on code that calls into libc (see ghcStatic in flake.nix)")
 def check_data_dirs(st):
     """A splice reads a data file with a Paths_<pkg> module, which finds
     the file through the variable that data_dirs sets. In

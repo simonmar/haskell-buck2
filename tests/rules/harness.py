@@ -2,6 +2,7 @@
 rules decided from its logs, naming buck-out paths, and comparing what a
 check finds with what it expects."""
 
+import functools
 import glob
 import json
 import os
@@ -16,23 +17,48 @@ ELI_TARGETS = ["//eli:eli", "//eli-reexport:eli-reexport", "//eli-persist:eli-pe
 
 LOG_DIR = "buck-logs"
 
+
+def _tools_flag(name):
+    """Whether `name` is True in the test project's tools.bzl, where
+    gen_prebuilt.py records facts about the GHC under test. It is True if
+    the file doesn't say."""
+    try:
+        with open("third-party/haskell/tools.bzl") as f:
+            return "{} = False".format(name) not in f.read()
+    except FileNotFoundError:
+        return True
+
+
+# Whether the GHC under test can build shared libraries, and whether it is
+# itself dynamically linked, so that its interpreter loads dynamic objects.
+SHARED_LIBRARIES = _tools_flag("GHC_SHARED_LIBRARIES")
+DYNAMIC_GHC = _tools_flag("GHC_DYNAMIC")
+
 # The link styles of dev mode's compiles and of opt mode's static ones, which
 # name their actions and output directories. On macOS code is always
-# position-independent, so both are static_pic.
-DEV_STYLE = "static_pic" if sys.platform == "darwin" else "shared"
+# position-independent, so both are static_pic. A GHC that can't build
+# shared libraries builds everything static.
+DEV_STYLE = "static_pic" if sys.platform == "darwin" else "shared" if SHARED_LIBRARIES else "static"
 OPT_STATIC_STYLE = "static_pic" if sys.platform == "darwin" else "static"
 
-# The identifier of a dev mode compile of a library that is built both
-# static and shared. On macOS, dev mode builds static_pic, and the compile
+# The link style of the package that a library's dependents compile against
+# in dev mode. It names the conf file of the library's package db.
+PACKAGE_STYLE = "shared" if SHARED_LIBRARIES else DEV_STYLE
+
+# The link style and the action identifier of a dev mode compile of a
+# library that is built on its own. The link style names the compile's
+# output directories. On macOS, dev mode builds static_pic, and the compile
 # also makes the shared variant's objects with -dynamic-too, so the
 # identifier is "static_pic+shared". Elsewhere, dev mode builds only the
-# shared variant, so the identifier is "shared".
-DEV_LIBRARY_COMPILE = DEV_STYLE + "+shared" if sys.platform == "darwin" else DEV_STYLE
+# shared variant, so both are "shared". A GHC that can't build shared
+# libraries builds the library static_pic.
+DEV_LIBRARY_STYLE = "static_pic" if sys.platform == "darwin" or not SHARED_LIBRARIES else "shared"
+DEV_LIBRARY_COMPILE = DEV_LIBRARY_STYLE + "+shared" if sys.platform == "darwin" and SHARED_LIBRARIES else DEV_LIBRARY_STYLE
 
 # The identifier of an opt mode static compile that also makes the shared
 # variant's objects with -dynamic-too, such as that of a library that is
 # built both ways.
-OPT_STATIC_DYNAMIC_TOO = OPT_STATIC_STYLE + "+shared"
+OPT_STATIC_DYNAMIC_TOO = OPT_STATIC_STYLE + "+shared" if SHARED_LIBRARIES else OPT_STATIC_STYLE
 
 
 class CheckFailed(Exception):
@@ -194,7 +220,7 @@ def raw_dep_file(package, name, node):
     # A dep file's path is made from its contents, so each version the
     # action has written is still there. The last one written is the
     # compile's current dep file.
-    paths = glob.glob("buck-out/v2/art/root/{}/__{}__/__action___*/*/per-module-{}/dep/{}.dep".format(package, name, DEV_STYLE, node))
+    paths = glob.glob("buck-out/v2/art/root/{}/__{}__/__action___*/*/per-module-{}/dep/{}.dep".format(package, name, DEV_LIBRARY_STYLE, node))
     if not paths:
         raise CheckFailed("no dep file of {}:{} {}".format(package, name, node))
     with open(max(paths, key=os.path.getmtime)) as f:
@@ -367,3 +393,25 @@ def known_failure(issue, when=None):
         return check
 
     return mark
+
+
+def needs_dynamic_ghc(reason):
+    """Skips a check in the runs whose GHC isn't dynamically linked.
+    `reason` says why the check can't run with one."""
+
+    def wrap(check):
+        @functools.wraps(check)
+        def run(st):
+            if not DYNAMIC_GHC:
+                raise Skipped(reason)
+            return check(st)
+
+        return run
+
+    return wrap
+
+
+def static_ghc_failure(issue):
+    """known_failure for the runs whose GHC isn't dynamically linked (see
+    DYNAMIC_GHC)."""
+    return known_failure(issue, when=lambda st: not DYNAMIC_GHC)

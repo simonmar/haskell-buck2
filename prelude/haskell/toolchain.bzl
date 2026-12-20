@@ -82,6 +82,10 @@ HaskellToolchainInfo = provider(
         # (not shell-evaluated).
         "link_env": provider_field(typing.Any, default = {}),
         "dynamic_ghc": provider_field(bool, default = True),
+        # Whether GHC can build shared libraries, which it can when its own
+        # libraries have a dynamic way. When it can't, every Haskell library
+        # and executable is linked statically.
+        "shared_libraries": provider_field(bool, default = True),
         # The version of `compiler`, such as "9.12.2", so that the rules can
         # use the flags that it supports.
         "ghc_version": provider_field(str),

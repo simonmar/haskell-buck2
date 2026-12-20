@@ -213,8 +213,12 @@ def check_cache(st):
 
         buck2("clean")
         build(*CACHE_TARGETS)
+        # The actions that make archives don't upload their results to the
+        # cache, as for C++ libraries (see archive_allow_cache_upload in
+        # prelude/cxx/archive.bzl), because making an archive is cheap. So a
+        # build with static libraries makes its archives again.
         expect_set("actions that ran, though the cache has their results",
-                   {"{} {} {}".format(t, c, i or "") for t, c, i, _ in what_ran()}, set())
+                   {"{} {} {}".format(t, c, i or "") for t, c, i, _ in what_ran() if c != "archive"}, set())
         out = buck2("log", "what-ran", "--format", "json").stdout
         entries = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
         cached = {IDENTITY.match(e["identity"]).group(2, 3) for e in entries

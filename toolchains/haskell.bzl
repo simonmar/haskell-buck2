@@ -25,6 +25,7 @@ def _haskell_toolchain_impl(ctx):
             compile_env = ctx.attrs.compile_env,
             link_env = ctx.attrs.link_env,
             dynamic_ghc = ctx.attrs.dynamic_ghc,
+            shared_libraries = ctx.attrs.shared_libraries,
             ghc_version = ctx.attrs.ghc_version,
             libdir = print_libdir(ctx.actions, "libdir", compiler, ctx.attrs.compile_env),
             # The WorkerInfo is made once, here, so that every target names
@@ -72,6 +73,10 @@ haskell_toolchain = rule(
         # code needs to be compiled. It can be found by running `ghc
         # --info`: look for the "GHC Dynamic" value.
         "dynamic_ghc": attrs.bool(default = True),
+        # Whether the `compiler` can build shared libraries: whether the
+        # "RTS ways" that `ghc --info` gives include a dynamic one. A GHC
+        # built without them, such as GHC's fully static bindists, can't.
+        "shared_libraries": attrs.bool(default = True),
         # The version of the `compiler` above, as `ghc --numeric-version`
         # prints it (see HaskellToolchainInfo).
         "ghc_version": attrs.string(),

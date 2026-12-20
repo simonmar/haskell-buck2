@@ -53,16 +53,19 @@ CompileResultInfo = record(
     # GHC's messages, such as warnings: a file for each module.
     diagnostics = field(list[Artifact], []),
     closures = field(typing.Any, None),
-    # For each module and node name, the dynamic object that GHC's internal
-    # interpreter loads when a splice runs that module's code. This is the
-    # module's object in a shared compile, or its .dyn_o with -dynamic-too.
-    # These objects are also in `objects`, but separating them out lets a
-    # compile action that only needs some of them depend on just those.
+    # For each module and node name, the object that GHC's internal
+    # interpreter loads when a splice runs that module's code (see
+    # interpreter_osuf). When the compile has the interpreter's link style,
+    # this is the module's own object. Otherwise it is the module's .dyn_o,
+    # which the compile makes with -dynamic-too (see
+    # dynamic_too_for_interpreter). A profiled compile has none. These
+    # objects are also in `objects`, but keeping them separate lets a compile
+    # action that needs only some of them depend on just those.
     #
     # Only per_module produces this field. A --make compile is one action that
     # may need any of the objects, so it depends on the whole `objects`
     # directory instead.
-    dynamic_objects = field(dict[str, Artifact] | None, None),
+    interpreter_objects = field(dict[str, Artifact] | None, None),
     # The results of the advice checks, by the names of their validations
     # (see Note [Advice] in compile_per_module.bzl).
     advice = field(dict[str, Artifact] | None, None),
@@ -402,12 +405,12 @@ def compile_args(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: 
 # directory that its argument names.
 _MAKE_STUBDIR = 'mkdir -p "$1"; shift; '
 
-# Copies the .dyn_o objects of another compile of the same sources into this
-# compile's -odir. The arguments are the -odir and the other compile's
-# objects directory.
-_COPY_DYN_OBJECTS = """\
-odir=$1; src=$2; shift 2
-(cd "$src" && find . -name '*.dyn_o') | while read -r f; do
+# Copies the objects with a given suffix from another compile of the same
+# sources into this compile's -odir. Its arguments are this compile's -odir,
+# the other compile's objects directory, and the suffix.
+_COPY_INTERPRETER_OBJECTS = """\
+odir=$1; src=$2; suffix=$3; shift 3
+(cd "$src" && find . -name "*.$suffix") | while read -r f; do
   mkdir -p "$odir/${f%/*}"
   cp -f "$src/$f" "$odir/$f"
 done
@@ -491,34 +494,42 @@ def in_env(env, cmd: cmd_args) -> cmd_args:
 def has_modules(ctx: AnalysisContext) -> bool:
     return any([is_haskell_src(src) for _, src in srcs_to_pairs(ctx.attrs.srcs)])
 
-# Which objects GHC loads when a splice runs code from the target's own
-# modules. GHC decides this, and the compile has to put those objects where
-# GHC will look for them:
-#
-# - "own": the objects the compile makes itself. An external interpreter
-#   loads these, because it runs in the same way as the compile, and so
-#   does a GHC that isn't dynamically linked.
-# - "dynamic": a dynamically linked GHC's internal interpreter loads
-#   dynamic objects. A shared compile makes these anyway, and a static one
-#   makes them with -dynamic-too.
-# - "from_non_profiled": like "dynamic", but a profiled compile doesn't
-#   make dynamic objects, so it uses the ones from the non-profiled compile.
-def splice_objects_kind(ctx: AnalysisContext, enable_profiling: bool) -> str:
-    haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
-    if has_compiler_flag(ctx, "-fexternal-interpreter") or not haskell_toolchain.dynamic_ghc:
-        return "own"
-    return "from_non_profiled" if enable_profiling else "dynamic"
+# The link style of the code that GHC's internal interpreter runs for a
+# variant with this link style. A dynamically linked GHC runs shared code. A
+# GHC that isn't dynamically linked runs code of the variant's own style.
+def interpreter_link_style(ctx: AnalysisContext, link_style: LinkStyle) -> LinkStyle:
+    return LinkStyle("shared") if ctx.attrs._haskell_toolchain[HaskellToolchainInfo].dynamic_ghc else link_style
+
+# Whether splices run in GHC's internal interpreter. With
+# -fexternal-interpreter they run in a separate process instead, which is
+# built in the same way as the compile.
+def internal_interpreter(ctx: AnalysisContext) -> bool:
+    return not has_compiler_flag(ctx, "-fexternal-interpreter")
+
+# Whether a non-profiled compile with this link style has to make a second
+# set of objects for GHC's internal interpreter. That other style is always 
+# 'shared' (the interpreter of a dynamically linked GHC), so the compile makes those
+# objects with -dynamic-too.
+def dynamic_too_for_interpreter(ctx: AnalysisContext, link_style: LinkStyle) -> bool:
+    return internal_interpreter(ctx) and interpreter_link_style(ctx, link_style) != link_style
+
+# The suffix of the objects that GHC's internal interpreter loads when a
+# splice in a variant with this link style runs code from the target's own
+# modules. 
+def interpreter_osuf(ctx: AnalysisContext, link_style: LinkStyle) -> str:
+    # Interpreted code is never profiled
+    return output_extensions(interpreter_link_style(ctx, link_style), False)[0]
 
 # Compile all the context's sources with `ghc --make`.
 #
-# For a profiled compile, `dynamic_from` is the non-profiled compile of the
+# For a profiled compile, `non_profiled` is the non-profiled compile of the
 # same sources. When a splice runs code from this library's own modules,
-# GHC's internal interpreter may want a module's .dyn_o (see
-# splice_objects_kind), and it looks for it next to the profiled object, in
-# this compile's -odir. With Cabal both compiles share a build directory, so
-# it's there. Here each compile has its own -odir, so we copy the .dyn_o
-# files in first.
-def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname: str | None = None, dynamic_too: bool = False, dynamic_from: [CompileResultInfo, None] = None) -> CompileResultInfo:
+# GHC's internal interpreter wants the module's non-profiled object, a .dyn_o
+# or .o (see interpreter_osuf), and it looks for it next to the profiled
+# object, in this compile's -odir. With Cabal both compiles share a build
+# directory, so it's there. Here each compile has its own -odir, so we copy
+# those objects in first.
+def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname: str | None = None, dynamic_too: bool = False, non_profiled: [CompileResultInfo, None] = None) -> CompileResultInfo:
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
     compile_cmd = cmd_args(haskell_toolchain.compiler)
 
@@ -559,9 +570,9 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
 
     steps = _MAKE_STUBDIR
     step_args = [result.stubs.as_output()]
-    if dynamic_from != None and splice_objects_kind(ctx, enable_profiling) == "from_non_profiled":
-        steps += _COPY_DYN_OBJECTS
-        step_args += [result.objects.as_output(), dynamic_from.objects]
+    if non_profiled != None and enable_profiling and internal_interpreter(ctx):
+        steps += _COPY_INTERPRETER_OBJECTS
+        step_args += [result.objects.as_output(), non_profiled.objects, interpreter_osuf(ctx, link_style)]
 
     # This keeps the previous run's -odir/-hidir (see run_ghc), so that `ghc
     # --make` can do its own recompilation checking and only rebuild the

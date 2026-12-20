@@ -148,6 +148,8 @@ def main():
         f.write("\n".join(out))
 
     dynamic = re.search(r'\("GHC Dynamic",\s*"(\w+)"\)', ghc_info).group(1) == "YES"
+    ways = re.search(r'\("RTS ways",\s*"([^"]*)"\)', ghc_info).group(1).split()
+    shared_libraries = any(w == "dyn" or w.endswith("_dyn") for w in ways)
     cc_version = run("cc", "--version")
     # The tools the toolchains run, by symlinks under toolchain/, as `cabal
     # buck2` makes them: GHC's, and the C toolchain on the PATH. Each symlink
@@ -175,6 +177,7 @@ def main():
         "CC_FINGERPRINT": run("cc", "-dumpmachine").strip() + "-" + hashlib.sha256(cc_version.encode()).hexdigest()[:12],
         "GHC_BIN_DIR": "third-party/haskell/ghc-bin",
         "GHC_DYNAMIC": dynamic,
+        "GHC_SHARED_LIBRARIES": shared_libraries,
         "ALEX": "third-party/haskell/missing",
         "HAPPY": "third-party/haskell/missing",
         "ALEX_TARGET": None,

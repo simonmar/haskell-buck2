@@ -24,6 +24,7 @@ import GHC.Driver.Env (hsc_NC)
 import GHC.Types.Name.Cache (NameCache)
 import GHC.Clock (getMonotonicTime)
 import GHC.Stats (RTSStats (..), getRTSStats, getRTSStatsEnabled)
+import GHC.Platform.Ways (hostIsDynamic)
 import GHC.Types.SourceError (SourceError)
 import GHC.Unit.Finder.Types (FinderCache)
 import GHC.Unit.Types (IsBootInterface (..))
@@ -219,24 +220,27 @@ withSession w r k = mask $ \restore -> do
     isAsync e = isJust (fromException e :: Maybe SomeAsyncException)
 
 -- | Compile the request's module in the session for its session flags. It
--- returns the exit code for buck2, and the compile's diagnostics as text.
+-- returns the exit code for buck2, the compile's diagnostics as text, and
+-- whether the worker can't compile anything more. If it can't, it must exit
+-- once it has answered (see Note [A static GHC's linker after a failed
+-- load]).
 --
 -- A request that names a different GHC or libdir from the worker's fails
 -- with exit code 2. The worker makes all of its sessions with its own
 -- libdir, so it can't compile a request for another.
-compileRequest :: Worker -> Request -> IO (Int, String)
+compileRequest :: Worker -> Request -> IO (Int, String, Bool)
 compileRequest w r
   | reqCompiler r /= wCompiler w =
-      pure (2, "buck2-ghc-worker: this worker runs " ++ wCompiler w ++ ", the request names " ++ reqCompiler r ++ "\n")
+      pure (2, "buck2-ghc-worker: this worker runs " ++ wCompiler w ++ ", the request names " ++ reqCompiler r ++ "\n", False)
   | reqLibdir r /= wLibdir w =
-      pure (2, "buck2-ghc-worker: this worker uses the libdir " ++ wLibdir w ++ ", the request names " ++ reqLibdir r ++ "\n")
+      pure (2, "buck2-ghc-worker: this worker uses the libdir " ++ wLibdir w ++ ", the request names " ++ reqLibdir r ++ "\n", False)
   | otherwise = do
       -- The worker lives for one build, in which buck2 compiles each module
       -- once. Its sessions rely on that: what they keep of a module is
       -- never replaced (see 'Homes' in Session).
       done <- M.findWithDefault Set.empty (reqOutDir r) <$> readMVar (wCompiled w)
       if requestNode r `Set.member` done
-        then pure (2, "buck2-ghc-worker: this worker has already compiled " ++ reqModPath r ++ " in " ++ reqOutDir r ++ ", and a worker lives for one build\n")
+        then pure (2, "buck2-ghc-worker: this worker has already compiled " ++ reqModPath r ++ " in " ++ reqOutDir r ++ ", and a worker lives for one build\n", False)
         else do
           diagnostics <- newIORef []
           t0 <- getMonotonicTime
@@ -247,19 +251,28 @@ compileRequest w r
           let text = map diagText ds
           -- The messages are the action's diagnostics output as well as its
           -- answer.
-          answered (reqDiagnostics r) $ case result of
-            Right () | not (any diagIsError ds) -> (0, unlines text)
-            Right () -> (1, unlines text)
-            -- compileOne throws a compile's errors as a SourceError rather than
-            -- logging them. (In --make mode, GHC's driver catches and logs them
-            -- after the compile.) The errors from summarising the source arrive
-            -- the same way.
-            Left e -> case fromException e :: Maybe SourceError of
-              Just se -> (1, unlines (text ++ [show se]))
-              -- Other failures, such as a splice that couldn't load the code
-              -- it runs, come with no location, so they get the source's, as
-              -- GHC's errors have.
-              Nothing -> (1, unlines (text ++ [reqSource r ++ ": error:"] ++ map ("    " ++) (lines (dropWhile (== '\n') (show e)))))
+          let (code, out, broken) = case result of
+                Right () | not (any diagIsError ds) -> (0, unlines text, False)
+                Right () -> (1, unlines text, False)
+                -- compileOne throws a compile's errors as a SourceError
+                -- rather than logging them. (In --make mode, GHC's driver
+                -- catches and logs them after the compile.) The errors from
+                -- summarising the source arrive the same way.
+                Left e -> case fromException e :: Maybe SourceError of
+                  Just se -> (1, unlines (text ++ [show se]), False)
+                  -- Other failures, such as a splice that couldn't load the
+                  -- code it runs, come with no location, so the worker gives
+                  -- them the source file's, as GHC's own errors have. See
+                  -- Note [A static GHC's linker after a failed load] for why
+                  -- the worker may then exit.
+                  Nothing ->
+                    ( 1
+                    , unlines (text ++ [reqSource r ++ ": error:"] ++ map ("    " ++) (lines (dropWhile (== '\n') (show e))) ++ [exiting | not hostIsDynamic])
+                    , not hostIsDynamic
+                    )
+              exiting = "buck2-ghc-worker: exiting. After a failure like this one, a GHC that isn't dynamically linked may be unable to load code, so the compiles still to run in this worker fail too (see Note [A static GHC's linker after a failed load] in the worker's src/Worker.hs)."
+          (c, o) <- answered (reqDiagnostics r) (code, out)
+          pure (c, o, broken)
 
 -- | Write an answer's messages to the given file, and give the answer.
 answered :: FilePath -> (Int, String) -> IO (Int, String)
@@ -336,6 +349,41 @@ once.)
 The worker starts the linker itself when the worker starts, before any
 session can. When a session's interpreter calls initLinker_ later, the
 flag is already set, and the call does nothing.
+-}
+
+{- Note [A static GHC's linker after a failed load]
+
+1. The problem
+
+A GHC that isn't dynamically linked loads the code that splices run with
+the runtime's object linker, which has one set of loaded objects for the
+whole process. Suppose a splice needs a library whose code refers to a C
+symbol that nothing provides, a C library that is only linked shared, say.
+The load fails, but the objects stay loaded. Every later load checks all
+the loaded objects again and fails on the same symbol, whatever it was
+loading: the worker reports "unable to load unit `template-haskell'" for an
+unrelated module, and so on for every splice still to compile.
+
+2. The solution
+
+GHC's loader doesn't undo a failed load, and the worker has no way to find
+and unload the objects it left behind. buck2 doesn't restart a worker that
+exits, either. So when a compile fails with an error other than its own
+source's errors (typically a failed load), and the worker isn't
+dynamically linked, the worker answers that compile with its error and then
+exits. The failure is reported against the module that caused it,
+and the compiles still to run in this worker fail as the worker is gone,
+rather than with errors that point at other modules. Errors in a module's
+source, including a splice that fails when it runs, leave the linker as it
+was, so the worker carries on after those.
+
+This doesn't help a compile that was already loading code when the first
+load failed: it can still fail with an error about another unit before the
+worker exits.
+
+A dynamically linked GHC loads code with the system's dynamic loader, so its
+worker carries on. (We haven't seen a failed load break later ones there,
+but haven't tested it either.)
 -}
 
 {- Note [Dropping the idle sessions]

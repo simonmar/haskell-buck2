@@ -12,10 +12,11 @@ haskell_library(
 
 # SC.Splice's splices only need static-c-user, which has no shared
 # library. The other dependency, //ffi-import:ffi-import, has one
-# (//c-lib:c-lib's), but the splices don't need it.
+# (//c-lib:c-lib's), but the splices don't need it. SC.Calls's splice calls
+# c-static's function, through static-c-user.
 haskell_library(
     name = "th-static-c",
-    srcs = {"SC.Splice": "SC/Splice.hs"},
+    srcs = {"SC.Calls": "SC/Calls.hs", "SC.Splice": "SC/Splice.hs"},
     packages = ["base", "template-haskell"],
     deps = [":static-c-user", "//ffi-import:ffi-import"],
     splice_depends = [":static-c-user"],

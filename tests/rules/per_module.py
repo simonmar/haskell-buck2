@@ -8,8 +8,14 @@ import os
 import re
 
 from harness import (
+    needs_dynamic_ghc,
+    static_ghc_failure,
     DEV_LIBRARY_COMPILE,
     DEV_STYLE,
+    DYNAMIC_GHC,
+    PACKAGE_STYLE,
+    SHARED_LIBRARIES,
+    Skipped,
     OPT_STATIC_DYNAMIC_TOO,
     OPT_STATIC_STYLE,
     is_module_compile,
@@ -199,9 +205,10 @@ def check_early_db_conf(st):
     per-module output dir; its final db names the library."""
     out = buck2("aquery", "all_actions(root//lib:lib)", "--output-all-attributes").stdout
     confs = {v.get("identifier"): v.get("contents", "") for v in json.loads(out).values() if v.get("kind") == "write"}
-    expect("aquery shows the write of pkg-early-shared.conf (got {})".format(sorted(confs)), "pkg-early-shared.conf" in confs)
-    early = parse_conf(confs["pkg-early-shared.conf"])
-    final = parse_conf(confs["pkg-shared.conf"])
+    early_conf, final_conf = "pkg-early-{}.conf".format(PACKAGE_STYLE), "pkg-{}.conf".format(PACKAGE_STYLE)
+    expect("aquery shows the write of {} (got {})".format(early_conf, sorted(confs)), early_conf in confs)
+    early = parse_conf(confs[early_conf])
+    final = parse_conf(confs[final_conf])
     library_fields = {"hs-libraries", "extra-libraries", "library-dirs", "dynamic-library-dirs"}
     expect_set("library fields of lib's early db conf", set(early) & library_fields, set())
     dirs = early.get("import-dirs", [])
@@ -212,8 +219,8 @@ def check_early_db_conf(st):
 
 def check_native_libraries_in_worker(st):
     """U.V's and U.W's splices run code of //ffi-import:ffi-import (U.W's
-    through //ffi-import:ffi-wrap), which depends on //c-lib:c-lib's shared
-    library. ffi-import's package db names c-lib, so GHC's interpreter loads
+    through //ffi-import:ffi-wrap), which depends on //c-lib:c-lib.
+    ffi-import's package db names c-lib, so GHC's interpreter loads
     it without anything from the compile's environment, and both modules
     compile in the worker when the project has one."""
     build("//th-ffi-splice:th-ffi-splice")
@@ -386,18 +393,38 @@ def check_th_modules_dbs(st):
     expect_set("MK.Run's package dbs", c["dbs"], {"make-lib:final", "prebuilt"})
 
 
+# A splice in a static compile with -fexternal-interpreter can't call a C
+# library that is only linked statically.
+_EXTERNAL_STATIC_C = "with -fexternal-interpreter and a dynamic GHC, a splice in a static compile can't call a C library that is only linked statically (see Note [Native libraries in package dbs])"
+
+
+@known_failure(_EXTERNAL_STATIC_C, when=lambda st: st.external_interpreter and DYNAMIC_GHC and DEV_STYLE != "shared")
 def check_static_native_libraries(st):
     """SC.Splice in //th-static-c:th-static-c only needs static-c-user,
     which uses //c-lib:c-static, a C library linked only statically, so
     static-c-user's package db names no native library. SC.Splice compiles
     in the worker when there is one, as every Template Haskell module whose
-    splices need no data files does."""
+    splices need no data files does. SC.Calls's splice calls c-static's
+    function. With a dynamically linked GHC, c-static's code is part of
+    static-c-user's shared library. Otherwise static-c-user's package names
+    c-static's archive."""
     build("//th-static-c:th-static-c")
     ran = {module_of(e): e["reproducer"].get("executor", "") for e in what_ran_entries() if is_module_compile(e)}
     # The first compile that buck2 sends to a worker has the executor
     # WorkerInit rather than Worker, because it also starts the worker.
     executor = {"WorkerInit": "Worker"}.get(ran.get("th-static-c:SC.Splice"), ran.get("th-static-c:SC.Splice"))
     expect_set("how SC.Splice compiled", {executor}, {"Worker" if st.worker else "Local"})
+
+
+@known_failure(_EXTERNAL_STATIC_C, when=lambda st: DYNAMIC_GHC)
+def check_external_interpreter_static_c_splices(st):
+    """With -fexternal-interpreter in the toolchain's compiler flags, a
+    splice in a static compile calls a C library that is only linked
+    statically: in opt mode, SC.Calls's splice calls //c-lib:c-static's
+    function through static-c-user. The external interpreter loads
+    static-c-user's archive with its own linker, so it needs c-static's
+    code from somewhere."""
+    buck2("build", "-c", "haskell.compiler_flags=-fexternal-interpreter", configured("//th-static-c:th-static-c", mode="opt"))
 
 
 def check_splice_depends_not_a_dependency(st):
@@ -471,6 +498,7 @@ def check_external_interpreter_splices(st):
     expect("//th-local-splice:show should print {} with -fexternal-interpreter, as without it; it printed {}".format(without, with_flag), with_flag == without)
 
 
+@static_ghc_failure("with a static GHC, a profiled module can't run another library's code in a splice without -fexternal-interpreter, which this check compares with (see Known gaps in Note [Link styles and profiling])")
 def check_external_interpreter_prof_splices(st):
     """As check_external_interpreter_splices, in prof mode, where the
     interpreter is a profiled one."""
@@ -664,6 +692,7 @@ def check_native_library_change_recompiles(st):
     restoring("c-lib/cl.c", check)
 
 
+@static_ghc_failure("with a static GHC, a profiled module can't run another library's code in a splice (see Known gaps in Note [Link styles and profiling])")
 def check_local_splices_in_modes(st):
     """Splices that run local code run in the other build modes too: opt
     (static, with -dynamic-too) and prof.
@@ -706,7 +735,15 @@ def check_local_splices_in_modes(st):
             expect("the splicing modules compiled per-module in {} mode (ran: {})".format(mode, sorted(ran)),
                    {"th-local-splice:C.Splice", "th-internal-splice:P.Use"} <= ran)
             variant = OPT_STATIC_STYLE + "-prof" if mode == "prof" else OPT_STATIC_DYNAMIC_TOO
-            obj = ("P.Gen.o" if mode == "opt" else "P.Gen.p_o") if st.external_interpreter else "P.Gen.dyn_o"
+            # The object that P.Use's splice loads. An external interpreter
+            # loads the compile's own object. The internal interpreter loads
+            # the non-profiled object of its link style.
+            if st.external_interpreter:
+                obj = "P.Gen.o" if mode == "opt" else "P.Gen.p_o"
+            elif DYNAMIC_GHC:
+                obj = "P.Gen.dyn_o"
+            else:
+                obj = "P.Gen.o"
             tagged, _ = dep_file("//th-internal-splice:th-internal-splice", "haskell_compile", variant + "/P.Use", mode=mode)
             expect_set("the objects that P.Use's splice loaded in {} mode".format(mode),
                        {e.split(":", 1)[1] for e in tagged if not e.endswith(".abi")}, {obj})
@@ -757,6 +794,7 @@ def check_own_splices_static(st):
         expect_output("//th-internal-splice:own", "in {} mode".format(mode), shown, mode)
 
 
+@needs_dynamic_ghc("V.S's splice calls a C library that is only linked shared, which a GHC that isn't dynamically linked can't load")
 def check_native_splices_in_modes(st):
     """Splices that call native libraries run in the opt and prof modes too:
     U.V's, U.W's and V.S's splices (one of them calls a library with the
@@ -769,6 +807,26 @@ def check_native_splices_in_modes(st):
         ran = compiled_modules(what_ran())
         expect("the splicing modules compiled per-module in {} mode (ran: {})".format(mode, sorted(ran)),
                {"th-ffi-splice:U.V", "th-ffi-splice:U.W", "th-native-soname:V.S"} <= ran)
+
+
+def check_failed_load_in_worker(st):
+    """With a GHC that isn't dynamically linked, a splice that fails to load
+    the code it runs ends the worker (see Note [A static GHC's linker after a
+    failed load] in the worker's src/Worker.hs). V.S's splice runs code that
+    calls c-ver, a C library that is only linked shared, which such a GHC
+    can't load: its compile reports the symbol it couldn't find, and that
+    the worker is exiting. (Compiles of th-ffi-splice, built at the same
+    time, may fail either because the worker is gone or, if they were
+    loading code at that moment, with an error about another unit.)"""
+    if DYNAMIC_GHC or not st.worker:
+        raise Skipped("only a worker whose GHC isn't dynamically linked ends after a failed load")
+    # The check builds in opt mode because no earlier check builds these
+    # targets in that mode with this GHC. So their compiles run, rather than
+    # coming from the cache.
+    out = build("//th-native-soname:th-native-soname", "//th-ffi-splice:th-ffi-splice", mode="opt", keep_going=True)
+    text = out.stdout + out.stderr
+    expect("V.S's compile reports the symbol it couldn't find (got:\n{})".format(tail(text, 30)), "verValue_closure" in text)
+    expect("the worker reports that it is exiting (got:\n{})".format(tail(text, 30)), "buck2-ghc-worker: exiting" in text)
 
 
 def check_cutoff_instances(st):
@@ -791,8 +849,10 @@ def check_cutoff_instances(st):
 
 def check_unrelated_modules(st):
     """W.M imports S.Ok only, so its compile doesn't wait for S.Broken,
-    which fails: with --keep-going, W.M is compiled."""
-    build("//unrelated-failure:w", keep_going=True)
+    which fails: with --keep-going, W.M is compiled. The build names s as
+    well as w, because building w alone needn't compile S.Broken. (A static
+    library such as w's doesn't need s's library.)"""
+    build("//unrelated-failure:w", "//unrelated-failure:s", keep_going=True)
     ran = compiled_modules(what_ran())
     expect("S.Broken was attempted (ran: {})".format(sorted(ran)), "s:S.Broken" in ran)
     expect("W.M compiled although S.Broken, which it doesn't import, failed (ran: {})".format(sorted(ran)),
@@ -811,6 +871,8 @@ def check_opt_shared_consumer(st):
     """opt mode: a binary linked shared compiles against lib-user's "shared"
     package, which comes from lib-user's -dynamic-too compile; Main's dep file
     lists B.M, which it imports."""
+    if not SHARED_LIBRARIES:
+        raise Skipped("the GHC can't build shared libraries")
     build("//main:main-shared", mode="opt")
     tagged, _ = dep_file("//main:main-shared", "haskell_compile", "shared/Main", mode="opt")
     expect_set("lib-user's files in Main's dep file (main-shared, opt mode)",

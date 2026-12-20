@@ -7,6 +7,7 @@ load(
     "@prelude//haskell:compile.bzl",
     "CompileResultInfo",
     "data_dirs_env",
+    "dynamic_too_for_interpreter",
     "direct_dependency_libs",
     "get_exposed_package_args",
     "get_producing_indices",
@@ -19,7 +20,8 @@ load(
     "in_env",
     "splice_dep_infos",
     "splice_libraries",
-    "splice_objects_kind",
+    "internal_interpreter",
+    "interpreter_osuf",
     "tools_env",
     "uses_library_less_db",
 )
@@ -352,24 +354,26 @@ def _declare_module_outputs(ctx: AnalysisContext, out_dir: str, nodes: list, osu
 # For each node, the object that a splice loads to run that module's code
 # (see Note [Template Haskell modules], section 6).
 #
-# GHC looks for a module's dynamic object as <module>.dyn_o in the output
-# directory. A profiled compile makes no dynamic objects, so it puts links
-# there to the dynamic objects of the non-profiled compile, `dynamic_from`.
-# compile() copies the same objects in for --make.
-def _splice_objects(ctx: AnalysisContext, out_dir: str, nodes: list, o_of: dict, dynamic_objects: dict, enable_profiling: bool, dynamic_from: [CompileResultInfo, None]) -> dict:
-    kind = splice_objects_kind(ctx, enable_profiling)
-    if kind == "own":
+# GHC looks for the object as <module>.<interpreter_osuf> in the output
+# directory. A profiled compile doesn't make those objects, so it puts links
+# there to the objects of the non-profiled compile, `non_profiled`. For
+# --make, compile() copies the same objects in.
+def _splice_objects(ctx: AnalysisContext, out_dir: str, nodes: list, o_of: dict, interpreter_objects: dict, link_style: LinkStyle, enable_profiling: bool, non_profiled: [CompileResultInfo, None]) -> dict:
+    if not enable_profiling:
+        return interpreter_objects
+    # An external interpreter runs in the compile's way, so it loads the
+    # compile's own, profiled, objects.
+    if not internal_interpreter(ctx):
         return o_of
-    if kind == "dynamic":
-        return dynamic_objects
-    if dynamic_from == None or dynamic_from.dynamic_objects == None:
-        fail("a profiled per_module compile needs a non-profiled per_module compile to take its splices' dynamic objects from")
+    if non_profiled == None or non_profiled.interpreter_objects == None:
+        fail("a profiled per_module compile needs a non-profiled per_module compile to take its splices' objects from")
+    suffix = interpreter_osuf(ctx, link_style)
     links = {}
     for n, _ in nodes:
-        if n in dynamic_from.dynamic_objects:
+        if n in non_profiled.interpreter_objects:
             # At a fixed path in the output directory, where GHC looks for it.
-            link = ctx.actions.declare_output(out_dir + "/" + _node_file(n, "dyn_o"), has_content_based_path = False)
-            ctx.actions.symlink_file(link, dynamic_from.dynamic_objects[n])
+            link = ctx.actions.declare_output(out_dir + "/" + _node_file(n, suffix), has_content_based_path = False)
+            ctx.actions.symlink_file(link, non_profiled.interpreter_objects[n])
             links[n] = link
     return links
 
@@ -828,18 +832,20 @@ def _compile_granularity(ctx: AnalysisContext) -> str:
 # Compile the target's sources with one action per module (see Note
 # [Per-module compilation]). It takes the same arguments as compile(), so
 # that the two are interchangeable. A splice can't call the target's own
-# native libraries, as with --make. A profiled compile gets the dynamic
-# objects its splices load from dynamic_from (see _splice_objects).
-def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname: str | None = None, dynamic_too: bool = False, dynamic_from: [CompileResultInfo, None] = None) -> CompileResultInfo:
+# native libraries, as with --make. A profiled compile gets the objects its
+# splices load from non_profiled (see _splice_objects).
+def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname: str | None = None, dynamic_too: bool = False, non_profiled: [CompileResultInfo, None] = None) -> CompileResultInfo:
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
     variant = variant_name(link_style, enable_profiling)
     osuf, hisuf = output_extensions(link_style, enable_profiling)
     prefix = per_module_dir(link_style, enable_profiling)
 
-    # When GHC's internal interpreter loads dynamic objects, a static compile
-    # makes them too, in case a splice runs one of the target's own modules
-    # (see Note [Template Haskell modules], section 6).
-    if link_style != LinkStyle("shared") and not enable_profiling and splice_objects_kind(ctx, False) == "dynamic":
+    # When GHC's internal interpreter runs code of another link style, a
+    # non-profiled compile also makes the interpreter's objects, in case a
+    # splice runs one of the target's own modules (see Note [Template
+    # Haskell modules], section 6).
+    makes_interpreter_objects = not enable_profiling and dynamic_too_for_interpreter(ctx, link_style)
+    if makes_interpreter_objects:
         dynamic_too = True
     compile_id = compile_identifier(variant, dynamic_too)
 
@@ -946,8 +952,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     dyn_o_of = module_outputs.dyn_o
     dyn_hi_of = module_outputs.dyn_hi
     diag_of = module_outputs.diagnostics
-    dynamic_objects = o_of if link_style == LinkStyle("shared") else dyn_o_of
-    splice_objects = _splice_objects(ctx, out_dir, nodes, o_of, dynamic_objects, enable_profiling, dynamic_from)
+    interpreter_objects = {} if enable_profiling else dyn_o_of if makes_interpreter_objects else o_of
+    splice_objects = _splice_objects(ctx, out_dir, nodes, o_of, interpreter_objects, link_style, enable_profiling, non_profiled)
     objects = ctx.actions.declare_output("objects-" + variant, dir = True)
     hi = ctx.actions.declare_output("hi-" + variant, dir = True)
     stubs = ctx.actions.declare_output("stubs-" + variant, dir = True)
@@ -1068,7 +1074,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
         artifacts = all_outputs,
         outputs = [a.as_output() for a in all_outputs],
     ))
-    return CompileResultInfo(objects = objects, hi = hi, stubs = stubs, producing_indices = producing_indices, diagnostics = diag_of.values(), modules = modules, closures = closures, import_dir = out_dir, advice = advice, dynamic_objects = dynamic_objects)
+    return CompileResultInfo(objects = objects, hi = hi, stubs = stubs, producing_indices = producing_indices, diagnostics = diag_of.values(), modules = modules, closures = closures, import_dir = out_dir, advice = advice, interpreter_objects = interpreter_objects)
 
 # Note [Advice]
 #
@@ -1499,14 +1505,17 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # as it does with --make.
 #
 # Which objects GHC loads depends on the interpreter that runs the splice,
-# as it does with --make (see _splice_objects):
+# as it does with --make (see interpreter_osuf and _splice_objects). GHC's
+# internal interpreter loads non-profiled objects of interpreter_link_style.
+# With a dynamically linked GHC, these are shared objects (.dyn_o).
+# Otherwise they are objects of the compile's own style.
 #
-# - The internal interpreter of a dynamically linked GHC loads dynamic
-#   objects. A shared compile's own objects are dynamic. A static compile
-#   makes dynamic objects, its .dyn_o files, only with -dynamic-too.
-# - A profiled compile makes no dynamic objects. So the internal
-#   interpreter loads the dynamic objects of the non-profiled compile
-#   instead, which compile() also arranges for --make.
+# - A non-profiled compile of that style makes these objects anyway. A
+#   non-profiled compile of another style (a static compile with a dynamic
+#   GHC) makes them with -dynamic-too (see dynamic_too_for_interpreter).
+# - A profiled compile makes none. So the internal interpreter loads the
+#   objects of the non-profiled compile instead, which compile() also
+#   arranges for --make.
 # - With -fexternal-interpreter, the interpreter is built in the same way
 #   as the compile, so it loads the objects that the compile makes itself.
 #
@@ -1525,8 +1534,9 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # those are only after the deps tool has run. So when GHC's internal
 # interpreter loads dynamic objects, every non-profiled static compile uses
 # -dynamic-too, even in a target with no splices. That makes such a compile
-# cost about as much as two. A profiled compile takes its dynamic objects
-# from the non-profiled compile that its caller passes as `dynamic_from`.
+# cost about as much as two. A profiled compile takes the interpreter's
+# objects from the non-profiled compile that its caller passes as
+# `non_profiled`.
 #
 # A splice can't call the target's own native libraries. That isn't
 # supported with --make either.

@@ -1,18 +1,24 @@
-# A C library, linked shared, whose function //ffi-import:ffi-import imports.
-# It calls c-base's function, so a splice that runs it loads c-base through
-# it.
+load("@third-party-haskell//:tools.bzl", "GHC_DYNAMIC")
+
+# c-lib and c-base are linked shared. The interpreter of a GHC that isn't
+# dynamically linked can't load shared libraries, so for such a GHC they
+# offer archives too.
+_LINKAGE = "shared" if GHC_DYNAMIC else "any"
+
+# A C library whose function //ffi-import:ffi-import imports. It calls
+# c-base's function, so a splice that runs it loads c-base through it.
 cxx_library(
     name = "c-lib",
     srcs = ["cl.c"],
     deps = [":c-base"],
-    preferred_linkage = "shared",
+    preferred_linkage = _LINKAGE,
     visibility = ["PUBLIC"],
 )
 
 cxx_library(
     name = "c-base",
     srcs = ["cb.c"],
-    preferred_linkage = "shared",
+    preferred_linkage = _LINKAGE,
     visibility = ["PUBLIC"],
 )
 

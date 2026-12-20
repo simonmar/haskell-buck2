@@ -42,8 +42,9 @@ import Proto
 
 -- | Serve requests on the Unix socket at the given path. For each request,
 -- the handler is given the argv of the command that buck2 asks the worker to
--- run, and returns the command's exit code and stderr. This never returns.
-serve :: FilePath -> ([ByteString] -> IO (Int, ByteString)) -> IO ()
+-- run, and returns the command's exit code and stderr, and an action to run
+-- once they have been sent. This never returns.
+serve :: FilePath -> ([ByteString] -> IO (Int, ByteString, IO ())) -> IO ()
 serve path handler = bracket (listenUnix path) (throwErrnoIfMinus1_ "close" . c_close) $ \sock -> do
   let loop = do
         conn <- closeOnExec =<< throwErrnoIfMinus1Retry "accept" (c_accept sock nullPtr nullPtr)
@@ -117,7 +118,7 @@ data Conn = Conn
 -- Handle and writes through another, on a duplicate of the socket, because
 -- a Handle's lock is held for the whole of a blocking read. When the
 -- connection ends, the requests still running on it are cancelled.
-connection :: CInt -> ([ByteString] -> IO (Int, ByteString)) -> IO ()
+connection :: CInt -> ([ByteString] -> IO (Int, ByteString, IO ())) -> IO ()
 connection fd handler = do
   inH <- fdToHandle fd
   outH <- fdToHandle =<< closeOnExec =<< throwErrnoIfMinus1 "dup" (c_dup fd)
@@ -146,7 +147,7 @@ connection fd handler = do
 
 -- | Read frames until the connection ends. `bodies` holds the body read so
 -- far of each stream whose request hasn't ended yet.
-readFrames :: Handle -> Conn -> ([ByteString] -> IO (Int, ByteString)) -> M.Map Word32 ByteString -> IO ()
+readFrames :: Handle -> Conn -> ([ByteString] -> IO (Int, ByteString, IO ())) -> M.Map Word32 ByteString -> IO ()
 readFrames h conn handler bodies = do
   header <- B.hGet h 9
   unless (B.length header < 9) $ do
@@ -222,7 +223,7 @@ readFrames h conn handler bodies = do
 -- sent, so that an exception hidden in it is caught here too. If the
 -- request is cancelled, or the connection closes before the response is
 -- ready, nothing is sent.
-request :: Conn -> ([ByteString] -> IO (Int, ByteString)) -> Word32 -> ByteString -> IO ()
+request :: Conn -> ([ByteString] -> IO (Int, ByteString, IO ())) -> Word32 -> ByteString -> IO ()
 request conn handler sid body = do
   -- The thread waits until it is in cRequests, so that it can't finish
   -- before it is added, and a later RST_STREAM always finds it.
@@ -235,17 +236,20 @@ request conn handler sid body = do
   where
     respond = do
       r <- trySync $ do
-        (code, err) <- handler (ecArgv (decodeExecuteCommand (message body)))
+        (code, err, after) <- handler (ecArgv (decodeExecuteCommand (message body)))
         let msg = encodeExecuteResponse code err
-        evaluate (BL.toStrict (BB.toLazyByteString (BB.word8 0 <> BB.word32BE (fromIntegral (B.length msg)) <> BB.byteString msg)))
-      void . trySync $ case r of
-        Left e -> do
+        grpcMessage <- evaluate (BL.toStrict (BB.toLazyByteString (BB.word8 0 <> BB.word32BE (fromIntegral (B.length msg)) <> BB.byteString msg)))
+        pure (grpcMessage, after)
+      case r of
+        Left e -> void . trySync $ do
           hPutStrLn stderr ("buck2-ghc-worker: " ++ show e)
           send conn (frame 3 0 sid (word32 2))
-        Right grpcMessage -> do
-          send conn (frame 1 4 sid responseHeaders)
-          open <- sendData conn sid grpcMessage
-          when open $ send conn (frame 1 5 sid trailers)
+        Right (grpcMessage, after) -> do
+          void . trySync $ do
+            send conn (frame 1 4 sid responseHeaders)
+            open <- sendData conn sid grpcMessage
+            when open $ send conn (frame 1 5 sid trailers)
+          after
     -- The body of a unary call holds one message, after gRPC's prefix: a
     -- byte saying whether it's compressed, and its length in 4 bytes.
     message bs = B.take (fromIntegral (be (B.take 4 (B.drop 1 bs)))) (B.drop 5 bs)

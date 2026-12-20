@@ -15,6 +15,42 @@
       # buck2's default C toolchain. bazel-remote: the remote cache of
       # check_cache (BAZEL_REMOTE).
       testTools = pkgs: [ pkgs.buck2 pkgs.python3 pkgs.clang pkgs.bazel-remote pkgs.rsync ];
+      # A GHC that is itself statically linked and can't build shared
+      # libraries. We use GHC's fully static Alpine bindist, configured
+      # against nixpkgs' musl toolchain. 
+      #
+      # Its interpreter runs pure code, but currently crashes on code that 
+      # calls into libc, such as a splice that reads a file, or GHCi printing a value.
+      # To load the boot packages, the interpreter loads libc.a, which it
+      # finds through staticCc, into a process that already has a libc
+      # linked in. That second libc is the likely cause. 
+      ghcStatic = pkgs: pkgs.stdenvNoCC.mkDerivation rec {
+        pname = "ghc-static";
+        version = "9.12.4";
+        src = pkgs.fetchurl {
+          url = "https://downloads.haskell.org/~ghc/${version}/ghc-${version}-x86_64-alpine3_12-linux-static-int_native.tar.xz";
+          hash = "sha256-WzbOnMU9kmFtePXM+WyEknT4p/Wl3fglvYB7EwyQypc=";
+        };
+        nativeBuildInputs = [ (staticCc pkgs) pkgs.gnumake pkgs.perl pkgs.python3 ];
+        configurePhase = let cc = staticCc pkgs; in ''
+          runHook preConfigure
+          ./configure --prefix=$out \
+            CC=${cc}/bin/gcc CXX=${cc}/bin/g++ LD=${cc.bintools}/bin/ld \
+            AR=${cc.bintools}/bin/ar RANLIB=${cc.bintools}/bin/ranlib NM=${cc.bintools}/bin/nm
+          runHook postConfigure
+        '';
+        buildPhase = "true";
+        installPhase = ''
+          runHook preInstall
+          make install
+          runHook postInstall
+        '';
+        # The programs are static, so there is nothing to patch, and
+        # stripping the libraries would remove what GHC's own linker needs.
+        dontPatchELF = true;
+        dontStrip = true;
+      };
+      staticCc = pkgs: pkgs.pkgsMusl.stdenv.cc;
     in
     {
       checks = forAllSystems (pkgs:
@@ -56,7 +92,11 @@
             targetPkgs = p: [ p.coreutils p.bash ];
             runScript = "bash";
           };
-          rules = ghc: withWorker: withExternal: pkgs.runCommandCC "rules-tests-${lib.optionalString withWorker "worker-"}${lib.optionalString withExternal "ext-"}${ghc}"
+          rules = ghc: rulesWith ghc "${pkgs.haskell.compiler.${ghc}}/bin" "";
+          # Runs the rules tests with the GHC in `ghcBin`. `pathPrefix` goes
+          # first on the PATH, where tests/rules/run.sh finds the C
+          # toolchain. It is a directory followed by a colon, or empty.
+          rulesWith = name: ghcBin: pathPrefix: withWorker: withExternal: pkgs.runCommandCC "rules-tests-${lib.optionalString withWorker "worker-"}${lib.optionalString withExternal "ext-"}${name}"
             {
               nativeBuildInputs = testTools pkgs;
               BAZEL_REMOTE = "${pkgs.bazel-remote}/bin/bazel-remote";
@@ -75,7 +115,8 @@
             chmod -R u+w repo
             cd repo
             patchShebangs tests
-            ${fhs}/bin/rules-tests-fhs tests/rules/run.sh ${pkgs.haskell.compiler.${ghc}}/bin $TMPDIR/work
+            export PATH=${pathPrefix}$PATH
+            ${fhs}/bin/rules-tests-fhs tests/rules/run.sh ${ghcBin} $TMPDIR/work
             touch $out
           '';
         in
@@ -87,7 +128,13 @@
           { name = "rules-worker-${ghc}"; value = rules ghc true false; }
           { name = "rules-ext-${ghc}"; value = rules ghc false true; }
           { name = "rules-worker-ext-${ghc}"; value = rules ghc true true; }
-        ]) ghcs));
+        ]) ghcs)
+        // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          # The rules tests with a static GHC (see ghcStatic). Its bindist
+          # exists only for x86_64 Linux.
+          rules-static-ghc9124 = rulesWith "static-ghc9124" "${ghcStatic pkgs}/bin" "${staticCc pkgs}/bin:" false false;
+          rules-worker-static-ghc9124 = rulesWith "static-ghc9124" "${ghcStatic pkgs}/bin" "${staticCc pkgs}/bin:" true false;
+        });
 
       devShells = forAllSystems (pkgs:
         let

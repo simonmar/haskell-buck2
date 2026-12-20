@@ -7,7 +7,7 @@ import os
 import subprocess
 import tempfile
 
-from harness import buck2, expect, expect_set, restoring, tail
+from harness import buck2, expect, expect_set, needs_dynamic_ghc, restoring, tail
 
 GHC = "third-party/haskell/ghc-bin/ghc"
 
@@ -34,6 +34,7 @@ def unit_ids(args):
     return ids
 
 
+@needs_dynamic_ghc("the static test GHC's interpreter crashes on code that calls into libc (see ghcStatic in flake.nix)")
 def check_repl_unit(st):
     """The output of //lib-user:lib-user[repl] is the options of the target
     as one unit, with its dependencies from their package dbs, which
@@ -44,6 +45,7 @@ def check_repl_unit(st):
     expect("GHCi evaluates B.M.m to 4 (got:\n{})".format(tail(p.stdout + p.stderr, 10)), p.returncode == 0 and p.stdout.strip().endswith("4"))
 
 
+@needs_dynamic_ghc("the static test GHC's interpreter crashes on code that calls into libc (see ghcStatic in flake.nix)")
 def check_repl_run(st):
     """`buck2 run //lib-user:lib-user[repl]` starts GHCi on lib-user, from
     the project's root whatever directory it is run from, and passes on
@@ -52,6 +54,7 @@ def check_repl_run(st):
     expect("GHCi evaluates B.M.m to 4 (got:\n{})".format(tail(p.stdout + p.stderr, 10)), p.returncode == 0 and p.stdout.strip().endswith("4"))
 
 
+@needs_dynamic_ghc("the static test GHC's interpreter crashes on code that calls into libc (see ghcStatic in flake.nix)")
 def check_repl_environment(st):
     """[repl] gives GHCi what a build gives GHC: //rtsflags:rtsflags's
     compiler_flags have runtime system options, which GHC only takes on its
@@ -69,6 +72,7 @@ def repl_eval(target, expr):
     return p.returncode, (p.stdout.strip().splitlines() or [""])[-1], p.stdout + p.stderr
 
 
+@needs_dynamic_ghc("ffi-import calls a C library that is only linked shared, which a GHC that isn't dynamically linked can't load")
 def check_repl_c(st):
     """GHCi runs code that calls C: //ffi-import:ffi-import's own C
     dependency, a shared library; //ffi-import:ffi-wrap's, which it reaches
@@ -83,6 +87,7 @@ def check_repl_c(st):
         expect("{}[repl] evaluates {} to {} (got:\n{})".format(target, expr, value, tail(out, 10)), code == 0 and last == value)
 
 
+@needs_dynamic_ghc("the static test GHC's interpreter crashes on code that calls into libc (see ghcStatic in flake.nix)")
 def check_repl_home_units(st):
     """repl.bxl makes the owners of the files given home units of one
     session, so an edit to one shows in the others without a build: with
@@ -109,6 +114,7 @@ def check_repl_home_units(st):
     expect("the session loads again with A.Mid restored (got:\n{})".format(tail(out, 10)), "Failed" not in out and "Ok, " in out)
 
 
+@needs_dynamic_ghc("the static test GHC's interpreter crashes on code that calls into libc (see ghcStatic in flake.nix)")
 def check_repl_closure(st):
     """The home units are closed under dependency, as GHC requires: with
     main's Main and lib's A.Base, lib-user, which main reaches lib through,
@@ -127,6 +133,7 @@ def check_repl_targets(st):
     expect_set("the session's home units", unit_ids(args), {"root-main-main", "root-lib-user-lib-user", "root-lib-lib"})
 
 
+@needs_dynamic_ghc("the static test GHC's interpreter crashes on code that calls into libc (see ghcStatic in flake.nix)")
 def check_repl_splices(st):
     """A session whose home units run Template Haskell, of their own
     (th-local-splice) and of another home unit (th-gen), loads."""

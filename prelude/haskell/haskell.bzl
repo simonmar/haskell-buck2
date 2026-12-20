@@ -65,6 +65,7 @@ load(
     "compile_args",
     "ghc_env",
     "in_env",
+    "interpreter_link_style",
     "data_dirs_env",
     "own_data_dirs",
     "dependency_libs",
@@ -862,7 +863,7 @@ def _split_rts(flags: list) -> (list, list):
 # GHCi on the target alone. `native_libs` are the target's own native
 # libraries, named for GHC (see _named_native_libs).
 def _repl(ctx: AnalysisContext, unit_id: str, native_libs: [_NamedNativeLibs, None]) -> list[Provider]:
-    args = compile_args(ctx, _splice_variant_style(ctx, LinkStyle("static")), False, unit_id)
+    args = compile_args(ctx, interpreter_link_style(ctx, LinkStyle("static")), False, unit_id)
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
 
     # GHC reads options for its runtime system (`+RTS ... -RTS`) only from its
@@ -886,7 +887,10 @@ def _repl(ctx: AnalysisContext, unit_id: str, native_libs: [_NamedNativeLibs, No
     # are named by their package dbs (see Note [Native libraries in package
     # dbs]).
     native_flags = [cmd_args(native_libs.dir, format = "-L{}")] + ["-l" + n for n in native_libs.names] if native_libs != None else []
-    static_lib = _repl_static_c(ctx, unit_id)
+    # A GHC that isn't dynamically linked can't load a shared library. It
+    # loads the archives that native_libs names instead, so the REPL has no
+    # shared library of the target's own C code.
+    static_lib = _repl_static_c(ctx, unit_id) if haskell_toolchain.dynamic_ghc else None
     if static_lib != None:
         native_flags += [cmd_args(static_lib, parent = 1, format = "-L{}"), "-lrepl-" + unit_id]
 
@@ -976,13 +980,38 @@ def _named_native_libs(ctx: AnalysisContext, info: SharedLibraryInfo) -> [_Named
         links["lib" + name + "." + ext] = lib.lib.output
     return _NamedNativeLibs(dir = ctx.actions.symlinked_dir("native-libs", links), names = names)
 
-# The link style of the splice variant of a variant with this link style,
-# whether profiled or not (see Note [Link styles and profiling]). Where this
-# returns the style unchanged, a non-profiled variant is its own splice
-# variant.
-def _splice_variant_style(ctx: AnalysisContext, link_style: LinkStyle) -> LinkStyle:
-    dynamic_ghc = ctx.attrs._haskell_toolchain[HaskellToolchainInfo].dynamic_ghc
-    return LinkStyle("shared") if dynamic_ghc else link_style
+# The static_pic archives of the target's native libraries, for a GHC that
+# isn't dynamically linked (see Note [Native libraries in package dbs]). As
+# _named_native_libs does for shared libraries, it links each archive into
+# one directory with a name of the form libNAME.a, so that GHC finds it by
+# NAME.
+def _named_native_archives(ctx: AnalysisContext) -> [_NamedNativeLibs, None]:
+    nlis = [d[MergedLinkInfo] for d in ctx.attrs.deps if MergedLinkInfo in d and HaskellLinkInfo not in d]
+    if not nlis:
+        return None
+    linker_info = ctx.attrs._cxx_toolchain[CxxToolchainInfo].linker_info
+    infos = map_to_link_infos([get_link_args_for_strategy(ctx.actions, ctx.label, linker_info, nlis, to_link_strategy(LinkStyle("static_pic")), prefer_stripped = False, transformation_spec_context = None)])
+    names = []
+    links = {}
+    for archive in [l.archive.artifact for i in infos for l in i.linkables if hasattr(l, "archive")]:
+        name = paths.split_extension(archive.basename)[0].removeprefix("lib")
+        # Two C libraries' archives can have the same file name, so a later
+        # one gets a number to make its name unique.
+        if name in names:
+            name = "{}-{}".format(name, len(names))
+        names.append(name)
+        links["lib" + name + ".a"] = archive
+    if not names:
+        return None
+    return _NamedNativeLibs(dir = ctx.actions.symlinked_dir("native-archives", links), names = names)
+
+# The native libraries that GHC's interpreter loads for the target, named
+# for GHC. These are their shared libraries, or their archives when GHC
+# isn't dynamically linked.
+def _interpreter_native_libs(ctx: AnalysisContext) -> [_NamedNativeLibs, None]:
+    if ctx.attrs._haskell_toolchain[HaskellToolchainInfo].dynamic_ghc:
+        return _named_native_libs(ctx, _native_libs(ctx))
+    return _named_native_archives(ctx)
 
 # Given a compilation built with -dynamic-too, produce a `CompileResultInfo`
 # that sees the "extra" dynamic interface files as the primary ones. The
@@ -1000,7 +1029,7 @@ def _dynamic_view(compiled: CompileResultInfo) -> CompileResultInfo:
         import_dir = compiled.import_dir,
         modules = modules,
         closures = compiled.closures,
-        dynamic_objects = compiled.dynamic_objects,
+        interpreter_objects = compiled.interpreter_objects,
         advice = compiled.advice,
         diagnostics = compiled.diagnostics,
     )
@@ -1087,6 +1116,11 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
     if ctx.attrs.enable_profiling and preferred_linkage == Linkage("any"):
         preferred_linkage = Linkage("static")
 
+    # A GHC that can't build shared libraries links every library
+    # statically, whatever its preferred_linkage.
+    if not ctx.attrs._haskell_toolchain[HaskellToolchainInfo].shared_libraries:
+        preferred_linkage = Linkage("static")
+
     # Get haskell and native link infos from all deps (but not internal_deps,
     # whose objects are the library's own)
     hlis = attr_deps_haskell_link_infos_sans_template_deps(ctx)
@@ -1107,7 +1141,7 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
     libname = haskell_library_name(ctx.label)
     pkgname = ctx.attrs.unit_id or haskell_library_unit_id(ctx.label)
 
-    native_libs = _named_native_libs(ctx, _native_libs(ctx))
+    native_libs = _interpreter_native_libs(ctx)
 
     link_styles = [legacy_output_style_to_link_style(o) for o in get_output_styles_for_linkage(preferred_linkage)]
 
@@ -1178,7 +1212,7 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
 
     unprof_link_styles = list(link_styles)
     for style in link_styles + prof_link_styles:
-        splice_style = _splice_variant_style(ctx, style)
+        splice_style = interpreter_link_style(ctx, style)
         if splice_style not in unprof_link_styles:
             unprof_link_styles.append(splice_style)
 
@@ -1192,7 +1226,7 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
 
     compiles = {}
 
-    def compile_variant(link_style: LinkStyle, enable_profiling: bool, dynamic_from: [CompileResultInfo, None]) -> CompileResultInfo:
+    def compile_variant(link_style: LinkStyle, enable_profiling: bool, non_profiled: [CompileResultInfo, None]) -> CompileResultInfo:
         key = (link_style, enable_profiling)
         if key not in compiles:
             compiles[key] = (compile_per_module if compiles_per_module(ctx) else compile)(
@@ -1201,7 +1235,7 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
                 enable_profiling = enable_profiling,
                 pkgname = pkgname,
                 dynamic_too = build_shared_too and link_style == consumed_static_link_style and not enable_profiling,
-                dynamic_from = dynamic_from,
+                non_profiled = non_profiled,
             )
         return compiles[key]
 
@@ -1215,13 +1249,13 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
     # The libraries of the non-profiled variants, by style.
     libraries = {}
     for enable_profiling, link_style in variants:
-        splice_style = _splice_variant_style(ctx, link_style)
+        splice_style = interpreter_link_style(ctx, link_style)
         if build_shared_too and link_style == LinkStyle("shared"):
             compiled = _dynamic_view(compile_variant(consumed_static_link_style, False, None))
         else:
-            # A profiled compile can't make the dynamic objects that its
-            # splices load, so it takes them from its splice variant's compile
-            # (see `dynamic_from` on compile).
+            # A profiled compile can't make the objects that its splices
+            # load, so it takes them from its splice variant's compile (see
+            # `non_profiled` on compile).
             compiled = compile_variant(link_style, enable_profiling, libraries[splice_style].compiled if enable_profiling else None)
 
         library = _link_library(ctx, libname, nlis, link_style, enable_profiling, compiled)
@@ -1462,8 +1496,9 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         to_link_strategy(link_style),
     )
 
-    # Profiling doesn't support shared libraries
-    if enable_profiling and link_style == LinkStyle("shared"):
+    # Profiling doesn't support shared libraries, and nor does a GHC that
+    # can't build them.
+    if link_style == LinkStyle("shared") and (enable_profiling or not ctx.attrs._haskell_toolchain[HaskellToolchainInfo].shared_libraries):
         link_style = LinkStyle("static")
 
     link_style = LinkStyle(
@@ -1471,19 +1506,19 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     )
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
 
-    # A profiled compile of a binary takes the dynamic objects that its
-    # splices load from its splice variant's compile, as a library's does
-    # (see `dynamic_from` on `compile`). A binary has no such compile
+    # A profiled compile of a binary takes the objects that its splices
+    # load from its splice variant's compile, as a library's does
+    # (see `non_profiled` on `compile`). A binary has no such compile
     # otherwise, so we make one.
-    dynamic_from = None
+    non_profiled = None
     if enable_profiling and compiles_per_module(ctx):
-        dynamic_from = compile_per_module(ctx, _splice_variant_style(ctx, link_style), enable_profiling = False)
+        non_profiled = compile_per_module(ctx, interpreter_link_style(ctx, link_style), enable_profiling = False)
 
     compiled = (compile_per_module if compiles_per_module(ctx) else compile)(
         ctx,
         link_style,
         enable_profiling = enable_profiling,
-        dynamic_from = dynamic_from,
+        non_profiled = non_profiled,
     )
 
     # At a fixed path: it finds its shared libraries by paths relative to its
@@ -1826,7 +1861,7 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     providers = [
         DefaultInfo(
             default_output = output,
-            sub_targets = {"interfaces": [DefaultInfo(default_output = compiled.hi)], "repl": _repl(ctx, haskell_library_unit_id(ctx.label), _named_native_libs(ctx, _native_libs(ctx)))} | (
+            sub_targets = {"interfaces": [DefaultInfo(default_output = compiled.hi)], "repl": _repl(ctx, haskell_library_unit_id(ctx.label), _interpreter_native_libs(ctx))} | (
                 {"diagnostics.txt": [DefaultInfo(default_output = _diagnostics(ctx, compiled))]} if compiled.modules != None else {}
             ),
         ),
@@ -1958,9 +1993,9 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 # GHC loads when a splice in a module compiled against that variant runs the
 # library's code. With a dynamic GHC, every variant's splice variant is the
 # shared variant. With a static GHC, it is the non-profiled variant of the
-# same style, so a non-profiled variant is its own. The library builds a
-# splice variant even if it doesn't otherwise offer it, and then nothing links
-# it.
+# same style, so a non-profiled variant is its own (interpreter_link_style
+# gives its style). The library builds a splice variant even if it doesn't
+# otherwise offer it, and then nothing links it.
 #
 # A variant's package names its splice variant's interfaces in import-dirs,
 # beside its own. With a dynamic GHC, the package's dynamic-library-dirs
@@ -1978,11 +2013,11 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 # files, in the static variant's own directory.
 #
 # A splice can also use a module of the same library. GHC then loads that
-# module's .dyn_o from the compile's own output directory, where it would be
-# if, as with Cabal, both ways were compiled in one place. A profiled compile
-# writes only profiled objects, so the .dyn_o of the unprofiled compile that
-# made the shared library are copied in before it runs (`dynamic_from` on
-# compile).
+# module's object for the interpreter (a .dyn_o with a dynamic GHC) from the
+# compile's own output directory, where it would be if, as with Cabal, both
+# ways were compiled in one place. A profiled compile writes only profiled
+# objects, so the objects of the non-profiled compile are copied in before
+# it runs (`non_profiled` on compile).
 #
 # Examples
 # --------
@@ -2055,7 +2090,11 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 # names its C code itself, with `-l` flags: for the shared libraries of its
 # C dependencies, and for a shared library that [repl] links from the C
 # code that would otherwise be linked statically (its internal_deps, say),
-# since GHCi can't load a static library.
+# since GHCi can't load a static library. A GHC that isn't dynamically
+# linked can't load shared libraries, so for one the unit names the
+# archives of its C dependencies instead (see Note [Native libraries in
+# package dbs]). The objects of its internal_deps aren't given to such a
+# GHC at all, so a session can't run their code.
 #
 # The source roots matter for HLS: it finds a home unit's modules by
 # searching them, not among the unit's targets. GHCi in a multi-unit
@@ -2091,6 +2130,23 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 # GHC only finds a library named in extra-libraries as libNAME.so, which a
 # library's soname needn't be (libver.so.1, say). So the db's directory has
 # a link of that form for each library (see _named_native_libs).
+#
+# A GHC that isn't dynamically linked can't load shared libraries. Its
+# interpreter links code itself, and only from objects and archives. So for
+# such a GHC, the db names the native libraries' static_pic archives
+# instead, each linked into that directory as libNAME.a (see
+# _named_native_archives). GHC finds them by the same names. Such a GHC
+# can't load a native library that has no archive, such as one whose
+# preferred_linkage is "shared".
+#
+# With a dynamic GHC, every variant's db names shared libraries, even a
+# static variant's. That leaves a gap with -fexternal-interpreter. The
+# external interpreter runs in the compile's way, so in a static compile it
+# loads a static variant's archive with its own linker. It can load the
+# shared libraries that the db names, but a C library that is only linked
+# statically has no shared library. So a splice in a static compile can't
+# call such a library. To close the gap, a static variant's db would have to
+# name the archives of the C libraries that have one.
 #
 # In the persistent worker, loaded native libraries are shared by the
 # compiles of every target. Two different native libraries with the same

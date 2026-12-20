@@ -8,7 +8,8 @@ load("@prelude//linking:link_info.bzl", "LinkStyle")
 def _impl(ctx):
     modifiers = ["root//compile:make"] if ctx.cli_args.make else []
     info = ctx.analysis(ctx.configured_targets(ctx.cli_args.target, modifiers = modifiers)).providers()[HaskellIndexInfo]
-    tset = info.info[LinkStyle("shared")]
+    # A GHC that can't build shared libraries builds only static ones.
+    tset = info.info[LinkStyle("shared")] if LinkStyle("shared") in info.info else info.info[LinkStyle("static")]
     ctx.output.print(ctx.output.ensure(tset.value).abs_path())
 
 index = bxl_main(

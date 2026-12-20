@@ -65,13 +65,16 @@ persistent path = do
   first <- newEmptyMVar
   let utf8 = B8.toStrict . Builder.toLazyByteString . Builder.stringUtf8
   let handle argv = case parseRequest (map B8.unpack argv) of
-        Left err -> pure (2, utf8 ("buck2-ghc-worker: " ++ err ++ "\n"))
+        Left err -> pure (2, utf8 ("buck2-ghc-worker: " ++ err ++ "\n"), pure ())
         Right req -> do
           _ <- tryPutMVar first req
           w <- readMVar worker
           case w of
-            Left err -> pure (2, utf8 (err ++ "\n"))
-            Right wk -> (\(code, err) -> (code, utf8 err)) <$> compileRequest wk req
+            Left err -> pure (2, utf8 (err ++ "\n"), pure ())
+            Right wk -> do
+              (code, err, broken) <- compileRequest wk req
+              -- See Note [A static GHC's linker after a failed load] in Worker.
+              pure (code, utf8 err, when broken end)
   void . forkIO $ serve path handle `catch` \(e :: SomeException) -> do
     hPutStrLn stderr ("buck2-ghc-worker: " ++ displayException e)
     exitImmediately (ExitFailure 1)
