@@ -24,6 +24,7 @@
 #         "boot_srcs": {module: str},         # the .hs-boot file of each module that has one (package-relative)
 #         "main_is": src,                     # not for libraries; module "Main", or C/C++ (see _foreign_main)
 #         "ghc_options": [str], "cpp_options": [str],
+#         "prof_ghc_options": [str],          # flags for cost centres (-fprof-late, say), for profiled builds only
 #         "language": str, "extensions": [str],
 #         "extra_libraries": [str],
 #         "ld_options": [str],                # ld-options as configured, so with pkgconfig-depends' other linker flags (-Wl,-rpath, say)
@@ -567,6 +568,14 @@ def _haskell_kwargs(c, spec, helpers):
         if c.get("test_args"):
             kwargs["test_args"] = list(c["test_args"])
     compiler_flags = _haskell_flags(c, pkg_dir, project_ghc_options)
+    if c.get("prof_ghc_options"):
+        # Cabal gives these flags only to profiled compiles. A prof build also
+        # compiles some libraries without profiling, for Template Haskell, and
+        # GHC ignores the flags in those compiles.
+        compiler_flags = compiler_flags + select({
+            "root//buck2/constraints:prof": list(c["prof_ghc_options"]),
+            "DEFAULT": [],
+        })
     hsc_flags = ["--cflag=" + f for f in c.get("hsc_options", []) + c.get("cc_options", []) + _include_flags(c, pkg_dir)]
     if hsc_flags:
         kwargs["hsc_flags"] = hsc_flags
