@@ -836,26 +836,6 @@ def _register_library(
 
     return HaskellLibBuildOutput(library = library, hlib = hlib)
 
-# `flags`, GHC's flags, split into those for GHC itself and the sections
-# for its runtime system (`+RTS ... -RTS`).
-def _split_rts(flags: list) -> (list, list):
-    ghc = []
-    rts = []
-    in_rts = False
-    for f in flags:
-        # compiler_flags may contain macros, which aren't strings, so each
-        # flag is compared by its text. str() puts that in quotes.
-        text = str(f).strip('"')
-        if text == "+RTS":
-            in_rts = True
-        if in_rts:
-            rts.append(f)
-        else:
-            ghc.append(f)
-        if text == "-RTS":
-            in_rts = False
-    return ghc, rts
-
 # The [repl] sub-target of a target, with `unit_id` as its unit id (see
 # Note [REPL units]). 
 
@@ -866,11 +846,6 @@ def _split_rts(flags: list) -> (list, list):
 def _repl(ctx: AnalysisContext, unit_id: str, native_libs: [_NamedNativeLibs, None]) -> list[Provider]:
     args = compile_args(ctx, _splice_variant_style(ctx, LinkStyle("static")), False, unit_id)
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
-
-    # GHC reads options for its runtime system (`+RTS ... -RTS`) only from its
-    # command line, not from a response file, so [repl] passes them there.
-    # A session of several units, from repl.bxl, has none.
-    ghc_flags, rts_flags = _split_rts(list(haskell_toolchain.compiler_flags) + list(ctx.attrs.compiler_flags))
 
     # The roots of the sources, which GHC searches for the unit's modules.
     # This is where HLS finds a home unit's modules. A source whose path
@@ -898,7 +873,7 @@ def _repl(ctx: AnalysisContext, unit_id: str, native_libs: [_NamedNativeLibs, No
     # unmanaged directory like this under buck2, it'll get cleaned up 
     # by `buck2 clean` etc. 
     output_dir = ["-outputdir", "buck-out/repl/" + unit_id]
-    unit_args = cmd_args(ghc_flags, args.args_for_file, roots.values(), native_flags, output_dir, args.srcs)
+    unit_args = cmd_args(args.ghc_flags, roots.values(), native_flags, output_dir, args.srcs)
     unit, _ = ctx.actions.write("repl/" + unit_id + ".rsp", unit_args, allow_args = True, with_inputs = True)
 
     # GHCi runs with the target's build tools on PATH, and the variables of
@@ -911,7 +886,7 @@ def _repl(ctx: AnalysisContext, unit_id: str, native_libs: [_NamedNativeLibs, No
     script = env.script + "".join(['export {}="$1"; shift; '.format(var) for var in data_dirs])
     run = in_env(
         struct(script = script + 'case "$1" in /*) cd "${1%%/buck-out/*}";; esac; shift; ', args = env.args + data_dirs.values() + [unit]),
-        cmd_args(haskell_toolchain.compiler, "--interactive", rts_flags, cmd_args(unit, format = "@{}"), hidden = unit_args),
+        cmd_args(haskell_toolchain.compiler, "--interactive", args.rts_flags, cmd_args(unit, format = "@{}"), hidden = unit_args),
     )
     return [DefaultInfo(default_output = unit, other_outputs = [unit_args]), RunInfo(args = run)]
 

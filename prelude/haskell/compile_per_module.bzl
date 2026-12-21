@@ -900,7 +900,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # would share the unit `main`. A persistent worker runs the splices of
     # many targets in one process, and its runtime would then confuse two
     # binaries' modules that have the same name.
-    cmd_flags, file_flags = ghc_flags(ctx, link_style, enable_profiling, this_pkg, dynamic_too, cpp_includes = False)
+    rts_flags, flags = ghc_flags(ctx, link_style, enable_profiling, this_pkg, dynamic_too, cpp_includes = False)
     cpp_includes = cpp_include_args(ctx)
     # The target's other sources, such as headers that a module #includes.
     # GHC doesn't record which of these a module used, so they can't go in
@@ -910,7 +910,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # With per_module, buck2 decides when a module compiles, so GHC must
     # never reuse an earlier result. -fforce-recomp stops it from doing that
     # (see Note [Early cut-off by dep files]).
-    ghc_args = cmd_args(cmd_flags, file_flags, "-fforce-recomp", hidden = other_srcs)
+    ghc_args = cmd_args(rts_flags, flags, "-fforce-recomp", hidden = other_srcs)
     base_cmd = cmd_args(haskell_toolchain.compiler, ghc_args)
     env = ghc_env(ctx, prefix + "build-tool-depends")
 

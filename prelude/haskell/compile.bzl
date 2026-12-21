@@ -70,8 +70,8 @@ CompileResultInfo = record(
 
 CompileArgsInfo = record(
     srcs = field(cmd_args),
-    args_for_cmd = field(cmd_args),
-    args_for_file = field(cmd_args),
+    rts_flags = field(list),
+    ghc_flags = field(cmd_args),
     # The compile's variant (see variant_name).
     variant = field(str),
 )
@@ -241,11 +241,33 @@ def get_exposed_package_args(ctx: AnalysisContext, link_style: LinkStyle, specif
 
     return exposed_package_args
 
+def _compiler_flags(ctx: AnalysisContext) -> list:
+    return (ctx.attrs._haskell_toolchain[HaskellToolchainInfo].compiler_flags or []) + ctx.attrs.compiler_flags
+
+# It's useful to split out the RTS flags as they can only be read on the command line, and not 
+# through a response file. 
+def _split_rts(flags: list) -> (list, list):
+    rts = []
+    ghc = []
+    in_rts = False
+    for f in flags:
+        # compiler_flags may contain macros, which aren't strings. Compare
+        # the text of each flag without the quotes that str() adds.
+        text = str(f).strip('"')
+        if text == "+RTS":
+            in_rts = True
+        if in_rts:
+            rts.append(f)
+        else:
+            ghc.append(f)
+        if text == "-RTS":
+            in_rts = False
+    return rts, ghc
+
 # Whether the target's compiles get `flag`, from the toolchain's or the
 # target's compiler_flags. A flag in a module's OPTIONS_GHC isn't seen.
 def has_compiler_flag(ctx: AnalysisContext, flag: str) -> bool:
-    toolchain_flags = ctx.attrs._haskell_toolchain[HaskellToolchainInfo].compiler_flags or []
-    return flag in toolchain_flags + ctx.attrs.compiler_flags
+    return flag in _compiler_flags(ctx)
 
 # Whether haddock documents the target from the interfaces of its compile,
 # rather than compiling its modules again. It does if the compiles keep the
@@ -263,21 +285,15 @@ def _ghc_at_least(haskell_toolchain: HaskellToolchainInfo, version: (int, int)) 
 def cpp_include_args(ctx: AnalysisContext) -> cmd_args:
     return cmd_args([cmd_args("-optP-include", cmd_args(f, format = "-optP{}")) for f in getattr(ctx.attrs, "cpp_includes", [])])
 
-# `cpp_includes` says whether the flags include cpp_include_args: a
-# per-module compile adds them only to the modules that use CPP.
-def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname = None, dynamic_too: bool = False, cpp_includes: bool = True) -> (cmd_args, cmd_args):
+# Returns the RTS and GHC flags to use.
+def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname = None, dynamic_too: bool = False, cpp_includes: bool = True) -> (list, cmd_args):
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
 
-    compile_cmd = cmd_args()
-    compile_cmd.add(haskell_toolchain.compiler_flags)
-
-    # Some rules pass in RTS (e.g. `+RTS ... -RTS`) options for GHC, which can't
-    # be parsed when inside an argsfile.
-    compile_cmd.add(ctx.attrs.compiler_flags)
+    rts_flags, flags = _split_rts(_compiler_flags(ctx))
+    compile_args = cmd_args(flags)
     if cpp_includes:
-        compile_cmd.add(cpp_include_args(ctx))
+        compile_args.add(cpp_include_args(ctx))
 
-    compile_args = cmd_args()
     compile_args.add("-no-link", "-i")
     compile_args.add("-package-env=-")
 
@@ -345,13 +361,13 @@ def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: boo
     if pkgname:
         compile_args.add(["-this-unit-id", pkgname])
 
-    return compile_cmd, compile_args
+    return rts_flags, compile_args
 
 def get_producing_indices(ctx: AnalysisContext) -> bool:
     return has_compiler_flag(ctx, "-fwrite-ide-info")
 
 def compile_args(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname = None, dynamic_too: bool = False, final: [set[str], None] = None) -> CompileArgsInfo:
-    compile_cmd, compile_args = ghc_flags(ctx, link_style, enable_profiling, pkgname, dynamic_too)
+    rts_flags, compile_args = ghc_flags(ctx, link_style, enable_profiling, pkgname, dynamic_too)
 
     # Add -package-db and -package/-expose-package flags for each Haskell
     # library dependency.
@@ -384,8 +400,8 @@ def compile_args(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: 
 
     return CompileArgsInfo(
         srcs = srcs,
-        args_for_cmd = compile_cmd,
-        args_for_file = compile_args,
+        rts_flags = rts_flags,
+        ghc_flags = compile_args,
         variant = variant_name(link_style, enable_profiling),
     )
 
@@ -544,7 +560,7 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
         )
         return result
 
-    compile_cmd.add(args.args_for_cmd)
+    compile_cmd.add(args.rts_flags)
     outputs = cmd_args(
         "-odir",
         result.objects.as_output(),
@@ -555,7 +571,7 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
         "-stubdir",
         result.stubs.as_output(),
     )
-    compile_cmd.add(ghc_file_args(ctx, "args-" + args.variant + ".haskell_compile_argsfile", cmd_args(args.args_for_file, outputs), args.srcs))
+    compile_cmd.add(ghc_file_args(ctx, "args-" + args.variant + ".haskell_compile_argsfile", cmd_args(args.ghc_flags, outputs), args.srcs))
 
     steps = _MAKE_STUBDIR
     step_args = [result.stubs.as_output()]

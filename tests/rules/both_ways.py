@@ -87,9 +87,12 @@ def check_own_boot_splices(st):
 
 
 def check_rts_flags(st):
-    """Options for GHC's runtime (+RTS ... -RTS) among a target's compiler
-    flags don't stop its modules compiling."""
+    """The module needs the implicit Prelude. The flags on either side of
+    the RTS options must stay in order. Haddock takes the RTS options
+    directly on its command line."""
     build(*[configured("//rtsflags:rtsflags", c) for c in COMPILES])
+    cmd = buck2("aquery", "attrfilter(category, haskell_haddock, all_actions(//rtsflags:rtsflags))", "--output-attribute", "cmd").stdout
+    expect("Haddock gets the RTS options directly", "+RTS, -A16m, -RTS" in cmd)
 
 
 def check_index(st):

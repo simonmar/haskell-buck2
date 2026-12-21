@@ -52,8 +52,7 @@ def haskell_haddock_lib(ctx: AnalysisContext, pkgname: str, link_style: LinkStyl
         final = splices.final,
     )
 
-    cmd = cmd_args(haskell_toolchain.haddock)
-    cmd.add(cmd_args(args.args_for_cmd, format = "--optghc={}"))
+    cmd = cmd_args(haskell_toolchain.haddock, args.rts_flags)
     cmd.add(
         "--use-index",
         "doc-index.html",
@@ -81,8 +80,7 @@ def haskell_haddock_lib(ctx: AnalysisContext, pkgname: str, link_style: LinkStyl
     if source_entity:
         cmd.add("--source-entity", source_entity)
 
-    if args.args_for_file:
-        cmd.add(ghc_file_args(ctx, "args-" + args.variant + ".haskell_haddock_argsfile", cmd_args(args.args_for_file, format = "--optghc={}"), args.srcs))
+    cmd.add(ghc_file_args(ctx, "args-" + args.variant + ".haskell_haddock_argsfile", cmd_args(args.ghc_flags, format = "--optghc={}"), args.srcs))
 
     if from_interfaces:
         cmd.add("--no-compilation", "--optghc=-hidir", cmd_args(compiled.hi, format = "--optghc={}"))
