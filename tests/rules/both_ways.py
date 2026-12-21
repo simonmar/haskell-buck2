@@ -186,6 +186,19 @@ def check_th_files(st):
         expect_set("compiles after an edit to unread.txt, compiled {}".format(c), compiled(what_ran()), expected[c])
 
 
+def check_preprocessor_inputs(st):
+    """F.Pre's preprocessor reads its template from a data directory and
+    its imports from extra_srcs. Changing only the imports must update the
+    module graph before F.Pre compiles again."""
+    targets = {c: configured("//th-files:tool", c) for c in COMPILES}
+    build(*targets.values())
+    replace("th-files/imports.txt", "-- imports", "import F.Plain ()")
+    for c, t in targets.items():
+        build(t)
+        if c == "per-module":
+            expect("dependency analysis ran after the imports changed", any(category == "haskell_deps" for _, category, _, _ in what_ran()))
+
+
 def make_compile_dbs(target):
     """The package dbs of `target`'s --make compile in dev mode, by short
     name. aquery doesn't take a target's modifiers, so --make's is passed

@@ -1,5 +1,2 @@
-{-# OPTIONS_GHC -F -pgmF bt-copy #-}
+{-# OPTIONS_GHC -F -pgmF bt-pre #-}
 module F.Pre (pre) where
-
-pre :: Int
-pre = 3

@@ -26,13 +26,24 @@ haskell_binary(
     compile_granularity = COMPILE_GRANULARITY,
 )
 
-# F.Pre runs the preprocessor bt-copy, which could read unread.txt (it
-# doesn't). F.Plain runs no program.
+sh_binary(
+    name = "bt-pre",
+    main = "bt-pre",
+)
+
+filegroup(
+    name = "templates",
+    srcs = ["body.txt"],
+)
+
+# Only F.Pre runs bt-pre. It reads imports.txt and its template, and
+# could also read unread.txt.
 haskell_library(
     name = "tool",
     srcs = {"F.Plain": "F/Plain.hs", "F.Pre": "F/Pre.hs"},
-    extra_srcs = ["unread.txt"],
+    extra_srcs = ["imports.txt", "unread.txt"],
     packages = ["base"],
-    build_tool_depends = ["//build-tools:bt-copy"],
+    build_tool_depends = [":bt-pre"],
+    data_dirs = {"bt_datadir": ":templates"},
     compile_granularity = COMPILE_GRANULARITY,
 )
