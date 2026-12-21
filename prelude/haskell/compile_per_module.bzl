@@ -13,7 +13,6 @@ load(
     "build_tools",
     "compile_data_dirs",
     "cpp_include_args",
-    "ghc_env",
     "ghc_flags",
     "has_modules",
     "in_env",
@@ -549,14 +548,12 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         # worker can't put a compile's tools on PATH (see Note [The
         # persistent worker]).
         module_tools = list(tools) if runs_th[n] else [p for p in program_nodes[n] if p in tools]
-        # A module without Template Haskell needs no data dirs. A Template
-        # Haskell module that may run build tools gets all the target's data
-        # dirs. Any other Template Haskell module gets only the data dirs that
-        # its splices could read. Those are the data dirs of its splices'
-        # libraries, and the data dirs of any of the target's own Paths_<pkg>
-        # modules that it imports. See Note [Data files of splices].
-        own_modules = [_module_of(d) for d in closure[n] if not _is_boot(d)]
-        module_data_dirs = compile_data_dirs(data_dirs, mod_packages.data_dirs, own_modules, len(module_tools) > 0) if runs_th[n] else {}
+        # A preprocessor can read its own data files even when the module
+        # has no splices. See Note [Data files of splices].
+        module_data_dirs = {}
+        if module_tools or runs_th[n]:
+            own_modules = [_module_of(d) for d in closure[n] if not _is_boot(d)]
+            module_data_dirs = compile_data_dirs(data_dirs, mod_packages.data_dirs, own_modules, bool(module_tools))
         unit_hidirs = mod_packages.local_import_dirs + [(name, d) for name, d in module_lib_dirs.items() if name in mod_packages.early_names]
 
         # The flags specific to this module: its source and output files.
@@ -776,7 +773,7 @@ def _modules_outside_worker(outside: dict, runs_th: dict) -> dict:
         if f["tools"]:
             why.append(("may run " if f["template_haskell"] else "runs ") + ", ".join(f["tools"]))
         if f["data_dirs"]:
-            why.append("its splices may read data files")
+            why.append("its build tools may read data files" if f["tools"] else "its splices may read data files")
         return "{} ({})".format(f["module"], "; ".join(why))
     return _advice(
         findings,
@@ -912,7 +909,10 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # (see Note [Early cut-off by dep files]).
     ghc_args = cmd_args(cmd_flags, file_flags, "-fforce-recomp", hidden = other_srcs)
     base_cmd = cmd_args(haskell_toolchain.compiler, ghc_args)
-    env = ghc_env(ctx, prefix + "build-tool-depends")
+    tools = build_tools(ctx)
+    data_dirs = data_dirs_env(ctx)
+    extra_srcs = getattr(ctx.attrs, "extra_srcs", [])
+    env = tools_env(ctx.actions, haskell_toolchain.compile_env, tools, prefix + "build-tool-depends")
 
     # The toolchain's shared worker (see Note [The persistent worker]), or
     # None if it has none.
@@ -986,10 +986,15 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             # their imports.
             cpp_includes,
             early_packages.args,
-            # The compiler command may carry files that the libdir is made
-            # of, so we add a dependency on it
-            hidden = haskell_toolchain.compiler,
+            hidden = [
+                # The compiler command may carry files that make up the libdir.
+                haskell_toolchain.compiler,
+                # GHC runs preprocessors to discover imports. Until it has
+                # done that we don't know which build tools the modules use.
+                extra_srcs if tools else [],
+            ],
         )),
+        env = data_dirs if tools else {},
         category = "haskell_deps",
         identifier = compile_id,
     )
@@ -1053,12 +1058,12 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             producing_indices = producing_indices,
             src_tree = src_tree,
             interface_view = interface_view,
-            extra_srcs = getattr(ctx.attrs, "extra_srcs", []),
+            extra_srcs = extra_srcs,
             base_cmd = base_cmd,
             cpp_includes = cpp_includes,
             worker_info = worker_info,
-            data_dirs = data_dirs_env(ctx),
-            tools = build_tools(ctx),
+            data_dirs = data_dirs,
+            tools = tools,
             compile_env = haskell_toolchain.compile_env,
             advice = advice,
         ),
@@ -1762,8 +1767,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #
 # Build tools are an exception. A build tool might read data files of its
 # own, and we can't tell which. So a module that might run one of the
-# target's build tools gets all the target's data dirs. A --make compile
-# of a target that has any build tools does too.
+# target's build tools gets all the target's data dirs. Dependency analysis
+# and --make both get them whenever the target has build tools.
 #
 # A module that needs data dirs gets them in its request, as
 # --data-dir=VAR=DIR, and they are inputs of its compile. The compile tool
