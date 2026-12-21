@@ -572,10 +572,14 @@ def _haskell_kwargs(c, spec, helpers):
         # Cabal gives these flags only to profiled compiles. A prof build also
         # compiles some libraries without profiling, for Template Haskell, and
         # GHC ignores the flags in those compiles.
-        compiler_flags = compiler_flags + select({
+        #
+        # The flags go before the package's own ghc-options, as in Cabal. So a
+        # package that adds -fprof-auto to its ghc-options gets those cost
+        # centres whatever the project's profiling detail is.
+        compiler_flags = select({
             "root//buck2/constraints:prof": list(c["prof_ghc_options"]),
             "DEFAULT": [],
-        })
+        }) + compiler_flags
     hsc_flags = ["--cflag=" + f for f in c.get("hsc_options", []) + c.get("cc_options", []) + _include_flags(c, pkg_dir)]
     if hsc_flags:
         kwargs["hsc_flags"] = hsc_flags

@@ -68,6 +68,13 @@
             "root//buck2/constraints:opt": ["-O"]
           }
         },
+        {
+          "__type": "selector",
+          "entries": {
+            "DEFAULT": [],
+            "root//buck2/constraints:prof": ["-fno-prof-late", "-fprof-auto-top"]
+          }
+        },
         ["-threaded", "-optP", "-DFOO", "-optP", "-DBAR", "-O0", "-O", "-O0", "-XHaskell2010", "-Wall"],
         {
           "__type": "selector",

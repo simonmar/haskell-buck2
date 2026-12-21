@@ -36,6 +36,7 @@ local_build_spec = {
             "language": "Haskell2010",
             # Both the compile and the link must preserve repeated options.
             "ghc_options": ["-threaded", "-optP", "-DFOO", "-optP", "-DBAR", "-O0", "-O", "-O0"],
+            "prof_ghc_options": ["-fno-prof-late", "-fprof-auto-top"],
             "deps": [{"package": "base"}, {"package": "cabal-example"}],
         },
         {
