@@ -77,6 +77,12 @@ HaskellToolchainInfo = provider(
     fields = {
         "compiler": provider_field(typing.Any, default = None),
         "compiler_flags": provider_field(typing.Any, default = None),
+        # Flags for profiled compiles only, such as -fprof-late, which says
+        # where GHC adds cost centres. A profiled compile gets them after
+        # compiler_flags and before the target's own flags, so a target can
+        # override them. Unprofiled compiles don't get them, so changing
+        # them doesn't change the command line of an unprofiled compile.
+        "prof_compiler_flags": provider_field(list[str], default = []),
         "compile_env": provider_field(typing.Any, default = {}),
         # Environment for the link actions, unlike `compile_env` literally
         # (not shell-evaluated).

@@ -11,6 +11,31 @@ load(":haskell.bzl", "haskell_toolchain")
 # is one, when they say nothing about it (see `cabal buck2 --cache`).
 _DEFAULT_ALLOW_CACHE_UPLOAD = read_root_config("buck2", "default_allow_cache_upload", "false").lower() == "true"
 
+# The flags that add cost centres to profiled code, for each level of
+# profiling detail. We use the same naming convention as Cabal's
+# `--profiling-detail` option.
+#
+# Each level turns off the other kind of cost centre as well as turning on
+# its own. GHC has two independent settings here, -fprof-auto* and
+# -fprof-late. So a level given later on the command line, by a target's
+# flags for example, replaces this one rather than adding to it.
+_PROFILING_DETAIL = {
+    "all-functions": ["-fno-prof-late", "-fprof-auto"],
+    "exported-functions": ["-fno-prof-late", "-fprof-auto-exported"],
+    "late-toplevel": ["-fno-prof-auto", "-fprof-late"],
+    "none": ["-fno-prof-auto", "-fno-prof-late"],
+    "toplevel-functions": ["-fno-prof-late", "-fprof-auto-top"],
+}
+
+def _prof_compiler_flags() -> list[str]:
+    level = read_root_config("haskell", "profiling_detail", "late-toplevel")
+    if level not in _PROFILING_DETAIL:
+        fail("[haskell] profiling_detail: unknown level {}, expected one of {}".format(
+            repr(level),
+            ", ".join(_PROFILING_DETAIL),
+        ))
+    return _PROFILING_DETAIL[level]
+
 # The Haskell toolchain for a project set up by `cabal buck2`. A project can
 # define its own toolchains cell and call this, overriding any attribute of
 # haskell_toolchain(), e.g. to use a compiler that it builds itself.
@@ -36,6 +61,7 @@ def default_haskell_toolchain(name, **kwargs):
     # here would read the toolchains cell's own (nonexistent) one.
     kwargs.setdefault("compiler_flags", read_root_config("haskell", "compiler_flags", "").split())
     kwargs.setdefault("linker_flags", read_root_config("haskell", "linker_flags", "").split())
+    kwargs.setdefault("prof_compiler_flags", _prof_compiler_flags())
     # How targets that don't set compile_granularity are compiled, from the
     # project's buckconfig: "target" (the default) or "module".
     kwargs.setdefault("compile_granularity", read_root_config("haskell", "compile_granularity", "") or "target")

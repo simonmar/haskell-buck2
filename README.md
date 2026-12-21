@@ -263,6 +263,44 @@ don't belong in version control):
 Both are space-separated lists of flags for every GHC invocation;
 `compiler_flags` go to each compile and `linker_flags` to each link.
 
+# Profiling detail
+
+The config option `[haskell] profiling_detail` controls where
+cost-centres are added when compiling for profiling (with `-m prof`,
+say).
+
+We use the same naming convention as Cabal's `--profiling-detail`
+option:
+
+| Level                | GHC flags                              |
+|----------------------|----------------------------------------|
+| `late-toplevel`      | `-fno-prof-auto -fprof-late` (default) |
+| `toplevel-functions` | `-fno-prof-late -fprof-auto-top`       |
+| `exported-functions` | `-fno-prof-late -fprof-auto-exported`  |
+| `all-functions`      | `-fno-prof-late -fprof-auto`           |
+| `none`               | `-fno-prof-auto -fno-prof-late`        |
+
+For example to use `-fprof-auto`, in `.buckconfig.local`:
+
+```
+[haskell]
+  profiling_detail = all-functions
+```
+
+Flags are passed to GHC in this order:
+* the global `[haskell] compiler_flags`
+* the `[haskell] profiling_detail` flags (profiling compiles only)
+* the target's `compiler_flags`
+
+So, the `[haskell] profiling_detail` flags override the global
+`[haskell] compiler_flags` but can be overridden by a target's
+`compiler_flags`.
+
+Note: when using `compile_granularity = "target"` GHC may not
+recompile when the `profiling_detail` setting is changed, due to [GHC
+issue #28298](https://gitlab.haskell.org/ghc/ghc/-/issues/28298). Use `buck2
+clean` to force a recompile if you're affected by this.
+
 # Testing this repo
 
 This is the Buck2 support code for

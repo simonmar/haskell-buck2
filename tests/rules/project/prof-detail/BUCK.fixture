@@ -1,0 +1,26 @@
+load("//buck2:haskell.bzl", "haskell_binary", "haskell_library")
+load("//compile:defs.bzl", "COMPILE_GRANULARITY")
+
+# A library with a top-level function, and binaries that call it. The
+# profiled binary's profile has a cost centre for the function when the
+# toolchain's profiling detail adds cost centres to top-level functions.
+haskell_library(
+    name = "lib",
+    srcs = {"PD.Lib": "PD/Lib.hs"},
+    packages = ["base"],
+    compile_granularity = COMPILE_GRANULARITY,
+)
+
+[
+    haskell_binary(
+        name = name,
+        srcs = {"Main": "Main.hs"},
+        packages = ["base"],
+        deps = [":lib"],
+        enable_profiling = profiled,
+        # So that the check can ask for a profile with +RTS -p.
+        linker_flags = ["-rtsopts"],
+        compile_granularity = COMPILE_GRANULARITY,
+    )
+    for name, profiled in [("prof", True), ("plain", False)]
+]

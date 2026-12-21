@@ -21,6 +21,7 @@ def _haskell_toolchain_impl(ctx):
             haddock = _tool(ctx.attrs.haddock),
             hsc2hs = _tool(ctx.attrs.hsc2hs),
             compiler_flags = ctx.attrs.compiler_flags,
+            prof_compiler_flags = ctx.attrs.prof_compiler_flags,
             linker_flags = ctx.attrs.linker_flags,
             compile_env = ctx.attrs.compile_env,
             link_env = ctx.attrs.link_env,
@@ -64,6 +65,8 @@ haskell_toolchain = rule(
         "haddock": _tool_attr("haddock"),
         "hsc2hs": _tool_attr("hsc2hs"),
         "compiler_flags": attrs.list(attrs.string(), default = []),
+        # See HaskellToolchainInfo.
+        "prof_compiler_flags": attrs.list(attrs.string(), default = []),
         "linker_flags": attrs.list(attrs.string(), default = []),
         "compile_env": attrs.dict(attrs.string(), attrs.string(), default = {}),
         "link_env": attrs.dict(attrs.string(), attrs.string(), default = {}),

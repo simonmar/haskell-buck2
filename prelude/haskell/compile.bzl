@@ -270,6 +270,8 @@ def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: boo
 
     compile_cmd = cmd_args()
     compile_cmd.add(haskell_toolchain.compiler_flags)
+    if enable_profiling:
+        compile_cmd.add(haskell_toolchain.prof_compiler_flags)
 
     # Some rules pass in RTS (e.g. `+RTS ... -RTS`) options for GHC, which can't
     # be parsed when inside an argsfile.

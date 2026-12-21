@@ -70,6 +70,66 @@ def check_profiled_shared_only(st):
             expect_output(configured("//prof-shared:" + binary, c), "compiled {}".format(c), "7")
 
 
+def check_profiling_detail(st):
+    """The toolchain's profiling detail, `[haskell] profiling_detail`, says
+    where profiled code gets cost centres. By default (late-toplevel), the
+    profile of a profiled binary has a cost centre for a top-level function
+    of a library, and with "none" it has none, even when [haskell]
+    compiler_flags ask for cost centres. An unknown level fails.
+    Unprofiled compiles don't get the flags, so changing the level doesn't
+    compile anything for an unprofiled binary."""
+    def profiled():
+        for c in COMPILES:
+            prof = configured("//prof-detail:prof", c)
+            # The last case gives both kinds of cost centre in [haskell]
+            # compiler_flags, which come before the level. The level "none"
+            # has to turn both of them off.
+            cases = [
+                (None, [], True),
+                ("none", [], False),
+                ("none", ["-c", "haskell.compiler_flags=-fprof-auto -fprof-late"], False),
+            ]
+            for level, flags, expected in cases:
+                # The edit makes the library compile again. A compile with
+                # --make keeps its previous outputs, and GHC before the fix
+                # for its issue #28298 doesn't compile a module again when
+                # only -fprof-late changes.
+                append("prof-detail/PD/Lib.hs", "\n-- an edit\n")
+                option = (["-c", "haskell.profiling_detail=" + level] if level else []) + flags
+                centres = sorted(cc for cc in _cost_centres(prof, option) if cc.startswith("PD."))
+                expect("{} compiled {} with profiling detail {}{} has {} cost centre for PD.Lib.work (its cost centres in PD are {})".format(
+                           prof, c, level or "by default", " and " + flags[1] if flags else "", "a" if expected else "no", ", ".join(centres) or "none"),
+                       ("PD.Lib.work" in centres) == expected)
+
+    restoring("prof-detail/PD/Lib.hs", profiled)
+
+    for c in COMPILES:
+        plain = configured("//prof-detail:plain", c)
+        build(plain)
+        buck2("build", "-c", "haskell.profiling_detail=none", plain)
+        compiled = sorted({t for t, category, _, _ in what_ran() if category == "haskell_compile"})
+        expect("{} compiled {} compiles nothing again when only the profiling detail changes (it compiled {})".format(plain, c, ", ".join(compiled)),
+               not compiled)
+
+    p = buck2("build", "-c", "haskell.profiling_detail=bogus", "//prof-detail:prof", ok=False)
+    expect("an unknown profiling detail fails, naming the setting (got:\n{})".format(tail(p.stderr, 10)),
+           p.returncode != 0 and 'profiling_detail: unknown level "bogus"' in p.stderr)
+
+
+def _cost_centres(target, option):
+    """The cost centres in the profile of a run of the profiled binary, built
+    with the given buck2 options, as "Module.name" strings."""
+    binary = list(json.loads(buck2("build", *option, target, "--show-full-json-output").stdout).values())[0]
+    with tempfile.TemporaryDirectory() as d:
+        prefix = os.path.join(d, "run")
+        subprocess.run([binary, "+RTS", "-p", "-po" + prefix, "-RTS"], capture_output=True, text=True, check=True)
+        with open(prefix + ".prof") as f:
+            profile = f.read()
+    # Each line of the profile's cost-centre tables starts with a cost
+    # centre's name and its module.
+    return {"{}.{}".format(fields[1], fields[0]) for fields in (line.split() for line in profile.splitlines()) if len(fields) >= 2}
+
+
 def _link_package_flags(target):
     """The package flags in the arguments file of the target's link (which
     the build has made): -no-auto-link-packages, and each -package-db and
