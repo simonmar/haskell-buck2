@@ -187,7 +187,9 @@ HaskellIndexInfo = provider(
     },
 )
 
-# This conversion is non-standard, see TODO about link style below
+# The output style of the library variant that `link_style` names. This
+# conversion goes away when the variants are keyed by LibOutputStyle (see the
+# TODO about LinkStyle in haskell_library_impl).
 def _to_lib_output_style(link_style: LinkStyle) -> LibOutputStyle:
     return default_output_style_for_link_strategy(to_link_strategy(link_style))
 
@@ -1246,11 +1248,25 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
     )
     shared_libs = create_shared_libraries(ctx, solibs)
 
-    # TODO(cjhopman): this haskell implementation does not consistently handle LibOutputStyle
-    # and LinkStrategy as expected and it's hard to tell what the intent of the existing code is
-    # and so we currently just preserve its existing use of the legacy LinkStyle type and just
-    # naively convert it at the boundaries of other code. This needs to be cleaned up by someone
-    # who understands the intent of the code here.
+    # TODO: The Haskell rules use the legacy LinkStyle type for two different
+    # things, where the rest of the prelude uses two types:
+    #
+    #  * For a library, a LinkStyle names a variant, which is the kind of
+    #    library that the variant produces. That should be a LibOutputStyle:
+    #    "static" is an "archive", "static_pic" is a "pic_archive" and
+    #    "shared" is a "shared_lib". The dicts of a library's variants, and
+    #    the providers that are keyed by variant, would then be keyed by
+    #    LibOutputStyle.
+    #
+    #  * For a binary, its link_style is how it is linked. That should be a
+    #    LinkStrategy.
+    #
+    # Until then, the rules convert between LinkStyle and the newer types
+    # where they meet the rest of the prelude, as here. actual_link_style is
+    # the variant of this library that a link with the C++ toolchain's
+    # default link strategy uses. The library's default output, its haddock,
+    # its advice validations and its interfaces and diagnostics.txt
+    # sub-targets all come from that variant.
     actual_link_style = legacy_output_style_to_link_style(output_style)
 
     # The link info for this library as a dependency of a non-Haskell target
@@ -1394,7 +1410,9 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
 
     return providers
 
-# TODO(cjhopman): should this be LibOutputType or LinkStrategy?
+# TODO: `link_style` names a variant of the target, so it should be a
+# LibOutputStyle, and so should the keys of HaskellIndexInfo's dict (see the
+# TODO about LinkStyle in haskell_library_impl).
 def derive_indexing_tset(actions: AnalysisActions, link_style: LinkStyle, value: Artifact | None, children: list[Dependency]) -> HaskellIndexingTSet:
     index_children = []
     for dep in children:
