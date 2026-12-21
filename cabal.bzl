@@ -249,7 +249,7 @@ def _include_dirs(c, pkg_dir):
             visibility = ["PUBLIC"],
         )
         flags.append("-I$(location :{})".format(name))
-    return _nub(flags + ["-I" + d for d in c.get("generated_include_dirs", [])])
+    return flags + ["-I" + d for d in c.get("generated_include_dirs", [])]
 
 def _install_include_dir(c):
     # Makes the library's include directory as Cabal installs it, with only
@@ -312,12 +312,12 @@ def _lib_dir_flags(c, pkg_dir):
     # of its pkgconfig-depends at configure time. Package-relative, like
     # include_dirs, so made relative to the root of the project the same way.
     dirs = [d if pkg_dir == "." or d.startswith("/") else pkg_dir + "/" + d for d in c.get("extra_lib_dirs", [])]
-    return _nub(["-L" + d for d in dirs])
+    return ["-L" + d for d in dirs]
 
 def _ld_flags(c):
     # ld-options are for the linker itself: they reach it from GHC's command
     # line with -optl.
-    return _nub(["-optl" + f for f in c.get("ld_options", [])])
+    return ["-optl" + f for f in c.get("ld_options", [])]
 
 def _haskell_flags(c, pkg_dir, project_ghc_options):
     # default-language isn't just documentation: GHC2021/GHC2024 each imply a
@@ -329,7 +329,7 @@ def _haskell_flags(c, pkg_dir, project_ghc_options):
         own.append("-X" + c["language"])
     own += ["-X" + e for e in c.get("extensions", [])]
     own += _include_flags(c, pkg_dir)
-    return _nub(own) + project_ghc_options
+    return own + project_ghc_options
 
 def _linker_flags(c, pkg_dir, project_ghc_options):
     # haskell_binary and haskell_test pass compiler_flags to each module's
@@ -338,7 +338,7 @@ def _linker_flags(c, pkg_dir, project_ghc_options):
     # link-relevant there (-threaded, -rtsopts) has to reach linker_flags
     # too; compile-only flags like -Wall are ignored by ghc when linking.
     own = _lib_dir_flags(c, pkg_dir) + ["-l" + l for l in c.get("extra_libraries", [])] + _ld_flags(c) + list(c.get("ghc_options", []))
-    return _nub(own) + project_ghc_options
+    return own + project_ghc_options
 
 def _dep_label(d):
     # A dependency's target: a library of this project, or an external
@@ -396,11 +396,11 @@ def _cxx_kwargs(c, pkgconfig_seen, srcs):
 
     # cc-options are for C and assembler (which GHC also gets the C compiler
     # to preprocess), cxx-options for C++.
-    cc_options = _nub(c.get("cc_options", []))
+    cc_options = c.get("cc_options", [])
     lang_flags = {
-        "assembler_with_cpp": cc_options + _nub(c.get("asm_options", [])),
+        "assembler_with_cpp": cc_options + c.get("asm_options", []),
         "c": cc_options,
-        "cxx": _nub(c.get("cxx_options", [])),
+        "cxx": c.get("cxx_options", []),
     }
     kwargs["lang_compiler_flags"] = {lang: flags for lang, flags in lang_flags.items() if flags}
 
@@ -498,7 +498,7 @@ def _cxx_binary(c, pkg_dir, pkgconfig_seen, overrides):
         kwargs["preprocessor_flags"] = include_flags
     linker_flags = _lib_dir_flags(c, pkg_dir) + ["-l" + l for l in c.get("extra_libraries", [])] + c.get("ld_options", [])
     if linker_flags:
-        kwargs["linker_flags"] = _nub(linker_flags)
+        kwargs["linker_flags"] = linker_flags
     cxx_binary(**_merge(kwargs, overrides))
 
 def _cmm_library(c, spec):
@@ -596,7 +596,7 @@ def _haskell_kwargs(c, spec, helpers):
         lib_dirs = _lib_dir_flags(c, pkg_dir)
         # Raw flags: the link of whatever depends on the library hands these
         # to the linker itself (as -optl) already.
-        exported = _nub(lib_dirs + ["-l" + l for l in c.get("extra_libraries", [])] + c.get("ld_options", []))
+        exported = lib_dirs + ["-l" + l for l in c.get("extra_libraries", [])] + c.get("ld_options", [])
         if exported:
             kwargs["exported_linker_flags"] = exported
         # The library's own shared object must link against them too, not
@@ -606,7 +606,7 @@ def _haskell_kwargs(c, spec, helpers):
         # with -optl here, unlike the raw flags that dependents are given.)
         own_link = lib_dirs + ["-l" + l for l in c.get("extra_libraries", [])] + _ld_flags(c)
         if own_link:
-            kwargs["linker_flags"] = _nub(own_link)
+            kwargs["linker_flags"] = own_link
     else:
         deps = deps + helpers
         linker_flags = _linker_flags(c, pkg_dir, project_ghc_options)
