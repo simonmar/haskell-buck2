@@ -1495,15 +1495,17 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     )
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
 
+    compile_fn = compile_per_module if compiles_per_module(ctx) else compile
+
     # A profiled compile of a binary takes the dynamic objects that its
     # splices load from its splice variant's compile, as a library's does
     # (see `dynamic_from` on `compile`). A binary has no such compile
     # otherwise, so we make one.
     dynamic_from = None
-    if enable_profiling and compiles_per_module(ctx):
-        dynamic_from = compile_per_module(ctx, _splice_variant_style(ctx, link_style), enable_profiling = False)
+    if enable_profiling:
+        dynamic_from = compile_fn(ctx, _splice_variant_style(ctx, link_style), enable_profiling = False)
 
-    compiled = (compile_per_module if compiles_per_module(ctx) else compile)(
+    compiled = compile_fn(
         ctx,
         link_style,
         enable_profiling = enable_profiling,
