@@ -68,7 +68,7 @@
             "root//buck2/constraints:opt": ["-O"]
           }
         },
-        ["-threaded", "-XHaskell2010", "-Wall"],
+        ["-threaded", "-optP", "-DFOO", "-optP", "-DBAR", "-O0", "-O", "-O0", "-XHaskell2010", "-Wall"],
         {
           "__type": "selector",
           "entries": {
@@ -119,7 +119,7 @@
             "root//buck2/constraints:asan": ["-optc-fsanitize=address", "-optl-fsanitize=address"]
           }
         },
-        ["-threaded", "-Wall"]
+        ["-threaded", "-optP", "-DFOO", "-optP", "-DBAR", "-O0", "-O", "-O0", "-Wall"]
       ]
     },
     "name": "cabal-example-exe",

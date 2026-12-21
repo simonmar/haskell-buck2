@@ -34,7 +34,8 @@ local_build_spec = {
             "exe_name": "cabal-example",
             "main_is": "app/Main.hs",
             "language": "Haskell2010",
-            "ghc_options": ["-threaded"],
+            # Both the compile and the link must preserve repeated options.
+            "ghc_options": ["-threaded", "-optP", "-DFOO", "-optP", "-DBAR", "-O0", "-O", "-O0"],
             "deps": [{"package": "base"}, {"package": "cabal-example"}],
         },
         {
