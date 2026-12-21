@@ -62,9 +62,10 @@ def check_local_splices(st):
 def check_own_module_libraries(st):
     """//th-internal-splice:own-lib's splice runs P.LibGen, a module of the
     same target that uses //lib:lib, so splice_depends lists //lib:lib. It
-    builds either way, and prints A.Mid's mid."""
+    prints A.Mid's mid in both dev and prof modes."""
     for c in COMPILES:
-        expect_output(configured("//th-internal-splice:own-lib", c), "compiled {}".format(c), "2")
+        for mode in [None, "prof"]:
+            expect_output(configured("//th-internal-splice:own-lib", c, mode), "compiled {}, in {} mode".format(c, mode or "dev"), "2")
 
 
 def check_own_boot_splices(st):
