@@ -1,3 +1,4 @@
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 -- | A GHC session for one set of session flags, in which requests compile
 -- their modules concurrently. Each compile uses compileOne, the function
@@ -13,25 +14,27 @@ import Control.Applicative ((<|>))
 import Data.Char (isDigit)
 import Data.List (isPrefixOf, isSuffixOf, stripPrefix)
 import qualified Data.Map as M
-import Data.Maybe (isJust, maybeToList)
+import Data.Maybe (fromMaybe, isJust, maybeToList)
 import qualified Data.Set as Set
 import Data.Unique (hashUnique, newUnique)
-import System.Directory (createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getTemporaryDirectory, listDirectory, removePathForcibly)
+import System.Directory (createDirectory, createDirectoryIfMissing, createFileLink, doesDirectoryExist, doesFileExist, getTemporaryDirectory, listDirectory, makeAbsolute, removePathForcibly)
 import System.Posix.Process (getProcessID)
 import System.Environment (lookupEnv)
-import System.FilePath (dropTrailingPathSeparator, joinPath, splitDirectories, takeDirectory, (<.>), (</>))
+import System.FilePath (addTrailingPathSeparator, dropTrailingPathSeparator, joinPath, splitDirectories, takeDirectory, takeExtension, (<.>), (</>))
 import System.IO (hPutStrLn, stderr)
 
 import GHC
 import GHC.Data.StringBuffer (hGetStringBuffer)
-import GHC.Driver.Env (hscSetFlags, hsc_FC, hsc_NC, hsc_dflags, hsc_home_unit, hsc_interp, hsc_logger, hsc_mod_graph, hsc_tmpfs, hsc_type_env_vars, hsc_unit_env)
+import GHC.Driver.Env (hscSetFlags, hsc_FC, hsc_NC, hsc_dflags, hsc_home_unit, hsc_hooks, hsc_interp, hsc_logger, hsc_mod_graph, hsc_tmpfs, hsc_type_env_vars, hsc_unit_env)
 import GHC.Driver.Env.KnotVars (knotVarsFromModuleEnv)
 import GHC.Types.TypeEnv (emptyTypeEnv)
 import GHC.Unit.Module.Env (mkModuleEnv)
 import GHC.Driver.Monad (Ghc (..), Session (..))
-import GHC.Driver.Pipeline (compileOne)
+import GHC.Driver.Hooks (Hooks (runPhaseHook))
+import GHC.Driver.Pipeline (TPhase (T_Cc), compileOne, runPhase)
+import GHC.Driver.Pipeline.Phases (PhaseHook (..))
 import qualified GHC.Data.EnumSet as EnumSet
-import GHC.Driver.Session (PackageDBFlag (..), PkgDbRef (..), fFlags, flagSpecName, globalPackageDatabasePath, hasNoDebugOutput, hasPprDebug, setUnsafeGlobalDynFlags, ways)
+import GHC.Driver.Session (IncludeSpecs (includePathsQuote), PackageDBFlag (..), PkgDbRef (..), fFlags, flagSpecName, globalPackageDatabasePath, hasNoDebugOutput, hasPprDebug, setUnsafeGlobalDynFlags, ways)
 import GHC.Platform.Ways (Way (..))
 import GHC.Runtime.Interpreter (stopInterp)
 import GHC.Types.Error (MessageClass (..), getCaretDiagnostic, mkLocMessageWarningGroups)
@@ -51,7 +54,7 @@ import GHC.Unit.Types (GenWithIsBoot (..), UnitId)
 import GHC.Utils.Logger (LogFlags (..))
 import GHC.Utils.Outputable (empty, renderWithContext, ($+$))
 import GHC.Utils.Panic (throwGhcExceptionIO)
-import GHC.Utils.TmpFs (TmpFs, cleanCurrentModuleTempFiles, cleanTempFiles, forkTmpFsFrom, initTmpFs, mergeTmpFsInto)
+import GHC.Utils.TmpFs (TmpFs, cleanCurrentModuleTempFiles, cleanTempFiles, forkTmpFsFrom, initTmpFs, mergeTmpFsInto, withTempDirectory)
 
 import Compat
 import DepFile (writeDepFiles)
@@ -162,7 +165,8 @@ newSession libdir files names shared mode r = do
     let modules = Set.fromList [(ms_mod_name ms, isBootSummary ms) | ms <- mgModSummaries (hsc_mod_graph hsc0)]
     hsc <- if oneShot then oneShotEnv shared r hsc0 else pure hsc0
     external <- if oneShot then pure (shExternal shared) else newMVar M.empty
-    GhcSession hsc{hsc_FC = withFileHashes files fc} <$> newMVar (Homes M.empty M.empty) <*> pure tmp <*> pure (if analysed then Just modules else Nothing) <*> pure (reqOutDir r) <*> pure oneShot <*> pure external <*> interpreterLock (hsc_dflags hsc)
+    let env = hsc{hsc_FC = withFileHashes files fc, hsc_hooks = stableForeignSources tmp (hsc_hooks hsc)}
+    GhcSession env <$> newMVar (Homes M.empty M.empty) <*> pure tmp <*> pure (if analysed then Just modules else Nothing) <*> pure (reqOutDir r) <*> pure oneShot <*> pure external <*> interpreterLock (hsc_dflags hsc)
   where
     sources dir = do
       entries <- listDirectory dir
@@ -334,6 +338,36 @@ newTmpDir = do
   let dir = base </> ("buck2-ghc-worker-" ++ show pid ++ "-" ++ show n)
   createDirectory dir
   pure dir
+
+{- | Give generated C and C++ sources stable basenames when compiling them.
+
+GHC numbers the files it generates in compilation order (GHC #28355).
+GCC records the basename in the object file and uses it to name C++
+static initialisers. So we need this to be stable otherwise
+we get object file non-determinism.
+
+Each compile gets a symlink in its own directory so concurrent compiles
+can't collide. GHC still needs unique names for the libraries it loads
+(see Note [A temporary directory per session]).
+-}
+stableForeignSources :: FilePath -> Hooks -> Hooks
+stableForeignSources root hooks = hooks{runPhaseHook = Just (PhaseHook compilePhase)}
+  where
+    PhaseHook run = fromMaybe (PhaseHook runPhase) (runPhaseHook hooks)
+    compilePhase :: TPhase a -> IO a
+    compilePhase (T_Cc lang pipe env loc input)
+      | addTrailingPathSeparator root `isPrefixOf` input
+      , takeExtension input `elem` [".c", ".cpp"] =
+          withTempDirectory root "source" $ \dir -> do
+            let alias = dir </> "ghc-generated" ++ takeExtension input
+            original <- makeAbsolute input
+            createFileLink original alias
+            -- Quoted includes normally search beside the source first.
+            let flags = hsc_dflags env
+                paths = includePaths flags
+                paths' = paths{includePathsQuote = takeDirectory original : includePathsQuote paths}
+            run (T_Cc lang pipe (hscSetFlags flags{includePaths = paths'} env) loc alias)
+    compilePhase phase = run phase
 
 -- | Compile the request's module, passing each diagnostic to the given
 -- action, and then write the module's .abi file and dep file. It returns the

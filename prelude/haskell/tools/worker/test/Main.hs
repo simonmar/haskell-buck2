@@ -77,6 +77,7 @@ main = do
              , testCase "never finishes a target whose analysis failed" $ getW >>= \w -> unanalysed w ghc
              , testCase "reads the interfaces a module imports as ghc -c does with its OPTIONS_GHC" $ getW >>= \w -> pragmaFlags w ghc
              , testCase "refuses to compile a module twice" $ getW >>= compilesOnce
+             , testCase "compilation order does not affect objects with generated C and C++" $ getW >>= foreignSources
              , testCase "makes the same object as the compile tool's ghc -c" $ getW >>= \w -> sameAsTool w ghc libdir
              ]
     | mode <- ["make", "auto"]
@@ -371,6 +372,31 @@ listsIn dir r files = do
   deps <- depsIn dir r
   forM_ files $ \f -> assertBool (node r ++ ".dep lists " ++ f ++ ": " ++ show deps) (any (f `isInfixOf`) deps)
   assertBool (node r ++ ".dep lists only the package's own files: " ++ show deps) (all ("out/T/" `isInfixOf`) deps)
+
+foreignSources :: TestWorker -> IO ()
+foreignSources w = do
+  let dir = twDir w
+      compile r = compiledIn (sendOwn w) dir r{extraFlags = ["-dynamic", "-package", "template-haskell", "-package", "filepath"]}
+      object = compile (req "T.Foreign" "T/Foreign") >> B.readFile (dir </> "out/T/Foreign.o")
+  writeFile (dir </> "src/T/Foreign.hs") $ unlines
+    [ "{-# LANGUAGE TemplateHaskell #-}"
+    , "module T.Foreign where"
+    , "import Language.Haskell.TH.Syntax"
+    , "import System.FilePath (takeFileName)"
+    , "$(do"
+    , "  header <- addTempFile \"h\""
+    , "  runIO (writeFile header \"extern \\\"C\\\" int f(void);\\n\")"
+    , "  addForeignSource LangC \"int f(void) { return 1; }\""
+    , "  addForeignSource LangCxx (\"#include \" ++ show (takeFileName header) ++ \"\\nstatic int value = f();\")"
+    , "  pure [])"
+    ]
+  twRestart w
+  first <- object
+  twRestart w
+  compile (req "T.E" "T/E")
+  second <- object
+  unless (null determinism) $
+    assertBool "generated source names leave the object unchanged" (first == second)
 
 scenarios :: Send -> IO () -> FilePath -> String -> IO ()
 scenarios send restart dir ghc = do
