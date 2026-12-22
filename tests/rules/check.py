@@ -55,6 +55,7 @@ from harness import CheckFailed, Skipped, State
 from repl import check_repl_c, check_repl_closure, check_repl_environment, check_repl_hie_bios, check_repl_home_units, check_repl_run, check_repl_splices, check_repl_targets, check_repl_unit
 from other_rules import (
     check_data_files,
+    check_ghc_environment,
     check_haddock_build_tools,
     check_own_rts,
     check_profiled_shared_only,
@@ -194,6 +195,7 @@ CHECKS = [
     check_toolchain_th,
     check_toolchain_index,
     check_toolchain_paths,
+    check_ghc_environment,
     check_cabal_targets,
     check_cabal_test,
     check_cabal_include_dirs,
