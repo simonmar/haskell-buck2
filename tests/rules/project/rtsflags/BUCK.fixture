@@ -6,6 +6,6 @@ haskell_library(
     name = "rtsflags",
     srcs = {"R.A": "R/A.hs"},
     packages = ["base"],
-    compiler_flags = ["+RTS", "-A16m", "-RTS"],
+    compiler_flags = ["-XNoImplicitPrelude", "+RTS", "-A16m", "-RTS", "-XImplicitPrelude"],
     compile_granularity = COMPILE_GRANULARITY,
 )
