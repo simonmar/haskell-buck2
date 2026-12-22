@@ -1027,7 +1027,7 @@ def _dynamic_view(compiled: CompileResultInfo) -> CompileResultInfo:
         objects = compiled.objects,
         hi = compiled.hi,
         stubs = compiled.stubs,
-        producing_indices = compiled.producing_indices,
+        hie = compiled.hie,
         import_dir = compiled.import_dir,
         modules = modules,
         closures = compiled.closures,
@@ -1257,11 +1257,11 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
         # enabled or disabled based on what was set in the library's
         # target.
         if ctx.attrs.enable_profiling == enable_profiling and not splice_only:
-            if compiled.producing_indices:
+            if compiled.hie != None:
                 tset = derive_indexing_tset(
                     ctx.actions,
                     link_style,
-                    compiled.hi,
+                    compiled.hie,
                     attr_deps(ctx),
                 )
                 indexing_tsets[link_style] = tset
@@ -1657,8 +1657,8 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     link_args.add(objfiles)
 
     indexing_tsets = {}
-    if compiled.producing_indices:
-        tset = derive_indexing_tset(ctx.actions, link_style, compiled.hi, attr_deps(ctx))
+    if compiled.hie != None:
+        tset = derive_indexing_tset(ctx.actions, link_style, compiled.hie, attr_deps(ctx))
         indexing_tsets[link_style] = tset
 
     slis = []
