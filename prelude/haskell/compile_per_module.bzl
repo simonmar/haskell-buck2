@@ -997,8 +997,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
                 # done that we don't know which build tools the modules use.
                 extra_srcs if tools else [],
             ],
-        )),
-        env = data_dirs if tools else {},
+        ), data_dirs if tools else {}),
         category = "haskell_deps",
         identifier = compile_id,
     )

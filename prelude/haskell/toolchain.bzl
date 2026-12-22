@@ -26,14 +26,28 @@ def compile_env_script(compile_env: dict[str, str]) -> str:
         for name, value in compile_env.items()
     ])
 
+# Strip out any environment variables that we don't manage ourselves.
+#
+# Local actions inherit the daemon's environment, but Buck doesn't include
+# it in the action key. This is a common cause of lost hermetricity; for 
+# example, nixpkgs's compiler wrappers pick up NIX_CFLAGS_COMPILE and NIX_LDFLAGS 
+def in_build_env(cmd: cmd_args, env: dict = {}, worker: bool = False) -> cmd_args:
+    names = ["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "BUCK_SCRATCH_PATH"]
+    if worker:
+        names.extend(["WORKER_SOCKET", "BUCK2_GHC_WORKER_VERBOSE"])
+    # ${VAR+"VAR=$VAR"} passes a single argument if VAR is set and none otherwise.
+    inherited = " ".join(['${VAR+"VAR=$VAR"}'.replace("VAR", name) for name in names])
+    explicit = [cmd_args(name, value, delimiter = "=") for name, value in env.items()]
+    return cmd_args("sh", "-c", 'exec env -i ' + inherited + ' "$@"', "sh", explicit, cmd)
+
 # Run `cmd` after the shell script `script`, such as one made by
 # compile_env_script. The script's positional parameters are `args`
 # followed by `cmd`. The script must shift `args` off, so that what is left
 # is the command to run.
-def in_compile_env(script: str, args: list, cmd: cmd_args) -> cmd_args:
-    if not script:
-        return cmd
-    return cmd_args(["sh", "-c", script + 'exec "$@"', "sh"] + args, cmd)
+def in_compile_env(script: str, args: list, cmd: cmd_args, env: dict = {}, worker: bool = False) -> cmd_args:
+    if script:
+        cmd = cmd_args(["sh", "-c", script + 'exec "$@"', "sh"] + args, cmd)
+    return in_build_env(cmd, env, worker)
 
 # Write the libdir of `compiler` to a new file called `name`. The libdir is
 # what `ghc --print-libdir` prints. The per-module tools run GHC's code
@@ -68,8 +82,7 @@ def per_module_worker_info(worker, compile_env: dict[str, str], rts_options: lis
     if session_mode != None:
         env["BUCK2_GHC_WORKER_SESSION_MODE"] = session_mode
     return WorkerInfo(
-        exe = in_compile_env(compile_env_script(compile_env), [], cmd),
-        env = env,
+        exe = in_compile_env(compile_env_script(compile_env), [], cmd, env, worker = True),
     )
 
 HaskellToolchainInfo = provider(

@@ -219,6 +219,25 @@ def check_toolchain_paths(st):
             buck2("kill", ok=False)
 
 
+def check_ghc_environment(st):
+    """GHC and its subprocesses don't inherit the daemon's compiler and
+    linker flags. The preprocessor checks this even outside Nix."""
+    env = dict(os.environ, NIX_CFLAGS_COMPILE="-fno-such-flag", NIX_LDFLAGS="-lno_such_library")
+    tool = "th-files/bt-pre"
+
+    def check():
+        replace(tool, "set -eu", 'set -eu\ntest -z "${NIX_CFLAGS_COMPILE-}${NIX_LDFLAGS-}"')
+        buck2("kill")
+        try:
+            buck2("clean", env=env)
+            for c in COMPILES:
+                buck2("build", configured("//main:main", c), configured("//th-files:tool", c), env=env)
+        finally:
+            buck2("kill", ok=False)
+
+    restoring(tool, check)
+
+
 # The targets of check_cache: per-module compiles, package dbs and a binary's
 # link (main), and a library built with --make (make-lib, below th-make-dep).
 CACHE_TARGETS = ["//main:main", "//th-make-dep:th-make-dep"]

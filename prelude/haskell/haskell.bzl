@@ -64,7 +64,6 @@ load(
     "compile",
     "compile_args",
     "ghc_env",
-    "in_env",
     "data_dirs_env",
     "own_data_dirs",
     "dependency_libs",
@@ -96,6 +95,7 @@ load(
 load(
     "@prelude//haskell:toolchain.bzl",
     "HaskellToolchainInfo",
+    "in_build_env",
 )
 load(
     "@prelude//haskell:util.bzl",
@@ -731,10 +731,9 @@ def _link_library(
         # `-optc` in compile_args().
         link.add(cmd_args(unpack_link_args(infos), format = "-optl={}"))
         ctx.actions.run(
-            link,
+            in_build_env(link, haskell_toolchain.link_env),
             category = "haskell_link",
             identifier = variant,
-            env = haskell_toolchain.link_env,
             # GHC links with the C toolchain's linker, so a link is as heavy
             # as one of its own.
             weight = linker_info.link_weight,
@@ -922,8 +921,9 @@ def _repl(ctx: AnalysisContext, unit_id: str, native_libs: [_NamedNativeLibs, No
     env = ghc_env(ctx, "repl-tools")
     data_dirs = data_dirs_env(ctx)
     script = env.script + "".join(['export {}="$1"; shift; '.format(var) for var in data_dirs])
-    run = in_env(
-        struct(script = script + 'case "$1" in /*) cd "${1%%/buck-out/*}";; esac; shift; ', args = env.args + data_dirs.values() + [unit]),
+    run = cmd_args(
+        "sh", "-c", script + 'case "$1" in /*) cd "${1%%/buck-out/*}";; esac; shift; exec "$@"', "sh",
+        env.args, data_dirs.values(), unit,
         cmd_args(haskell_toolchain.compiler, "--interactive", rts_flags, cmd_args(unit, format = "@{}"), hidden = unit_args),
     )
     return [DefaultInfo(default_output = unit, other_outputs = [unit_args]), RunInfo(args = run)]
@@ -1923,7 +1923,11 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
 
     # GHC links with the C toolchain's linker, so a link is as heavy as one of
     # its own.
-    ctx.actions.run(link, category = "haskell_link", env = haskell_toolchain.link_env, weight = get_cxx_toolchain_info(ctx).linker_info.link_weight)
+    ctx.actions.run(
+        in_build_env(link, haskell_toolchain.link_env),
+        category = "haskell_link",
+        weight = get_cxx_toolchain_info(ctx).linker_info.link_weight,
+    )
 
     if symlink_dir != None:
         run = cmd_args(output, hidden = symlink_dir)

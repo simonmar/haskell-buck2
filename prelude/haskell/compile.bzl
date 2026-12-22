@@ -494,8 +494,8 @@ def tools_env(actions: AnalysisActions, compile_env: dict[str, str], tools: dict
         args.append(actions.symlinked_dir(build_tool_dir, tools))
     return struct(script = script, args = args)
 
-def in_env(env, cmd: cmd_args) -> cmd_args:
-    return in_compile_env(env.script, env.args, cmd)
+def in_env(env, cmd: cmd_args, data_dirs: dict = {}) -> cmd_args:
+    return in_compile_env(env.script, env.args, cmd, data_dirs)
 
 # Whether the target has modules for GHC to compile (e.g. not a target whose
 # code is all C).
@@ -612,11 +612,10 @@ def target_splice_env(ctx: AnalysisContext, link_style: LinkStyle, enable_profil
 def run_ghc(ctx: AnalysisContext, cmd: cmd_args, splices, variant: str, name: str, steps: str, step_args: list, category: str):
     env = ghc_env(ctx, "build-tool-depends-" + name)
     ctx.actions.run(
-        in_env(struct(script = env.script + "set -eu; " + steps, args = env.args + step_args), cmd),
+        in_compile_env(env.script + "set -eu; " + steps, env.args + step_args, cmd, splices.data_dirs),
         category = category,
         identifier = variant,
         no_outputs_cleanup = True,
-        env = splices.data_dirs,
     )
 
 # GHC's arguments `args` and the sources `srcs`, in a file named `name` if
