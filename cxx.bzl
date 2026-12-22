@@ -4,11 +4,11 @@ _ASAN_CXX_FLAGS = select({
 })
 
 _BUILD_MODE_CXX_FLAGS = select({
-    "root//buck2/constraints:opt": select({
-        "root//buck2/constraints:asan": ["-g"],
-        "DEFAULT": ["-O3", "-DNDEBUG"],
+    "root//buck2/constraints:asan": ["-g"],
+    "DEFAULT": select({
+        "root//buck2/constraints:opt": ["-O3", "-DNDEBUG"],
+        "DEFAULT": [],
     }),
-    "DEFAULT": ["-g"],
 })
 
 # Whether actions upload their results to the remote action cache, if there
