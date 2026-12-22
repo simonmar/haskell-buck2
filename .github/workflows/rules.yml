@@ -1,11 +1,12 @@
 # The tests of the rules (tests/rules), run with each GHC version that the
-# rules support, on Linux and macOS. They run without the persistent worker
-# and with it, and each of those with GHC's internal interpreter and with
-# -fexternal-interpreter. One job runs all four, so that it installs GHC
-# once. The GHC versions are the same as the worker's (see
-# buck2-ghc-worker.yml). The tests build a small project that uses only
-# GHC's own packages, so they need just GHC, buck2 and a C compiler. The
-# worker uses only GHC's packages too, and the toolchain builds it.
+# rules support, on Linux and macOS. (A pull request runs only some of the
+# versions on macOS, as the matrix below explains.) They run without the
+# persistent worker and with it, and each of those with GHC's internal
+# interpreter and with -fexternal-interpreter. One job runs all four, so
+# that it installs GHC once. The GHC versions are the same as the worker's
+# (see buck2-ghc-worker.yml). The tests build a small project that uses
+# only GHC's own packages, so they need just GHC, buck2 and a C compiler.
+# The worker uses only GHC's packages too, and the toolchain builds it.
 name: rules
 
 # Pushes are only tested on master and the release branches (0.6.0.0, say).
@@ -39,11 +40,27 @@ jobs:
   rules:
     name: rules (${{ matrix.os }}, GHC ${{ matrix.ghc }})
     runs-on: ${{ matrix.os }}
+    # A run takes about 40 minutes on macOS and 25 on Linux. Without a
+    # limit, a test that hangs holds its runner for GitHub's maximum of six
+    # hours.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         ghc: ["9.6.7", "9.8.4", "9.10.3", "9.12.4", "9.14.2"]
+        # GitHub is often short of macOS runners, and a job that waits too
+        # long for one is cancelled. So a pull request is tested on macOS
+        # with only the oldest and the newest GHC, and a push to master is
+        # tested with all of them. On other events, the os of these entries
+        # matches no job, so they exclude nothing.
+        exclude:
+          - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
+            ghc: "9.8.4"
+          - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
+            ghc: "9.10.3"
+          - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
+            ghc: "9.12.4"
     defaults:
       run:
         shell: bash

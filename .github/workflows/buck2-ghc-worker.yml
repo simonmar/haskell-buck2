@@ -31,6 +31,10 @@ jobs:
   buck2-ghc-worker:
     name: buck2-ghc-worker (${{ matrix.os }}, GHC ${{ matrix.ghc }})
     runs-on: ${{ matrix.os }}
+    # A run takes under ten minutes, or longer when the dependencies aren't
+    # cached. Without a limit, a test that hangs holds its runner for
+    # GitHub's maximum of six hours.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
