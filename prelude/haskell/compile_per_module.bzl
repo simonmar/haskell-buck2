@@ -7,9 +7,9 @@ load(
     "@prelude//haskell:compile.bzl",
     "CompileResultInfo",
     "data_dirs_env",
+    "declare_hie_dir",
     "direct_dependency_libs",
     "get_exposed_package_args",
-    "get_producing_indices",
     "build_tools",
     "compile_data_dirs",
     "cpp_include_args",
@@ -413,7 +413,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     osuf = s.osuf
     hisuf = s.hisuf
     tag = s.tag
-    producing_indices = s.producing_indices
+    hie = s.hie
     src_tree = s.src_tree
     interface_view = s.interface_view.dir
     module_list = s.interface_view.links
@@ -510,7 +510,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     # Register the compiles in dependency order. An action's inputs, and the
     # artifacts that a symlinked_dir links to, must be outputs of actions
     # that have already been registered.
-    hie_of = {}
+    hie_map = {}
 
     # The modules compiled without the worker, with the build tools they may
     # run, for the haskell_modules_outside_worker check.
@@ -594,12 +594,10 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             module_flags.add(tag.tag_artifacts(cmd_args(hidden = extra_srcs)))
         if dynamic_too:
             module_flags.add("-dyno", out[dyn_o_of[n]], "-dynohi", out[dyn_hi_of[n]])
-        if producing_indices:
-            # The module's .hie file. GHC writes it under -hiedir, at a path
-            # made from the module's name. It goes in the target's hi
-            # directory, which is also the target's index, as with --make.
-            hie_of[n] = actions.declare_output(prefix + "hie/" + n + "/" + _node_file(n, "hie"))
-            module_flags.add("-hiedir", _dir_of(hie_of[n].as_output(), n, "hie"))
+        if hie != None:
+            path = _node_file(n, "hie")
+            hie_map[path] = actions.declare_output(prefix + "hie/" + n + "/" + path)
+            module_flags.add("-hiedir", _dir_of(hie_map[path].as_output(), n, "hie"))
 
         # The request that the action sends to the worker, or to the compile
         # tool if there is no worker (see Note [The persistent worker]).
@@ -694,13 +692,13 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         obj_map[_node_file(n, osuf)] = o_of[n]
         hi_map[_node_file(n, hisuf)] = hi_of[n]
         hi_map[_node_file(n, "abi")] = abi_of[n]
-        if n in hie_of:
-            hi_map[_node_file(n, "hie")] = hie_of[n]
         if dynamic_too:
             obj_map[_node_file(n, s.dyn_osuf)] = dyn_o_of[n]
             hi_map[_node_file(n, s.dyn_hisuf)] = dyn_hi_of[n]
     actions.symlinked_dir(out[objects], obj_map)
     actions.symlinked_dir(out[hi], hi_map)
+    if hie != None:
+        actions.symlinked_dir(out[hie], hie_map)
     # The target's stubs directory is left empty. Each module writes its
     # stub headers (the _stub.h files of its foreign exports) to a directory
     # of its own instead. Nothing looks inside a target's stubs directory:
@@ -955,7 +953,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     objects = ctx.actions.declare_output("objects-" + variant, dir = True)
     hi = ctx.actions.declare_output("hi-" + variant, dir = True)
     stubs = ctx.actions.declare_output("stubs-" + variant, dir = True)
-    producing_indices = get_producing_indices(ctx)
+    hie = declare_hie_dir(ctx, variant)
 
     # The libdir of the GHC that compiles the target. The tools need it to
     # run GHC's code (see Libdir and Request in tools/ghc-api).
@@ -1025,6 +1023,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # The results of the advice checks (see Note [Advice]).
     advice = {name: ctx.actions.declare_output(prefix + "advice/" + name + ".json") for name in ADVICE_CHECKS}
     all_outputs = [objects, hi, stubs] + advice.values()
+    if hie != None:
+        all_outputs.append(hie)
     for files in [o_of, hi_of, abi_of, dyn_o_of, dyn_hi_of, diag_of]:
         all_outputs += files.values()
     closures = ctx.actions.dynamic_output_new(_register_modules(
@@ -1061,7 +1061,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             dyn_osuf = dyn_osuf,
             dyn_hisuf = dyn_hisuf,
             tag = tag,
-            producing_indices = producing_indices,
+            hie = hie,
             src_tree = src_tree,
             interface_view = interface_view,
             extra_srcs = extra_srcs,
@@ -1079,7 +1079,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
         artifacts = all_outputs,
         outputs = [a.as_output() for a in all_outputs],
     ))
-    return CompileResultInfo(objects = objects, hi = hi, stubs = stubs, producing_indices = producing_indices, diagnostics = diag_of.values(), modules = modules, closures = closures, import_dir = out_dir, advice = advice, dynamic_objects = dynamic_objects)
+    return CompileResultInfo(objects = objects, hi = hi, stubs = stubs, hie = hie, diagnostics = diag_of.values(), modules = modules, closures = closures, import_dir = out_dir, advice = advice, dynamic_objects = dynamic_objects)
 
 # Note [Advice]
 #

@@ -201,16 +201,17 @@ def raw_dep_file(package, name, node):
         return {short(line.strip()) for line in f if line.strip()}
 
 
+def file_names(path):
+    return {name for _, _, files in os.walk(path, followlinks=True) for name in files}
+
+
 def index_files(target, *config, compile="per-module"):
-    """The names of the .hie files in the target's index (HaskellIndexInfo).
+    """The names of all files in the target's index (HaskellIndexInfo).
     BXL doesn't take a target's modifiers, so index.bxl adds --make's
     itself."""
     args = ["--target", target] + (["--make", "true"] if compile == "make" else [])
     path = buck2("bxl", *config, "//index.bxl:index", "--", *args).stdout.strip().splitlines()[-1]
-    hie = set()
-    for root, _, files in os.walk(path, followlinks=True):
-        hie |= {f for f in files if f.endswith(".hie")}
-    return hie
+    return file_names(path)
 
 
 # --- Naming buck-out paths ---------------------------------------------------

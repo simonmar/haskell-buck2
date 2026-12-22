@@ -24,6 +24,7 @@ from harness import (
     expect_output,
     expect_set,
     failed_compiles,
+    file_names,
     index_files,
     known_failure,
     module_of,
@@ -94,9 +95,12 @@ def check_rts_flags(st):
 
 
 def check_index(st):
-    """A library built with -fwrite-ide-info has an index (HaskellIndexInfo)
-    with each module's .hie file."""
+    """The index contains each module's .hie file. The package's import
+    directory must stay independent of those files."""
     for c in COMPILES:
+        target = configured("//index:index[interfaces]", c)
+        interfaces = build(target, "--show-full-simple-output").stdout.strip().splitlines()[-1]
+        expect_set("index files in {}".format(target), {f for f in file_names(interfaces) if f.endswith(".hie")}, set())
         expect_set("the .hie files of //index:index's index, compiled {}".format(c), index_files("//index:index", compile=c), {"A.hie", "B.hie"})
 
 

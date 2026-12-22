@@ -46,7 +46,7 @@ CompileResultInfo = record(
     objects = field(Artifact),
     hi = field(Artifact),
     stubs = field(Artifact),
-    producing_indices = field(bool),
+    hie = field(Artifact | None),
     import_dir = field(str),
     # These are only set when the target is compiled per-module:
     modules = field(dict[str, HaskellModuleFiles] | None, None),
@@ -358,8 +358,13 @@ def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: boo
 
     return compile_cmd, compile_args
 
-def get_producing_indices(ctx: AnalysisContext) -> bool:
-    return has_compiler_flag(ctx, "-fwrite-ide-info")
+# GHC can write different .hie files for identical inputs (GHC #28354).
+# Keep them out of the import directory so they don't change the inputs to
+# package registration.
+def declare_hie_dir(ctx: AnalysisContext, variant: str) -> Artifact | None:
+    if has_compiler_flag(ctx, "-fwrite-ide-info"):
+        return ctx.actions.declare_output("hie-" + variant, dir = True, has_content_based_path = False)
+    return None
 
 def compile_args(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname = None, dynamic_too: bool = False, final: [set[str], None] = None) -> CompileArgsInfo:
     compile_cmd, compile_args = ghc_flags(ctx, link_style, enable_profiling, pkgname, dynamic_too)
@@ -535,7 +540,7 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
 
     splices = target_splice_env(ctx, link_style, enable_profiling)
     args = compile_args(ctx, link_style, enable_profiling, pkgname, dynamic_too = dynamic_too, final = splices.final)
-    import_dir = "hi-" + args.variant
+    import_dir = "hi-make-" + args.variant
     identifier = compile_identifier(args.variant, dynamic_too)
     # The outputs are at fixed paths, where the next run finds them to reuse
     # (see run_ghc).
@@ -544,12 +549,13 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
         hi = ctx.actions.declare_output(import_dir, dir = True, has_content_based_path = False),
         import_dir = import_dir,
         stubs = ctx.actions.declare_output("stubs-" + args.variant, dir = True, has_content_based_path = False),
-        producing_indices = get_producing_indices(ctx),
+        hie = declare_hie_dir(ctx, args.variant),
     )
 
     if not has_modules(ctx):
+        dirs = [result.objects, result.hi, result.stubs, result.hie]
         ctx.actions.run(
-            cmd_args("mkdir", "-p", result.objects.as_output(), result.hi.as_output(), result.stubs.as_output()),
+            cmd_args("mkdir", "-p", [d.as_output() for d in dirs if d != None]),
             category = "haskell_compile",
             identifier = identifier,
         )
@@ -561,11 +567,11 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
         result.objects.as_output(),
         "-hidir",
         result.hi.as_output(),
-        "-hiedir",
-        result.hi.as_output(),
         "-stubdir",
         result.stubs.as_output(),
     )
+    if result.hie != None:
+        outputs.add("-hiedir", result.hie.as_output())
     compile_cmd.add(ghc_file_args(ctx, "args-" + args.variant + ".haskell_compile_argsfile", cmd_args(args.args_for_file, outputs), args.srcs))
 
     steps = _MAKE_STUBDIR
