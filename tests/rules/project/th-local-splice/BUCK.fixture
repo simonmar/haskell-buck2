@@ -14,7 +14,7 @@ haskell_library(
     },
     packages = ["base", "template-haskell"],
     deps = ["//lib:lib", "//th-gen:th-gen"],
-    splice_depends = ["//th-gen:th-gen"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//th-gen:th-gen"],
     compile_granularity = COMPILE_GRANULARITY,
     visibility = ["PUBLIC"],
 )

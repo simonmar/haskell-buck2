@@ -29,7 +29,7 @@ haskell_binary(
     srcs = {"Main": "Main.hs"},
     packages = ["base", "template-haskell"],
     deps = [":paths"],
-    splice_depends = [":paths"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", ":paths"],
     data_dirs = {"dd_datadir": ":data"},
     compile_granularity = COMPILE_GRANULARITY,
 )
@@ -42,7 +42,7 @@ haskell_binary(
     srcs = {"Main": "NoData.hs"},
     packages = ["base", "template-haskell"],
     deps = [":plain"],
-    splice_depends = [":plain"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", ":plain"],
     data_dirs = {"dd_datadir": ":data"},
     compile_granularity = COMPILE_GRANULARITY,
 )
@@ -52,6 +52,7 @@ haskell_binary(
     name = "own-data",
     srcs = {"Main": "OwnData.hs", "Paths_own": "Paths_own.hs"},
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     data_dirs = {"own_datadir": ":data"},
     compile_granularity = COMPILE_GRANULARITY,
 )

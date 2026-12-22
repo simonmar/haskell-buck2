@@ -9,6 +9,7 @@ haskell_library(
         "P.Use": "P/Use.hs",
     },
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = COMPILE_GRANULARITY,
 )
 
@@ -38,6 +39,7 @@ haskell_library(
         "P.Use": "P/Use.hs",
     },
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     preferred_linkage = "static",
     compile_granularity = "module",
 )
@@ -62,6 +64,7 @@ haskell_binary(
         "P.Gen": "P/Gen.hs",
     },
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = "module",
 )
 
@@ -75,6 +78,6 @@ haskell_binary(
     },
     packages = ["base", "template-haskell"],
     deps = ["//lib:lib"],
-    splice_depends = ["//lib:lib"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", "//lib:lib"],
     compile_granularity = COMPILE_GRANULARITY,
 )

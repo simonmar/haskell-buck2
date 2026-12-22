@@ -29,7 +29,7 @@ haskell_binary(
     srcs = {"Main": "Tool.hs"},
     packages = ["base", "template-haskell"],
     deps = [":l"],
-    splice_depends = [":l"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", ":l"],
     compile_granularity = COMPILE_GRANULARITY,
 )
 
@@ -44,7 +44,7 @@ haskell_library(
     srcs = {"U.S": "U/S.hs"},
     packages = ["base", "template-haskell"],
     deps = [":l"],
-    splice_depends = [":l"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", ":l"],
     compile_granularity = COMPILE_GRANULARITY,
 )
 

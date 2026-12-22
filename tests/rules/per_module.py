@@ -6,8 +6,10 @@ import glob
 import json
 import os
 import re
+import shutil
 
 from harness import (
+    write,
     DEV_LIBRARY_COMPILE,
     DEV_STYLE,
     OPT_STATIC_DYNAMIC_TOO,
@@ -49,7 +51,7 @@ def check_clean_build(st):
     st.actions = what_ran(st.entries)
     expect_set("modules compiled from clean", compiled_modules(st.actions),
                {"lib:A.Base", "lib:A.Mid", "lib:A.Unused", "lib-user:B.M", "th-gen:TH.Gen", "th-local-splice:C.Splice", "th-local-splice:C.Plain", "th-local-splice:C.Ann", "th-make-dep:MK.Lit", "mkrun:MK.Run", "ffi-import:FFI.C", "p:Chain.P", "t:Chain.T",
-                "th-prebuilt-splice:D.Splice", "boot-cycle:Cyc.A", "boot-cycle:Cyc.B", "boot-cycle:Cyc.B-boot", "reexport:R.R", "reexport-user:U.M", "main:Main", "main:Main.Util", "show:Main",
+                "th-prebuilt-splice:D.Splice", "th-prebuilt-splice:D.Plain", "boot-cycle:Cyc.A", "boot-cycle:Cyc.B", "boot-cycle:Cyc.B-boot", "reexport:R.R", "reexport-user:U.M", "main:Main", "main:Main.Util", "show:Main",
                 "flat-sources:Lib", "flat-sources:User", "lib-user:B.Lit", "lib-user:B.UsesLit", "lib-user:B.Safe"}
                | ({"eli:E.Gen", "eli:E.Lib", "eli:E.Mk", "eli-reexport:ER.M", "eli-persist:P.Persist"} if st.eli else set()))
 
@@ -252,34 +254,32 @@ def check_boot_file_removed(st):
 
 
 def check_transitive_db(st):
-    """A module added to a library compiles again only the modules whose
-    imports lead to the library, whether it is a direct dependency or not.
-    //transitive-db:app depends on //transitive-db:mid, //transitive-db:alt
-    and //transitive-db:top, and on //transitive-db:base-lib only through
-    mid. Its Main and TD.UsesBase import mid, its TD.AppOther only alt, and
-    its TD.UsesTop only top, which depends on mid. A module added to top
-    compiles again only TD.UsesTop, though mid, which Main imports, is below
-    top. A module added to mid with the name of alt's TD.Alt makes
-    TD.AppOther's import ambiguous, so the build fails."""
+    """A module added to a library that nothing imports compiles nothing
+    else again, though the library's db changes: no compile's key depends on
+    a db. //transitive-db:app depends on //transitive-db:mid,
+    //transitive-db:alt and //transitive-db:top, and on
+    //transitive-db:base-lib only through mid. A module added to mid with the
+    name of alt's TD.Alt makes TD.AppOther's import ambiguous, so the build
+    fails."""
     build("//transitive-db:app")
     with open("transitive-db/TD/Extra.hs", "w") as f:
         f.write("module TD.Extra where\n")
     replace("transitive-db/BUCK.fixture", '"TD.Base": "TD/Base.hs"}', '"TD.Base": "TD/Base.hs", "TD.Extra": "TD/Extra.hs"}')
     build("//transitive-db:app")
     ran = compiled_modules(what_ran())
-    expect_set("compiles after adding TD.Extra to base-lib", ran, {"base-lib:TD.Extra", "mid:TD.Mid", "top:TD.Top", "app:Main", "app:TD.UsesBase", "app:TD.UsesTop"})
+    expect_set("compiles after adding TD.Extra to base-lib", ran, {"base-lib:TD.Extra"})
     with open("transitive-db/TD/MidExtra.hs", "w") as f:
         f.write("module TD.MidExtra where\n")
     replace("transitive-db/BUCK.fixture", '"TD.Mid": "TD/Mid.hs"}', '"TD.Mid": "TD/Mid.hs", "TD.MidExtra": "TD/MidExtra.hs"}')
     build("//transitive-db:app")
     ran = compiled_modules(what_ran())
-    expect_set("compiles after adding TD.MidExtra to mid", ran, {"mid:TD.MidExtra", "top:TD.Top", "app:Main", "app:TD.UsesBase", "app:TD.UsesTop"})
+    expect_set("compiles after adding TD.MidExtra to mid", ran, {"mid:TD.MidExtra"})
     with open("transitive-db/top/TD/TopExtra.hs", "w") as f:
         f.write("module TD.TopExtra where\n")
     replace("transitive-db/BUCK.fixture", '"TD.Top": "top/TD/Top.hs"}', '"TD.Top": "top/TD/Top.hs", "TD.TopExtra": "top/TD/TopExtra.hs"}')
     build("//transitive-db:app")
     ran = compiled_modules(what_ran())
-    expect_set("compiles after adding TD.TopExtra to top", ran, {"top:TD.TopExtra", "app:TD.UsesTop"})
+    expect_set("compiles after adding TD.TopExtra to top", ran, {"top:TD.TopExtra"})
     with open("transitive-db/TD/Alt.hs", "w") as f:
         f.write("module TD.Alt where\n")
     replace("transitive-db/BUCK.fixture", '"TD.MidExtra": "TD/MidExtra.hs"}', '"TD.MidExtra": "TD/MidExtra.hs", "TD.Alt": "TD/Alt.hs"}')
@@ -307,14 +307,28 @@ def check_new_dependency(st):
     restoring("transitive-db/BUCK.fixture", check)
 
 
-@known_failure("a dependency added to a library compiles again every module whose imports reach the library")
+def check_unused_prebuilt_dependency(st):
+    """A prebuilt dependency added to a target compiles again none of its
+    Template Haskell modules, if the target's splice_depends doesn't bring
+    it in: their compiles get its db that names no library, so they don't
+    depend on its libraries. //th-local-splice gets process, which isn't in
+    the closure of th-gen, the dependency it lists, so C.Splice and C.Ann,
+    which run Template Haskell, don't compile again."""
+    build("//th-local-splice:th-local-splice")
+
+    def check():
+        replace("th-local-splice/BUCK.fixture", 'packages = ["base", "template-haskell"],\n    deps = ["//lib:lib", "//th-gen:th-gen"],', 'packages = ["base", "template-haskell", "process"],\n    deps = ["//lib:lib", "//th-gen:th-gen"],')
+        build("//th-local-splice:th-local-splice")
+        expect_set("compiles after adding process to th-local-splice's dependencies", compiled_modules(what_ran()), set())
+
+    restoring("th-local-splice/BUCK.fixture", check)
+
+
 def check_new_dependency_below(st):
     """A dependency added to a library compiles again none of the modules
     above it whose imports don't reach the new dependency. //transitive-db:mid
     gets //lib:lib, which none of its modules import from, so nothing
-    compiles again. It fails because the modules whose imports reach mid
-    have as plain inputs mid's db, whose depends field names lib, and the
-    dbs of every library below mid, now including lib's."""
+    compiles again: no compile's key depends on mid's db."""
     build("//transitive-db:app")
 
     def check():
@@ -325,35 +339,88 @@ def check_new_dependency_below(st):
     restoring("transitive-db/BUCK.fixture", check)
 
 
+def check_module_moves_between_dependencies(st):
+    """A module that moves from one dependency to another compiles again the
+    modules that import it, though their sources and the module's interface
+    are the same: the interface they read is no longer where their dep files
+    say. TD.Moving moves from //transitive-db:alt to //transitive-db:mid,
+    and TD.AppOther, which imports it, compiles again."""
+    buck = "transitive-db/BUCK.fixture"
+    other = "transitive-db/TD/AppOther.hs"
+    moving = "transitive-db/TD/Moving.hs"
+
+    def check():
+        write(moving, "module TD.Moving (moving) where\nmoving :: Int\nmoving = 1\n")
+        replace(buck, '{"TD.Alt": "alt/TD/Alt.hs"}', '{"TD.Alt": "alt/TD/Alt.hs", "TD.Moving": "TD/Moving.hs"}')
+        replace(other, "import TD.Alt (alt)\n", "import TD.Alt (alt)\nimport TD.Moving (moving)\n")
+        replace(other, "appOther = alt\n", "appOther = alt + moving\n")
+        build("//transitive-db:app")
+        replace(buck, '{"TD.Alt": "alt/TD/Alt.hs", "TD.Moving": "TD/Moving.hs"}', '{"TD.Alt": "alt/TD/Alt.hs"}')
+        replace(buck, '{"TD.Mid": "TD/Mid.hs"}', '{"TD.Mid": "TD/Mid.hs", "TD.Moving": "TD/Moving.hs"}')
+        build("//transitive-db:app")
+        expect_set("compiles after TD.Moving moves from alt to mid", compiled_modules(what_ran()), {"mid:TD.Moving", "app:TD.AppOther"})
+
+    try:
+        restoring(buck, lambda: restoring(other, check))
+    finally:
+        if os.path.exists(moving):
+            os.remove(moving)
+
+
 def check_prebuilt_db_change(st):
-    """A change to a prebuilt library's conf, as when a dependency is built
-    again from new sources under the same unit id, compiles again only the
-    modules whose imports reach that library: //prebuilt-reach's P.Proc,
-    which imports from process, and P.Through, which imports a module of
-    process through a library that re-exports it, but not P.Plain."""
+    """A prebuilt library built again at a new path, as when a dependency is
+    built again from new sources under the same unit id, compiles again only
+    the modules that used its interfaces: //prebuilt-reach's P.Proc, which
+    imports from process, and P.Through, which imports a module of process
+    through a library that re-exports it, but not P.Plain. A change to the
+    conf alone compiles nothing again."""
     targets = ["//prebuilt-reach:prebuilt-reach", "//prebuilt-reach:through"]
     build(*targets)
     confs = glob.glob("third-party/haskell/confs/process-[0-9]*.conf")
     expect("there is one conf of process (found {})".format(confs), len(confs) == 1)
+    buck = "third-party/haskell/BUCK"
+    with open(buck) as f:
+        m = re.search(r"name = 'process',.*?import_dirs = \['([^']+)'\]", f.read(), re.S)
+    old_dir = os.path.join("third-party/haskell", m.group(1))
+    new_dir = old_dir + "-rebuilt"
 
     def check():
         replace(confs[0], "synopsis:", "synopsis: changed")
         build(*targets)
-        expect_set("compiles after process's conf changes", compiled(what_ran()), {"prebuilt-reach:P.Proc", "through:P.Through"})
+        expect_set("compiles after process's conf changes", compiled(what_ran()), set())
+        # The copy is of a read-only store directory, so make it writable for
+        # the check to remove it.
+        shutil.copytree(old_dir, new_dir)
+        for d, _, files in os.walk(new_dir):
+            for x in [d] + [os.path.join(d, f) for f in files]:
+                os.chmod(x, os.stat(x).st_mode | 0o200)
+        replace(buck, "'{}'".format(m.group(1)), "'{}-rebuilt'".format(m.group(1)))
+        with open(confs[0]) as f:
+            dirs = re.search(r"^import-dirs:\s*(\S+)", f.read(), re.M)
+        replace(confs[0], dirs[1], os.path.abspath(new_dir))
+        build(*targets)
+        expect_set("compiles after process is built again", compiled(what_ran()), {"prebuilt-reach:P.Proc", "through:P.Through"})
 
-    restoring(confs[0], check)
+    try:
+        restoring(confs[0], lambda: restoring(buck, check))
+    finally:
+        shutil.rmtree(new_dir, ignore_errors=True)
 
 
 def check_cross_package_dep_file(st):
     """B.M's dep file lists only the lib interfaces GHC recorded a usage of:
     A.Mid, which it imports (A.Base reaches it through A.Mid's ABI hash),
-    nothing of A.Unused. (Its closure, which it may read, is A.Mid and
+    nothing of A.Unused. It lists base's interfaces too, which buck2 shows
+    as base's import directory, a link out of the project, and those of
+    other packages that base re-exports from, which depend on the GHC. No
+    package db is among its untagged inputs. (Its closure, which it may read, is A.Mid and
     A.Base, but nothing buck2 shows lists a dynamic action's inputs, so
     that isn't checked here; unrelated_modules checks that a closure
     leaves out what a module doesn't import.)"""
-    tagged, untagged = dep_file("//lib-user:lib-user", "haskell_compile", DEV_LIBRARY_COMPILE + "/B.M")
-    expect_set("B.M's dep file", tagged, {"lib:A.Mid.abi"})
-    expect_set("lib's package dbs among B.M's untagged inputs", {u for u in untagged if u.startswith("lib:")}, {"lib:early"})
+    tagged, untagged = dep_file("//lib-user:lib-user", "haskell_compile", DEV_LIBRARY_COMPILE + "/B.M", prebuilt=True)
+    expect_set("B.M's dep file, but for prebuilt libraries", {t for t in tagged if not t.startswith("prebuilt-hi:")}, {"lib:A.Mid.abi"})
+    expect("B.M's dep file lists base's interfaces (got {})".format(sorted(tagged)), "prebuilt-hi:base" in tagged)
+    expect_set("lib's package dbs among B.M's untagged inputs", {u for u in untagged if u.startswith("lib:")}, set())
 
 
 def check_module_name_clash(st):
@@ -377,13 +444,13 @@ def check_plain_module_uses_early_dbs(st):
       library-less db and p's early db (p is compiled per-module, below
       m)."""
     c = find_compile(st.actions, "lib-user", "B.M")
-    expect_set("B.M's package dbs", c["dbs"], {"lib:early", "prebuilt"})
+    expect_set("B.M's package dbs", c["dbs"], {"lib:early", "prebuilt-nolib"})
     expect_set("B.M's interface dirs", c["hidirs"], {"lib:out"})
     c = find_compile(st.actions, "flat-sources", "User")
-    expect_set("User's package dbs", c["dbs"], {"make-lib:nolib", "prebuilt"})
+    expect_set("User's package dbs", c["dbs"], {"make-lib:nolib", "prebuilt-nolib"})
     expect_set("User's interface dirs", c["hidirs"], {"make-lib:hi"})
     c = find_compile(st.actions, "t", "Chain.T")
-    expect_set("Chain.T's package dbs", c["dbs"], {"m:nolib", "p:early", "prebuilt"})
+    expect_set("Chain.T's package dbs", c["dbs"], {"m:nolib", "p:early", "prebuilt-nolib"})
 
 
 def check_binary_unit(st):
@@ -403,9 +470,10 @@ def check_th_modules_dbs(st):
     - th-local-splice lists //th-gen:th-gen in splice_depends. So
       C.Splice, and C.Ann, whose ANN pragma also runs GHC's interpreter,
       compile against th-gen's final db and lib's early db.
-    - th-prebuilt-splice has splice_depends = [], so D.Splice
-      compiles against the early dbs of its local dependencies and the
-      prebuilt db.
+    - th-prebuilt-splice lists only base and template-haskell in
+      splice_depends, so D.Splice compiles against the early dbs of its
+      local dependencies and the final dbs of the prebuilt ones, which are
+      all in the closures of those two.
     - make-lib is built with --make. MK.Lit, whose target has
       splice_depends = [], compiles against make-lib's
       library-less db. MK.Run, whose target lists make-lib in
@@ -420,6 +488,16 @@ def check_th_modules_dbs(st):
     expect_set("MK.Lit's package dbs", c["dbs"], {"make-lib:nolib", "prebuilt"})
     c = find_compile(st.actions, "mkrun", "MK.Run")
     expect_set("MK.Run's package dbs", c["dbs"], {"make-lib:final", "prebuilt"})
+
+
+def check_one_session_for_prebuilt_splices(st):
+    """A target whose splice_depends brings in only prebuilt libraries
+    gives its Template Haskell modules and its other modules the same
+    package dbs, so that the persistent worker compiles them all in one
+    session: //th-prebuilt-splice's D.Splice and D.Plain."""
+    splice = find_compile(st.actions, "th-prebuilt-splice", "D.Splice")
+    plain = find_compile(st.actions, "th-prebuilt-splice", "D.Plain")
+    expect("D.Splice and D.Plain have the same package dbs (D.Splice: {}, D.Plain: {})".format(splice["db_list"], plain["db_list"]), splice["db_list"] == plain["db_list"])
 
 
 def check_static_native_libraries(st):
@@ -543,7 +621,14 @@ def check_explicit_level_imports(st):
     //eli:eli-unlisted doesn't list th-gen, so E.Gen's splice import of
     TH.Gen fails its build, naming the import. //eli:eli-own's E.Own imports
     a module of its own target at the splice level, so it compiles against
-    the target's whole set."""
+    the target's whole set.
+
+    Narrowing keeps every listed prebuilt package, so that modules whose
+    splices import different prebuilt packages share one worker session.
+    //eli:eli-prebuilt lists base, filepath and template-haskell: EP.Fp
+    imports filepath and template-haskell at the splice level, EP.Th only
+    template-haskell, and EP.Plain runs no splice. All three have the same
+    package dbs."""
     c = find_compile(st.actions, "eli", "E.Gen")
     expect_set("E.Gen's package dbs", c["dbs"], {"lib:early", "th-gen:final", "make-lib:nolib", "prebuilt"})
     c = find_compile(st.actions, "eli", "E.Lib")
@@ -562,6 +647,10 @@ def check_explicit_level_imports(st):
     c = find_compile(what_ran(), "eli-reexport-wide", "ER.M")
     expect_set("eli-reexport-wide's ER.M's package dbs", c["dbs"], {"lib:final", "reexport:final", "th-gen:final", "prebuilt"})
     build("//eli:eli-own")
+    build("//eli:eli-prebuilt")
+    ran = what_ran()
+    dbs = {m: find_compile(ran, "eli-prebuilt", m)["db_list"] for m in ["EP.Fp", "EP.Th", "EP.Plain"]}
+    expect("EP.Fp, EP.Th and EP.Plain have the same package dbs (got: {})".format(dbs), dbs["EP.Fp"] == dbs["EP.Th"] == dbs["EP.Plain"])
 
 
 def check_own_boot(st):
