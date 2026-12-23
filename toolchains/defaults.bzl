@@ -115,6 +115,12 @@ def default_toolchains(c_flags = [], cxx_flags = []):
         cxx_compiler = CXX,
         compiler_type = CC_TYPE,
         linker = LINKER,
+        # We pass -g in dev builds, so GCC and Clang record the absolute
+        # checkout path in the debug info. This makes the object files
+        # differ across checkouts and prevents reuse of cached link results.
+        # Buck2 introduced remap_cwd to make those paths relative.
+        # https://github.com/meta/buck2/commit/3d334449198efb91b1137d38959ad98dcef5a066
+        remap_cwd = True,
         # Unlike most actions, C and C++ compiles don't leave uploading to
         # `buck2.default_allow_cache_upload`: they upload only if the toolchain
         # (or the target) says so. So the toolchain follows that config.
