@@ -232,7 +232,7 @@ OWN = r"buck-out/v2/art/root/(?:[0-9a-f]{16}/)?(?:[^ ]*/)?__([^/]+)__/(?:[0-9a-f
 
 SHORT_NAMES = [
     # A module's outputs: lib:A.Mid.abi, boot-cycle:Cyc.B.abi-boot.
-    (OWN + r"per-module-[^/]+/out/(.+)\.([a-z_]+(?:-boot)?)$", lambda m: "{}:{}.{}".format(m[1], m[2].replace("/", "."), m[3])),
+    (OWN + r"(?:__action___\d+__/inputs/\d+/)?per-module-[^/]+/out/(.+)\.([a-z_]+(?:-boot)?)$", lambda m: "{}:{}.{}".format(m[1], m[2].replace("/", "."), m[3])),
     (OWN + r"per-module-[^/]+/out$", lambda m: m[1] + ":out"),
     (OWN + r"db-early-[^/]+(/.*)?$", lambda m: m[1] + ":early"),
     (OWN + r"db-nolib-[^/]+(/.*)?$", lambda m: m[1] + ":nolib"),
