@@ -30,5 +30,6 @@ haskell_library(
     },
     compiler_flags = ["-O"],
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = "module",
 )

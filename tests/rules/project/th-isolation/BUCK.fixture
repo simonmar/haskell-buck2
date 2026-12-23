@@ -19,7 +19,7 @@ haskell_library(
     srcs = {"TI.A": "TI/A.hs"},
     packages = ["base", "template-haskell"],
     deps = [":state"],
-    splice_depends = [":state"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", ":state"],
     compile_granularity = "module",
 )
 
@@ -28,7 +28,7 @@ haskell_library(
     srcs = {"TI.B": "TI/B.hs"},
     packages = ["base", "template-haskell"],
     deps = [":state"],
-    splice_depends = [":state"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", ":state"],
     compile_granularity = "module",
 )
 
@@ -54,7 +54,7 @@ haskell_library(
     srcs = {"TI.Crash": "TI/Crash.hs"},
     packages = ["base", "template-haskell"],
     deps = [":crash-lib"],
-    splice_depends = [":crash-lib"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell", ":crash-lib"],
     compile_granularity = "module",
 )
 
@@ -62,5 +62,6 @@ haskell_library(
     name = "slow",
     srcs = {"TI.Slow": "TI/Slow.hs"},
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = "module",
 )

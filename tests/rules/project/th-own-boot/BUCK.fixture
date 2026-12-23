@@ -15,6 +15,7 @@ haskell_library(
     },
     boot_srcs = {"OB.B": "OB/B.hs-boot"},
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = COMPILE_GRANULARITY,
 )
 
@@ -28,5 +29,6 @@ haskell_library(
     },
     boot_srcs = {"OB.B": "OB/B.hs-boot"},
     packages = ["base", "template-haskell"],
+    splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = COMPILE_GRANULARITY,
 )
