@@ -235,6 +235,7 @@ def _cxx_toolchain_from_cxx_tools_info(ctx: AnalysisContext, cxx_tools_info: Cxx
             cpp_dep_tracking_mode = cpp_dep_tracking_mode,
             pic_behavior = pic_behavior,
             llvm_link = llvm_link,
+            remap_cwd = getattr(ctx.attrs, "remap_cwd", False),
             use_dep_files = True,
             runtime_dependency_handling = RuntimeDependencyHandling("no_symlink"),
         ),
@@ -271,6 +272,7 @@ system_cxx_toolchain = rule(
         "ranlib": attrs.option(attrs.string(), default = None),
         "rc_compiler": attrs.option(attrs.string(), default = None),
         "rc_flags": attrs.list(attrs.arg(), default = []),
+        "remap_cwd": attrs.bool(default = False),
         "strip": attrs.option(attrs.string(), default = None),
         "supports_content_based_paths": attrs.bool(default = False),
         "_cxx_tools_info": attrs.exec_dep(
