@@ -35,20 +35,16 @@ writeDepFiles r iface = do
   -- Without usages, the dep file would say the module read nothing, and it
   -- would never compile again.
   us <- maybe (throwGhcExceptionIO (ProgramError (modName ++ ": its interface records no usages, so its dep file can't say what it read: don't compile it with -fno-write-if-self-recomp"))) pure (usages iface)
-  -- Only the objects of the modules in this module's closure are inputs of
-  -- the compile, so a splice can't use a module that it reaches only
-  -- through a boot file (see Note [Template Haskell modules] in
-  -- compile_per_module.bzl). GHC might still find such a module's object in
-  -- the output directory, left by an earlier build, or the worker's session
-  -- might already hold the module's code. So we fail the compile if a
-  -- splice loaded such a module either way.
+  -- The interpreter may already hold code from an earlier splice.
+  -- Check that every home module GHC reports loading was an input
+  -- of this compile. See Note [Template Haskell modules], section 7,
+  -- in compile_per_module.bzl.
   outDir <- canonicalizePath (reqOutDir r)
   loaded <- fmap concat . forM us $ \u -> case usageFile u of
     Just path -> do
       ok <- doesFileExist path
-      -- Only the directory is canonicalized. A profiled compile's .dyn_o
-      -- files are links to the non-profiled compile's objects, so following
-      -- the link would take the path out of the output directory.
+      -- Keep the link's name here so that we can recover the module
+      -- name under -odir. We follow the link for the dep file below.
       c <- if ok then (</> takeFileName path) <$> canonicalizePath (takeDirectory path) else pure path
       pure [map (\ch -> if ch == '/' then '.' else ch) (dropExtension (makeRelative outDir c)) | (outDir ++ "/") `isPrefixOf` c]
     Nothing -> pure [moduleNameString m | Just m <- [usageLoadedModule u]]
