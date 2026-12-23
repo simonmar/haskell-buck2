@@ -29,6 +29,14 @@ haskell_binary(
     compile_granularity = COMPILE_GRANULARITY,
 )
 
+haskell_binary(
+    name = "with-c",
+    srcs = {"Main": "WithC.hs"},
+    packages = ["base"],
+    deps = [":th-internal-splice", "//c-lib:c-static"],
+    compile_granularity = COMPILE_GRANULARITY,
+)
+
 # The library again, linked statically only, so only its static compile
 # can make the dynamic object that GHC's internal interpreter loads for
 # P.Use's splice (see check_own_splices_static).

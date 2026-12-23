@@ -56,7 +56,13 @@
             targetPkgs = p: [ p.coreutils p.bash ];
             runScript = "bash";
           };
-          rules = ghc: withWorker: withExternal: pkgs.runCommandCC "rules-tests-${lib.optionalString withWorker "worker-"}${lib.optionalString withExternal "ext-"}${ghc}"
+          rules = ghc: withWorker: withExternal: rulesWith {
+            name = ghc;
+            compiler = pkgs.haskell.compiler.${ghc};
+            inherit withWorker withExternal;
+          };
+          rulesWith = { name, compiler, withWorker ? false, withExternal ? false, fullyStatic ? false }:
+            pkgs.runCommandCC "rules-tests-${lib.optionalString withWorker "worker-"}${lib.optionalString withExternal "ext-"}${name}"
             {
               nativeBuildInputs = testTools pkgs;
               BAZEL_REMOTE = "${pkgs.bazel-remote}/bin/bazel-remote";
@@ -75,7 +81,11 @@
             chmod -R u+w repo
             cd repo
             patchShebangs tests
-            ${fhs}/bin/rules-tests-fhs tests/rules/run.sh ${pkgs.haskell.compiler.${ghc}}/bin $TMPDIR/work
+            ${lib.optionalString fullyStatic ''
+              export PATH=${pkgs.pkgsMusl.stdenv.cc}/bin:$PATH
+              export STATIC_GMP=${pkgs.pkgsStatic.gmp}
+            ''}
+            ${fhs}/bin/rules-tests-fhs tests/rules/run.sh ${compiler}/bin $TMPDIR/work ${lib.optionalString fullyStatic "-- --only fully_static"}
             touch $out
           '';
         in
@@ -87,7 +97,14 @@
           { name = "rules-worker-${ghc}"; value = rules ghc true false; }
           { name = "rules-ext-${ghc}"; value = rules ghc false true; }
           { name = "rules-worker-ext-${ghc}"; value = rules ghc true true; }
-        ]) ghcs));
+        ]) ghcs)
+        // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          rules-fully-static = rulesWith {
+            name = "fully-static";
+            compiler = pkgs.pkgsMusl.haskell.compiler.ghc984Binary;
+            fullyStatic = true;
+          };
+        });
 
       devShells = forAllSystems (pkgs:
         let
