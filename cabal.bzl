@@ -20,7 +20,7 @@
 #         "kind": "library" | "executable" | "test-suite" | "benchmark",
 #         "name": str,                        # also the buck2 target name
 #         "exe_name": str,                    # executables only: the file name, if not the target name
-#         "srcs": {module: src},              # src: package-relative path | {"autogen": name} | {"provided": True}
+#         "srcs": {module: src},              # src: package-relative path | {"autogen": name} | {"provided": True} | {"hook_rule": name, "output": str}
 #         "boot_srcs": {module: str},         # the .hs-boot file of each module that has one (package-relative)
 #         "main_is": src,                     # not for libraries; module "Main", or C/C++ (see _foreign_main)
 #         "ghc_options": [str], "cpp_options": [str],
@@ -35,28 +35,44 @@
 #         "build_tools": [tool],              # the tools needed to build it
 #         "run_tools": [tool],                # the tools it needs on PATH when it runs (not for libraries)
 #         "splice_depends": [dep],  # the libraries whose code its splices run, if known (see haskell_library's splice_depends); otherwise all of its deps
-#         "c_sources": [str], "cc_options": [str],
-#         "cxx_sources": [str], "cxx_options": [str],
-#         "cmm_sources": [str],
-#         "asm_sources": [str], "asm_options": [str],
+#         "c_sources": [src], "cc_options": [str],
+#         "cxx_sources": [src], "cxx_options": [str],
+#         "cmm_sources": [src],
+#         "asm_sources": [src], "asm_options": [str],
 #         "include_dirs": [str], "pkgconfig": [str],
 #         "hsc_options": [str],               # defines for hsc2hs's C compiler (the platform)
 #         "install_includes": [install_include],  # libraries only: the headers that what is compiled against the library sees
 #         "exposed": bool,                    # False: the library's package isn't exposed (a library's)
 #         "generated_include_dirs": [str],    # headers that `./configure` generated (relative to the project root)
 #         "test_args": [str],                 # test-suites only
+#         "hook_rules": [hook_rule],          # the pre-build rules of the package's hooks (see hook_rule.bzl)
+#         "hook_rule_includes": {str: src},   # outputs of the rules that its compiles include, by the paths they're included by
 #       },
 #     ],
+#     "setup_hooks": {"main": str, "packages": [str]},  # build-type: Hooks only: how to build the hooks executable
 #   }
 #
-# An install_include is {"path": str, "src": str} for a header at that path
-# in the library's include directory, whose file in the package is "src".
-# One without "src" isn't in the package's sources. It is presumably among
+# An install_include is {"path": str, "src": src} for a header at that path
+# in the library's include directory: a file of the package, or an output
+# of one of the component's pre-build rules. One without "src" is neither. It is presumably among
 # the headers that `./configure` generated, which what is compiled against
 # the library finds in its generated_include_dirs.
 #
 # A tool is {"exe": str, "package": str} for an executable built by this
 # project, or {"exe": str, "external": True} for an installed one.
+#
+# A hook_rule is {"name": str, "command": str, "inputs": [input], "outputs":
+# [str]}. "name" is the name of its target, and "command" is the target of
+# its command, in the package's cabal-buck2/autogen directory. Its inputs and
+# outputs are files at paths relative to the package's directory. An input
+# is {"src": str} for a file of the package, or {"rule": str, "output": str}
+# for an output of another rule of the component. A "hook_rule" src (a
+# Haskell module, a C source or a header, say) is an output of one of the
+# component's rules.
+#
+# "setup_hooks" says how to build the hooks executable that runs the rules:
+# "main" is the autogen file of its Main module, and "packages" are the
+# packages that the package's SetupHooks.hs uses (its setup-depends).
 #
 # An "autogen" src names a file generated next to the sources, in the
 # package's cabal-buck2/autogen directory. A dep is {"package": str} for a
@@ -104,6 +120,7 @@ load("//buck2:version.bzl", "CABAL_BUCK2_VERSION")
 load("//buck2:cmm.bzl", "cmm_library")
 load("//buck2:cxx.bzl", "cxx_binary", "cxx_library")
 load("//buck2:headers.bzl", "headers_of", "install_include_dir")
+load("//buck2:hook_rule.bzl", "hook_rule")
 load("//buck2:haskell.bzl", "haskell_binary", "haskell_library", "haskell_test")
 load("//buck2:variant.bzl", "variant")
 load("//cabal-buck2:packages.bzl", "DATA_PACKAGES", "DEFAULTS", "OVERRIDES", "PACKAGES")
@@ -152,11 +169,51 @@ def _this_dir(spec):
 def _third_party_label(name):
     return "third-party-haskell//:" + name
 
+def _autogen_dir(pkg_dir):
+    return "cabal-buck2/autogen" if pkg_dir == "." else pkg_dir + "/cabal-buck2/autogen"
+
 def _src(pkg_dir, src):
     if type(src) == type({}):
-        autogen_dir = "cabal-buck2/autogen" if pkg_dir == "." else pkg_dir + "/cabal-buck2/autogen"
-        return _label(autogen_dir, src["autogen"])
+        if "hook_rule" in src:
+            return _hook_rule_output(src["hook_rule"], src["output"])
+        return _label(_autogen_dir(pkg_dir), src["autogen"])
     return src
+
+def _hook_rule_output(rule, output):
+    return ":{}[{}]".format(rule, output)
+
+def _setup_hooks(spec, pkg_dir):
+    # The hooks executable of a package with build-type: Hooks, built from
+    # its SetupHooks.hs. It runs the package's pre-build rules.
+    hooks = spec.get("setup_hooks")
+    if not hooks:
+        return
+    haskell_binary(
+        name = "setup-hooks",
+        srcs = {
+            "Main": _label(_autogen_dir(pkg_dir), hooks["main"]),
+            "SetupHooks": "SetupHooks.hs",
+        },
+        packages = hooks["packages"],
+    )
+
+def _hook_rules(c, pkg_dir):
+    # A target for each of the component's pre-build rules.
+    for r in c.get("hook_rules", []):
+        srcs = {}
+        for i in r["inputs"]:
+            if "src" in i:
+                srcs[i["src"]] = i["src"]
+            else:
+                srcs[i["output"]] = _hook_rule_output(i["rule"], i["output"])
+        hook_rule(
+            name = r["name"],
+            command = _label(_autogen_dir(pkg_dir), r["command"]),
+            hooks = ":setup-hooks",
+            srcs = srcs,
+            outputs = r["outputs"],
+            tools = _build_tool_depends(c.get("build_tools", [])),
+        )
 
 def _provided(src):
     return type(src) == type({}) and src.get("provided", False)
@@ -227,7 +284,22 @@ def _include_dirs(c, pkg_dir):
     # their paths from the project root, which is where the compilers run.
     # Their headers aren't inputs. A directory outside the project
     # (`/usr/include`, say) is the system's.
+    #
+    # The outputs of the component's pre-build rules that its compiles can
+    # include are in a directory of their own, at the paths they are included
+    # by. Cabal puts the directories that the rules write them to ahead of
+    # the include directories.
     flags = []
+    hook_rule_includes = c.get("hook_rule_includes", {})
+    if hook_rule_includes:
+        name = c["name"] + "-hook-rule-include"
+        native.filegroup(
+            name = name,
+            srcs = {path: _src(pkg_dir, src) for path, src in hook_rule_includes.items()},
+            copy = False,
+            visibility = ["PUBLIC"],
+        )
+        flags.append("-I$(location :{})".format(name))
     for i, d in enumerate(c.get("include_dirs", [])):
         d = paths.normalize(d)
         if d.startswith("/"):
@@ -252,7 +324,7 @@ def _include_dirs(c, pkg_dir):
         flags.append("-I$(location :{})".format(name))
     return flags + ["-I" + d for d in c.get("generated_include_dirs", [])]
 
-def _install_include_dir(c):
+def _install_include_dir(c, pkg_dir):
     # Makes the library's include directory as Cabal installs it, with only
     # its install-includes (see install_include_dir()), and returns its
     # label. Returns None for a component without install-includes.
@@ -269,7 +341,7 @@ def _install_include_dir(c):
     generated = [h for h in install if "src" not in h]
     install_include_dir(
         name = name,
-        srcs = {h["path"]: h["src"] for h in install if "src" in h},
+        srcs = {h["path"]: _src(pkg_dir, h["src"]) for h in install if "src" in h},
         exported_include_dirs = c.get("generated_include_dirs", []) if generated else [],
         visibility = ["PUBLIC"],
     )
@@ -426,7 +498,7 @@ _NO_PIC = select({
 
 def _cxx_library(c, pkg_dir, pkgconfig_seen):
     # Returns the labels the Haskell rule must additionally depend on.
-    srcs = list(c.get("c_sources", [])) + list(c.get("cxx_sources", [])) + list(c.get("asm_sources", []))
+    srcs = _foreign_srcs(c, pkg_dir)
     if not srcs:
         return []
     kwargs = _cxx_kwargs(c, pkgconfig_seen, srcs)
@@ -457,6 +529,11 @@ def _cxx_library(c, pkg_dir, pkgconfig_seen):
     kwargs["use_archive"] = False
     cxx_library(name = name, **kwargs)
     return [":" + name]
+
+def _foreign_srcs(c, pkg_dir):
+    # The component's C, C++ and assembly sources.
+    srcs = c.get("c_sources", []) + c.get("cxx_sources", []) + c.get("asm_sources", [])
+    return [_src(pkg_dir, src) for src in srcs]
 
 # The extensions by which Cabal recognises a C or C++ main-is.
 _FOREIGN_MAIN_EXTENSIONS = [".c", ".cpp", ".cxx", ".c++"]
@@ -489,7 +566,7 @@ def _cxx_binary(c, pkg_dir, pkgconfig_seen, overrides):
             c["main_is"],
             " or ".join(unsupported),
         ))
-    srcs = [c["main_is"]] + list(c.get("c_sources", [])) + list(c.get("cxx_sources", [])) + list(c.get("asm_sources", []))
+    srcs = [c["main_is"]] + _foreign_srcs(c, pkg_dir)
     kwargs = _cxx_kwargs(c, pkgconfig_seen, srcs)
     kwargs["name"] = c["name"]
     if "exe_name" in c:
@@ -510,7 +587,7 @@ def _cmm_library(c, spec):
     name = c["name"] + "-cmm"
     cmm_library(
         name = name,
-        srcs = list(c["cmm_sources"]),
+        srcs = [_src(pkg_dir, src) for src in c["cmm_sources"]],
         flags = _haskell_flags(c, pkg_dir, list(spec.get("ghc_options", []))),
         visibility = ["PUBLIC"],
     )
@@ -707,12 +784,14 @@ def cabal_targets(spec, defaults = {}, overrides = {}, transform = None, rules =
     project_overrides = OVERRIDES.get(spec["package"]["name"], {})
     all_defaults = [DEFAULTS.get("*", {}), DEFAULTS.get(spec["package"]["name"], {}), defaults]
     pkgconfig_seen = {}
+    _setup_hooks(spec, pkg_dir)
     for c in spec["components"]:
-        c = dict(c, _include_flags = _include_dirs(c, pkg_dir), _install_include_dir = _install_include_dir(c))
+        c = dict(c, _include_flags = _include_dirs(c, pkg_dir), _install_include_dir = _install_include_dir(c, pkg_dir))
         if _foreign_main(c):
             _cxx_binary(c, pkg_dir, pkgconfig_seen, _merge(project_overrides.get(c["name"], {}), overrides.get(c["name"], {})))
             continue
         kind = c["kind"]
+        _hook_rules(c, pkg_dir)
         helpers = _cxx_library(c, pkg_dir, pkgconfig_seen) + _cmm_library(c, spec)
         kwargs = _haskell_kwargs(c, spec, helpers)
 

@@ -1,0 +1,11 @@
+# The macros header of each component, the Main module of the hooks
+# executable, and the commands of the pre-build rules, as `cabal buck2` would
+# generate them.
+
+export_file(name = "cabal-hooks-cabal-macros", src = "cabal_macros.h", visibility = ["PUBLIC"])
+export_file(name = "gentool-cabal-macros", src = "cabal_macros.h", visibility = ["PUBLIC"])
+export_file(name = "cabal-hooks-total-cabal-macros", src = "cabal_macros.h", visibility = ["PUBLIC"])
+export_file(name = "setup-hooks-main", src = "setup-hooks/Main.hs", out = "Main.hs", visibility = ["PUBLIC"])
+export_file(name = "lib-rule-gen-command", src = "hook-rules/lib-rule-gen.bin", visibility = ["PUBLIC"])
+export_file(name = "lib-rule-count-command", src = "hook-rules/lib-rule-count.bin", visibility = ["PUBLIC"])
+export_file(name = "lib-rule-cgen-command", src = "hook-rules/lib-rule-cgen.bin", visibility = ["PUBLIC"])
