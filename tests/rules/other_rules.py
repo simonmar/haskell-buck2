@@ -165,6 +165,25 @@ def check_static_dep_of_shared(st):
                        not unprofiled)
 
 
+def check_fully_static(st):
+    """A splice runs during the build and the executable calls a C function.
+    Opt mode links the Haskell libraries statically. The system linker needs
+    -static as well to link libc and GMP statically."""
+    gmp = os.environ.get("STATIC_GMP")
+    if not gmp:
+        raise Skipped("needs the musl toolchain and static GMP")
+    flags = "haskell.linker_flags=-optl-static -L" + gmp + "/lib"
+    for c in COMPILES:
+        target = configured("//th-internal-splice:with-c", c, mode="opt")
+        binary = build(target, "-c", flags, "--show-full-simple-output").stdout.strip()
+        libraries = _needed_libraries(binary)
+        expect("{} needs shared libraries: {}".format(target, libraries), not libraries)
+        headers = subprocess.run(["readelf", "-l", binary], capture_output=True, text=True, check=True).stdout
+        expect("{} has a dynamic loader".format(target), "INTERP" not in headers)
+        out = subprocess.run([binary], capture_output=True, text=True, check=True).stdout.strip()
+        expect("{} should print (42,5), got {}".format(target, out), out == "(42,5)")
+
+
 def _needed_libraries(binary):
     """The names of the shared libraries that the binary needs."""
     if sys.platform == "darwin":
