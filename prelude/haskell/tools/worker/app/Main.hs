@@ -12,6 +12,7 @@ import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Char8 as B8
 import qualified Data.Map.Strict as M
 import GHC.Fingerprint (getFileHash)
+import Data.List (isSuffixOf)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (BufferMode (..), hPutStrLn, hSetBuffering, stderr)
@@ -78,6 +79,9 @@ persistent path = do
           let v = (args, '@' : show hash)
           sum (map length args) `seq` pure (M.insert file v m, v)
       expand arg = case arg of
+        -- Each interface map belongs to a single compile. Caching these
+        -- would retain every module's transitive closure for the whole build.
+        '@' : file | ".interfaces" `isSuffixOf` file -> expandResponse [arg]
         '@' : file -> fst <$> response file
         _ -> pure [arg]
       keyArg arg = case arg of
@@ -118,12 +122,12 @@ persistent path = do
 
 -- Note [Response files]
 --
--- The rules pass a target's package flags and its dependencies' interface
--- directories in response files, which are the same for every module of
--- the target. With hundreds of dependencies they hold thousands of
--- arguments, which take several milliseconds to expand. So the worker
--- expands each file once, which is safe because a worker lives for one
--- build, and buck2 doesn't change a file during a build.
+-- Modules with the same package flags share response files for those
+-- flags and their dependencies' interface directories. With hundreds of
+-- dependencies these files hold thousands of arguments and take several
+-- milliseconds to expand. The worker can expand each shared file once
+-- because buck2 doesn't change a file during a build and the worker lives
+-- for one build.
 --
 -- Comparing the expanded session flags on every request would be slow too.
 -- The session key pairs the target with its session flags. We replace each

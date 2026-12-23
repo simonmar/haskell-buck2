@@ -31,7 +31,7 @@ writeDepFiles r iface = do
   -- A module that is only imported {-# SOURCE #-} is listed as its boot
   -- file's .abi-boot.
   let direct = [(gwib_mod d, gwib_isBoot d) | (_, d) <- map directDep (Set.toList (dep_direct_mods (mi_deps iface)))]
-      ext m = if (m, IsBoot) `elem` direct && (m, NotBoot) `notElem` direct then "abi-boot" else "abi"
+      bootSuffix m = if (m, IsBoot) `elem` direct && (m, NotBoot) `notElem` direct then "-boot" else ""
   -- Without usages, the dep file would say the module read nothing, and it
   -- would never compile again.
   us <- maybe (throwGhcExceptionIO (ProgramError (modName ++ ": its interface records no usages, so its dep file can't say what it read: don't compile it with -fno-write-if-self-recomp"))) pure (usages iface)
@@ -56,18 +56,23 @@ writeDepFiles r iface = do
   unless (null reached) $
     throwGhcExceptionIO (ProgramError (modName ++ ": a splice ran code of " ++ unwords reached ++ ", which " ++ modName ++ " reaches only through hs-boot files, and per_module doesn't support that: build the target with compile_granularity = \"target\""))
   entries <- fmap concat . forM us $ \u -> case u of
-    UsageHomeModule{usg_mod_name = m} -> existing [reqOutDir r </> modFile m <.> ext m]
-    _ | Just m <- usageLoadedModule u -> existing [reqOutDir r </> modFile m <.> "abi"]
+    UsageHomeModule{usg_mod_name = m} -> homeAbi (moduleNameString m) (bootSuffix m)
+    _ | Just m <- usageLoadedModule u -> homeAbi (moduleNameString m) ""
     -- Looked up by its unit as well as its name, since a module of another
     -- unit may have the same name.
-    UsagePackageModule{usg_mod = m} -> firstExisting (concat [[d </> modFile (moduleName m) <.> "abi", d </> modFile (moduleName m) <.> reqHisuf r] | d <- M.findWithDefault [] (unitString (moduleUnit m)) unitHidirs])
+    UsagePackageModule{usg_mod = m} ->
+      let unit = unitString (moduleUnit m)
+          name = moduleName m
+       in case M.lookup (unit, moduleNameString name) (reqInterfaces r) of
+            Just files -> pure [abiPath files]
+            Nothing -> firstExisting (concat [[d </> modFile name <.> "abi", d </> modFile name <.> reqHisuf r] | d <- M.findWithDefault [] unit unitHidirs])
     _ | Just path <- usageFile u -> do
       -- Files outside the project (the libraries of GHC's own package db)
       -- aren't inputs of the action.
       ok <- doesFileExist path
       if ok then (\c -> [c | isUnder cwd c]) <$> canonicalizePath path else pure []
     _ -> pure []
-  self <- if reqBoot r then pure [] else existing [reqOutDir r </> reqModPath r <.> "abi-boot"]
+  self <- if reqBoot r then pure [] else homeAbi modName "-boot"
   -- A prebuilt library's import directory is a link out of the project, so
   -- its interfaces are listed by their paths through the link, which are
   -- what the action's inputs name.
@@ -78,8 +83,11 @@ writeDepFiles r iface = do
   writeFile (reqDepfile r) (unlines rel)
   where
     modName = map (\c -> if c == '/' then '.' else c) (reqModPath r)
-    modFile = map (\c -> if c == '.' then '/' else c) . moduleNameString
-    existing = filterM doesFileExist
+    modFile = modulePath . moduleNameString
+    modulePath = map (\c -> if c == '.' then '/' else c)
+    homeAbi name suffix = case M.lookup (reqHomeUnit r, name ++ suffix) (reqInterfaces r) of
+      Just files -> pure [abiPath files]
+      Nothing -> filterM doesFileExist [reqHidir r </> modulePath name <.> ("abi" ++ suffix)]
     firstExisting paths = case paths of
       p : rest -> doesFileExist p >>= \ok -> if ok then pure [p] else firstExisting rest
       [] -> pure []

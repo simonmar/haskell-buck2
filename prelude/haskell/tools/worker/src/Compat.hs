@@ -8,6 +8,7 @@
 module Compat
   ( analyseTargets
   , sharedFileHashes
+  , cacheInterface
   , withFileHashes
   , emptyHome
   , withModuleGraph
@@ -31,7 +32,13 @@ import Control.Concurrent.MVar (MVar, newMVar)
 #endif
 
 import GHC
-import GHC.Unit.Finder (initFinderCache)
+import GHC.Driver.Config.Finder (initFinderOpts)
+import GHC.Unit.Finder (addModuleToFinder, initFinderCache, mkHiOnlyModLocation)
+#if MIN_VERSION_ghc(9,12,0) && !MIN_VERSION_ghc(9,14,0)
+import GHC.Unit.Types (GenWithIsBoot (..))
+#elif MIN_VERSION_ghc(9,14,0)
+import GHC.Types.SourceFile (HscSource (HsSrcFile))
+#endif
 import GHC.Unit.Finder.Types (FinderCache (..))
 import GHC.Driver.Main (initModDetails)
 import GHC.Unit.Home.ModInfo (HomeModInfo (..), HomeModLinkable)
@@ -103,13 +110,34 @@ sharedFileHashes = do
   pure fc
 #endif
 
--- | Make a session's finder cache (the second argument) use the shared file
+-- | Make a compile's finder cache (the second argument) use the shared file
 -- hashes of the first, which 'sharedFileHashes' made, instead of its own.
 withFileHashes :: FinderCache -> FinderCache -> FinderCache
 #if MIN_VERSION_ghc(9,12,0)
 withFileHashes shared fc = fc{lookupFileCache = lookupFileCache shared}
 #else
 withFileHashes shared fc = fc{fcFileCache = fcFileCache shared}
+#endif
+
+-- | Seed a private finder cache before the compile starts. Let GHC derive
+-- the object paths from -odir and the module name, as for an ordinary lookup.
+cacheInterface :: FinderCache -> DynFlags -> Module -> FilePath -> FilePath -> IO ()
+cacheInterface cache flags key hi dyn =
+#if MIN_VERSION_ghc(9,14,0)
+  addModuleToFinder cache key location HsSrcFile
+#elif MIN_VERSION_ghc(9,12,0)
+  addModuleToFinder cache (GWIB key NotBoot) location
+#else
+  addModuleToFinder cache key location
+#endif
+  where
+    location = setLocationFile HiFile hi (setLocationFile DynHiFile dyn base)
+    base = mkHiOnlyModLocation (initFinderOpts flags) mempty mempty mempty basename
+    name = moduleNameSlashes (moduleName key)
+#if MIN_VERSION_ghc(9,12,0)
+    basename = unsafeEncodeUtf name
+#else
+    basename = name
 #endif
 
 -- | Give the environment an empty home package table of its own. Before
