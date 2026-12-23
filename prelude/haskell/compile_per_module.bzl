@@ -368,7 +368,7 @@ def _splice_objects(ctx: AnalysisContext, out_dir: str, nodes: list, o_of: dict,
 # of the rules reports the mismatch rather than misreading the request. When
 # either the request or the worker's outputs change, bump this and the
 # version in tools/ghc-api/Contract.hs.
-_WORKER_CONTRACT = "9"
+_WORKER_CONTRACT = "10"
 
 # The dynamic output of a per-module compile. It runs once the deps tool has
 # written the module graph. It registers a compile action for each node,
@@ -625,6 +625,9 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             "--request",
             "--contract",
             _WORKER_CONTRACT,
+            # See Note [What the worker can share].
+            "--target",
+            "{}:{}".format(s.label.raw_target(), compile_id),
             "--libdir",
             libdir.read_string().strip(),
             "--depfile",
@@ -1685,15 +1688,15 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #
 # A module's action sends the same request whether or not there is a
 # worker. The request goes either to the worker, or to the compile tool,
-# which runs it as one `ghc -c`. It holds the module's source, the libdir
-# of the GHC that compiles it, and the compile's flags. The flags come in
-# two parts:
+# which runs it as one `ghc -c`. The request identifies the target and
+# the way it is built. It also gives the module's source, GHC's libdir
+# and two sets of flags.
 #
 # - The session flags are the same for all of the target's modules that run
 #   no Template Haskell. Its Template Haskell modules have session flags of
 #   their own, because their package dbs differ (see Note [Libraries of the
-#   early package dbs]). The worker keeps a session for each distinct set of
-#   session flags.
+#   early package dbs]). For each target and way, the worker keeps a
+#   session for each distinct set of session flags.
 # - The module flags are the module's own. The worker uses only the output
 #   flags among them: -o, -ohi, -dyno, -dynohi, -hiedir and -stubdir.
 #
@@ -1756,6 +1759,24 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # limit of its own. buck2's -j already limits the actions that run in workers,
 # along with all the others, and a lower limit for each worker would only hold
 # back a target's modules.
+
+# Note [What the worker can share]
+#
+# - The worker keeps a session for each target and set of session flags.
+#   A target can need several sessions because a splice needs extra
+#   package flags. The worker counts completed modules across those
+#   sessions so it can drop them all when the target finishes. The
+#   request's --target pairs the target label with the compile identifier
+#   (for example, static or shared). Otherwise a static compile of A would
+#   count towards a separate shared build of A. Two compiles can use the
+#   same object search directory (-odir) and write different files (-o).
+#
+# - One-shot sessions can share interfaces even across targets when
+#   GHC reads them with the same flags. Two build configurations can
+#   give A the same unit id and module name but different interfaces.
+#   The toolchain makes a separate WorkerInfo for each configuration,
+#   so those interfaces never meet in the same process. See Note
+#   [The flags an interface is read with] in tools/worker/src/Session.hs.
 
 # Note [Data files of splices]
 #

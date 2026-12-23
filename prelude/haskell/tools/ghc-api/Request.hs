@@ -10,7 +10,7 @@ import Contract (contract)
 -- action's arguments (see Note [The persistent worker] in
 -- compile_per_module.bzl):
 --
--- > --request --contract V --libdir LIBDIR --depfile DEP --abi ABI
+-- > --request --contract V --target TARGET --libdir LIBDIR --depfile DEP --abi ABI
 -- >   --module Foo/Bar --source Foo/Bar.hs --outdir OUT --hisuf SUF [--boot]
 -- >   --hidir DIR [--unit-hidir=UNIT=DIR]... [--srcroot=SRCS]... [--mkdir=DIR]...
 -- >   [--data-dir=VAR=DIR]... [--loadable=MODULE]...
@@ -27,7 +27,8 @@ import Contract (contract)
 -- the compile tool run GHC's code in-process, and that code reads GHC's
 -- settings and package database from the libdir.
 data Request = Request
-  { reqLibdir :: FilePath
+  { reqTarget :: String -- the target label and the way it is being built
+  , reqLibdir :: FilePath
   , reqDepfile :: FilePath
   , reqAbi :: FilePath
   , reqDiagnostics :: FilePath -- where to write the compile's messages, such as warnings
@@ -64,6 +65,7 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
     | otherwise -> Left ("this program takes version " ++ contract ++ " of the rules' requests, but the rules sent version " ++ v ++ ": build it from the same version of the rules")
   _ -> Left "the request names no version: build this program from the same version of the rules"
   where
+    go r ("--target" : v : rest) = go r{reqTarget = v} rest
     go r ("--libdir" : v : rest) = go r{reqLibdir = v} rest
     go r ("--depfile" : v : rest) = go r{reqDepfile = v} rest
     go r ("--abi" : v : rest) = go r{reqAbi = v} rest
@@ -75,6 +77,7 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
     go r ("--hisuf" : v : rest) = go r{reqHisuf = v} rest
     go r ("--boot" : rest) = go r{reqBoot = True} rest
     go r ("--" : compiler : rest)
+      | null (reqTarget r) = Left "the request names no target (--target)"
       | null (reqLibdir r) = Left "the request names no libdir (--libdir)"
       | null (reqDiagnostics r) = Left "the request names no diagnostics file (--diagnostics)"
       | null (reqHidir r) = Left "the request names no interface directory (--hidir)"
@@ -103,7 +106,8 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
     go _ [] = Left "the request has no compiler command"
     empty =
       Request
-        { reqLibdir = ""
+        { reqTarget = ""
+        , reqLibdir = ""
         , reqDepfile = ""
         , reqAbi = ""
         , reqDiagnostics = ""

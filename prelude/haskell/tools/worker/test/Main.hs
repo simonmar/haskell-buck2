@@ -76,7 +76,7 @@ main = do
              , testCase "drops a target's session once its modules are all compiled" $ getW >>= \w -> finishedDrop w ghc
              , testCase "never finishes a target whose analysis failed" $ getW >>= \w -> unanalysed w ghc
              , testCase "reads the interfaces a module imports as ghc -c does with its OPTIONS_GHC" $ getW >>= \w -> pragmaFlags w ghc
-             , testCase "refuses to compile a module twice" $ getW >>= compilesOnce
+             , testCase "compiles a module once per target even when object directories change" $ getW >>= compilesOnce
              , testCase "compilation order does not affect objects with generated C and C++" $ getW >>= foreignSources
              , testCase "makes the same object as the compile tool's ghc -c" $ getW >>= \w -> sameAsTool w ghc libdir
              ]
@@ -134,7 +134,7 @@ idleDrop w ghc = do
   pkg <- targetOf w ghc "lru" [("A", plain'), ("B", plain)]
   (code, err) <- twSendIn w pkg (req "F.A" "F/A"){extraFlags = ["-this-unit-id", pkg]}
   assertBool ("a module compiles: " ++ err) (code == 0)
-  finished <- or <$> mapM (finishedIn w) ["ext/out", "lru/out"]
+  finished <- or <$> mapM (finishedIn w) ["ext", "lru"]
   assertBool "neither target is finished" (not finished)
   -- The worker tells the interpreter to stop, but the process stops in its
   -- own time, so we wait for it.
@@ -159,11 +159,11 @@ finishedDrop w ghc = do
   pkg <- targetOf w ghc "two" [("A", splicing), ("B", plain)]
   (aCode, aErr) <- twSendIn w pkg (req "F.A" "F/A"){extraFlags = externalFlags pkg}
   assertBool ("a target's first module compiles: " ++ aErr) (aCode == 0)
-  early <- finishedIn w (pkg </> "out")
+  early <- finishedIn w pkg
   assertBool "a target with a module left isn't finished" (not early)
   (bCode, bErr) <- twSendIn w pkg (req "F.B" "F/B"){extraFlags = externalFlags pkg}
   assertBool ("a target's last module compiles: " ++ bErr) (bCode == 0)
-  finished <- finishedIn w (pkg </> "out")
+  finished <- finishedIn w pkg
   assertBool "a target whose modules are all compiled is finished" finished
   stopped <- poll 300 (null <$> interpreters (twDir w))
   assertBool "a finished target's external interpreter has stopped" stopped
@@ -177,7 +177,7 @@ unanalysed w ghc = do
   pkg <- targetOf w ghc "bad" [("A", splicing), ("Bad", "module F.Bad where\nimport\n")]
   (code, err) <- twSendIn w pkg (req "F.A" "F/A"){extraFlags = externalFlags pkg}
   assertBool ("a module beside one that doesn't parse compiles: " ++ err) (code == 0)
-  finished <- finishedIn w (pkg </> "out")
+  finished <- finishedIn w pkg
   assertBool "a target whose analysis failed isn't finished" (not finished)
 
 -- | Sources for targetOf's modules. `splicing` is an F.A with a splice,
@@ -235,11 +235,9 @@ targetOf w ghc name modules = do
   forM_ modules $ \(m, src) -> writeFile (dir </> "src/F" </> m <.> "hs") src
   pure name
 
--- | Whether the worker's log says that the target with the given output
--- directory is finished. The directory is relative to the worker's
--- directory, as the requests name it.
-finishedIn :: TestWorker -> FilePath -> IO Bool
-finishedIn w out = elem (B8.pack ("buck2-ghc-worker: " ++ out ++ " finished")) . B8.lines <$> B.readFile (twDir w </> "worker.log")
+-- | Whether the worker's log says that the target is finished.
+finishedIn :: TestWorker -> String -> IO Bool
+finishedIn w target = elem (B8.pack ("buck2-ghc-worker: " ++ target ++ ":static finished")) . B8.lines <$> B.readFile (twDir w </> "worker.log")
 
 die' :: String -> IO a
 die' msg = hPutStrLn stderr msg >> exitFailure
@@ -253,6 +251,8 @@ data Req = Req
   , modPath :: String
   , boot :: Bool
   , reqContract :: String
+  , variant :: String
+  , objectDir :: Maybe FilePath
   , extraFlags :: [String]
   , compiler :: Maybe String -- a GHC to name instead of the test's
   , libdirOf :: Maybe String -- a libdir to name instead of the test's GHC's
@@ -266,8 +266,9 @@ data Req = Req
 argv :: FilePath -> String -> FilePath -> Req -> [String]
 argv pkg ghc libdir r =
   [ "--request", "--contract", reqContract r, "--libdir", fromMaybe libdir (libdirOf r)
+  , "--target", pkg ++ ":" ++ variant r
   , "--depfile", pkg </> "dep" </> node r <.> "dep", "--abi", abi, "--diagnostics", pkg </> "diag" </> node r <.> "diag", "--module", modPath r, "--source", src
-  , "--outdir", out, "--hidir", out, "--hisuf", "hi"
+  , "--outdir", fromMaybe out (objectDir r), "--hidir", out, "--hisuf", "hi"
   ] ++ ["--boot" | boot r] ++ ["--loadable=" ++ m | m <- loadable r]
   ++ ["--srcroot=" ++ pkg </> "src", "--mkdir=" ++ pkg </> "stubs" </> node r]
   ++ ["--", fromMaybe ghc (compiler r), "-hide-all-packages", "-package", "base", "-package-db", pkg </> "db", "-package", "p", "-fforce-recomp"] ++ determinism ++ extraFlags r
@@ -281,7 +282,7 @@ argv pkg ghc libdir r =
     abi = out </> modPath r <.> ("abi" ++ suffix)
 
 req :: String -> String -> Req
-req n m = Req n m False contract [] Nothing Nothing []
+req n m = Req n m False contract "static" Nothing [] Nothing Nothing []
 
 -- | Make a package (see makePackage) in a new temporary directory, named
 -- after the given string, and return the directory.
@@ -799,8 +800,10 @@ otherLibdir send = do
 compilesOnce :: TestWorker -> IO ()
 compilesOnce w = do
   twRestart w
-  compiledIn (sendOwn w) (twDir w) (req "T.E" "T/E")
-  (code, err) <- sendOwn w (req "T.E" "T/E")
+  let request = req "T.E" "T/E"
+  compiledIn (sendOwn w) (twDir w) request
+  compiledIn (sendOwn w) (twDir w) request{variant = "shared"}
+  (code, err) <- sendOwn w request{objectDir = Just "another-directory"}
   assertBool ("a second compile of a module is refused: " ++ show code ++ " " ++ err) (code /= 0 && "already compiled" `isInfixOf` err)
 
 -- | The worker makes the same object as the compile tool, which runs `ghc`

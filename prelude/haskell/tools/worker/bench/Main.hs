@@ -482,16 +482,14 @@ viaWorker dir worker rts ghc n common settings w edit = do
 workerRequest :: String -> FilePath -> [String] -> Target -> String -> [String]
 workerRequest ghc libdir common t name =
   [ "--request", "--contract", contract, "--libdir", libdir
+  , "--target", if null (tDir t) then "main" else tDir t
   , "--depfile", tDir t </> "dep" </> name <.> "dep", "--abi", outDir t </> name <.> "abi", "--diagnostics", outDir t </> name <.> "diag", "--module", name, "--source", tDir t </> "src" </> name <.> "hs"
   , "--outdir", outDir t, "--hidir", outDir t, "--hisuf", "hi", "--srcroot=" ++ tDir t </> "src"]
   ++ ["--", ghc] ++ compileFlags common t ++ ["-fforce-recomp", "--"] ++ compileArgs t name
 
--- | The directory that a target's compiles write to. It follows the layout
--- of buck2's output directories, which the worker uses to tell which
--- targets' one-shot sessions can share the interfaces they read (see
--- 'interfaceKey' in Session).
+-- | The directory that a target's compiles write to.
 outDir :: Target -> FilePath
-outDir t = "buck-out" </> "v2" </> "art" </> "bench" </> "0" </> tDir t </> "out"
+outDir t = tDir t </> "out"
 
 -- | compileFlags are the flags that all of a target's compiles share, as the
 -- rules give them. compileArgs are the arguments for one module's compile:
