@@ -1,6 +1,5 @@
--- | The worker's sessions. The worker keeps a GHC session for each set of
--- session flags, compiles each request in the session for its flags, and
--- decides when to drop sessions. See Note [How the worker works].
+-- | The worker keeps a GHC session for each target and set of session
+-- flags. See Note [How the worker works].
 module Worker (Worker, withWorker, compileRequest, shutdown) where
 
 import Control.Concurrent (forkIO, getNumCapabilities)
@@ -33,17 +32,18 @@ import Compat (sharedFileHashes)
 import Request
 import Session
 
--- | The state of the worker. It holds the worker's sessions, one for each
--- set of session flags (see Note [How the worker works]). A session is made
--- when the first request with its flags arrives. It keeps the interfaces it
+type SessionKey = (String, [String])
+
+-- | The worker makes a session when the first request for its target and
+-- flags arrives (see Note [How the worker works]). It keeps the interfaces it
 -- has read until the worker drops it (see Note [Dropping the idle
 -- sessions]).
 data Worker = Worker
   { wCompiler :: String -- the GHC that the requests name
   , wLibdir :: FilePath -- the libdir that the requests name
-  , wSessions :: MVar (M.Map [String] Entry) -- the sessions, by their requests' session keys (see compileRequest)
+  , wSessions :: MVar (M.Map SessionKey Entry) -- the sessions, by their requests' session keys (see compileRequest)
   , wMaxSessions :: Int -- how many sessions to keep, counting those in use and those idle (BUCK2_GHC_WORKER_SESSIONS)
-  , wCompiled :: MVar (M.Map FilePath (Set.Set Node)) -- for each target, keyed by its output directory, the modules compiled so far
+  , wCompiled :: MVar (M.Map String (Set.Set Node)) -- the modules compiled so far for each target
   , wVerbose :: Bool -- whether to log each compile and each session made or dropped (BUCK2_GHC_WORKER_VERBOSE)
   , wFiles :: FinderCache -- holds the file hashes that the sessions share (see Note [Hashing the libraries] in Session)
   , wNames :: NameCache -- the name cache that the sessions share (see Note [One name cache for all the sessions] in Session)
@@ -98,7 +98,7 @@ foreign import ccall unsafe "initLinker_" initLinker :: CInt -> IO ()
 -- the least recently used of the other idle sessions is removed. It returns
 -- the map that is left, and the removed sessions, which the caller must end.
 -- See Note [Dropping the idle sessions].
-dropIdle :: Worker -> M.Map [String] Entry -> (M.Map [String] Entry, [Entry])
+dropIdle :: Worker -> M.Map SessionKey Entry -> (M.Map SessionKey Entry, [Entry])
 dropIdle w m = (foldr M.delete m (map fst gone), map snd gone)
   where
     (finished, idle) = partition (eFinished . snd) (sortOn (eLastDone . snd) (M.toList (M.filter ((== 0) . eInFlight) m)))
@@ -109,18 +109,16 @@ dropIdle w m = (foldr M.delete m (map fst gone), map snd gone)
 -- finished, so that they are dropped when idle. A target whose dependency
 -- analysis failed is never finished, since there is no list of its modules
 -- to count against.
-compiledIn :: Worker -> GhcSession -> Node -> IO ()
-compiledIn w s n = mask_ $ do
-  let target = gsOutDir s
+compiledIn :: Worker -> String -> GhcSession -> Node -> IO ()
+compiledIn w target s n = mask_ $ do
   finished <- modifyMVar (wCompiled w) $ \m -> do
     let done = Set.insert n (M.findWithDefault Set.empty target m)
     pure (M.insert target done m, maybe False (`Set.isSubsetOf` done) (gsModules s))
   when finished $ do
-    uninterruptibleMask_ $ modifyMVar_ (wSessions w) $ traverse $ \e -> do
-      made <- tryReadMVar (eSession e)
-      pure $ case made of
-        Just (Right s') | gsOutDir s' == target -> e{eFinished = True}
-        _ -> e
+    let finish (name, _) entry
+          | name == target = entry{eFinished = True}
+          | otherwise = entry
+    uninterruptibleMask_ $ modifyMVar_ (wSessions w) (pure . M.mapWithKey finish)
     when (wVerbose w) $ hPutStrLn stderr ("buck2-ghc-worker: " ++ target ++ " finished")
 
 -- | End the dropped sessions in a thread of their own, so that the request
@@ -162,7 +160,7 @@ shutdown w = do
 -- make it again. If the request that is making the session is cancelled
 -- instead, one of the waiting requests makes it again, and the others wait
 -- for that one.
-withSession :: Worker -> [String] -> Request -> (GhcSession -> IO a) -> IO a
+withSession :: Worker -> SessionKey -> Request -> (GhcSession -> IO a) -> IO a
 withSession w key r k = mask $ \restore -> do
   -- Asynchronous exceptions are masked here, except while the session is
   -- being made and while it is used. If a request were cancelled anywhere
@@ -220,15 +218,15 @@ withSession w key r k = mask $ \restore -> do
 -- | Compile the request's module in the session for its session key. It
 -- returns the exit code for buck2, and the compile's diagnostics as text.
 --
--- The key stands for the request's session flags: requests with the same
--- key must have the same flags. The flags themselves will do, but they can
+-- The session key pairs the target with a list that stands for the
+-- request's session flags. The flags themselves will do, but they can
 -- be thousands of strings, which are slow to compare on every request.
 --
 -- A request that names a different GHC or libdir from the worker's fails
 -- with exit code 2. The worker makes all of its sessions with its own
 -- libdir, so it can't compile a request for another.
 compileRequest :: Worker -> [String] -> Request -> IO (Int, String)
-compileRequest w key r
+compileRequest w flags r
   | reqCompiler r /= wCompiler w =
       pure (2, "buck2-ghc-worker: this worker runs " ++ wCompiler w ++ ", the request names " ++ reqCompiler r ++ "\n")
   | reqLibdir r /= wLibdir w =
@@ -237,13 +235,15 @@ compileRequest w key r
       -- The worker lives for one build, in which buck2 compiles each module
       -- once. Its sessions rely on that: what they keep of a module is
       -- never replaced (see 'Homes' in Session).
-      done <- M.findWithDefault Set.empty (reqOutDir r) <$> readMVar (wCompiled w)
+      let target = reqTarget r
+      done <- M.findWithDefault Set.empty target <$> readMVar (wCompiled w)
       if requestNode r `Set.member` done
-        then pure (2, "buck2-ghc-worker: this worker has already compiled " ++ reqModPath r ++ " in " ++ reqOutDir r ++ ", and a worker lives for one build\n")
+        then pure (2, "buck2-ghc-worker: this worker has already compiled " ++ reqModPath r ++ " in " ++ target ++ ", and a worker lives for one build\n")
         else do
           diagnostics <- newIORef []
           t0 <- getMonotonicTime
-          result <- tryNonAsync (withSession w key r (\s -> compile s (\d -> modifyIORef' diagnostics (d :)) r >>= compiledIn w s))
+          result <- tryNonAsync $ withSession w (target, flags) r $ \s ->
+            compile s (\d -> modifyIORef' diagnostics (d :)) r >>= compiledIn w target s
           t1 <- getMonotonicTime
           ds <- reverse <$> readIORef diagnostics
           when (wVerbose w) $ hPutStrLn stderr ("buck2-ghc-worker: " ++ reqModPath r ++ " " ++ show (round ((t1 - t0) * 1000) :: Int) ++ "ms")
@@ -294,7 +294,7 @@ Terms
 - Session flags: the flags of a request that are the same for all the
   modules of its target. A target that is built in several ways (static,
   shared, profiled) has a different set of session flags for each way.
-- Session: a GHC session for one set of session flags. It keeps the
+- Session: a GHC session for one target and set of flags. It keeps the
   interfaces it has read. The worker makes a session when the first
   request with its flags arrives, and drops it when it is no longer needed.
 - Home modules: the modules of the session's target. In a --make session,
@@ -383,14 +383,12 @@ a session as soon as its compile is done.
 
 3. Finished targets
 
-Each way that a target is built in (static, shared, profiled) is compiled
-separately, into an output directory of its own, though with the same unit
-id. So here a target means a target built in one way, and the worker
-recognises a target's sessions by their output directory. A target is
-finished once the worker has compiled every module and boot interface that
-GHC's analysis of the target found. The compiles count whichever of the
-target's sessions they ran in, since the worker may have dropped the
-target's session and made it again.
+The request identifies a target by its label and the way it is built
+(static, shared, profiled). Each way can compile the same module once,
+even though they share a unit id. A target is finished once the worker
+has compiled every module and boot interface that GHC's analysis found.
+The worker counts compiles across all the target's sessions because it
+may have dropped a session and made it again.
 
 A target that is only partly built never finishes, and its sessions are
 only dropped because of the limit. That happens when a single module is

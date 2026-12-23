@@ -3,7 +3,7 @@
 -- | A GHC session for one set of session flags, in which requests compile
 -- their modules concurrently. Each compile uses compileOne, the function
 -- that `ghc --make -j` runs for each module. See Note [The session's state].
-module Session (GhcSession, gsModules, gsOutDir, gsOneShot, SessionMode (..), Shared, newShared, newSession, endSession, compile, Node, Diagnostic (..), tryNonAsync) where
+module Session (GhcSession, gsModules, gsOneShot, SessionMode (..), Shared, newShared, newSession, endSession, compile, Node, Diagnostic (..), tryNonAsync) where
 
 import Control.Exception (SomeAsyncException, SomeException, finally, fromException, onException, throwIO, try)
 import Control.Monad (foldM, forM, forM_, unless)
@@ -20,7 +20,7 @@ import Data.Unique (hashUnique, newUnique)
 import System.Directory (createDirectory, createDirectoryIfMissing, createFileLink, doesDirectoryExist, doesFileExist, getTemporaryDirectory, listDirectory, makeAbsolute, removePathForcibly)
 import System.Posix.Process (getProcessID)
 import System.Environment (lookupEnv)
-import System.FilePath (addTrailingPathSeparator, dropTrailingPathSeparator, joinPath, splitDirectories, takeDirectory, takeExtension, (<.>), (</>))
+import System.FilePath (addTrailingPathSeparator, dropTrailingPathSeparator, takeDirectory, takeExtension, (<.>), (</>))
 import System.IO (hPutStrLn, stderr)
 
 import GHC
@@ -69,7 +69,6 @@ data GhcSession = GhcSession
   , gsHomes :: MVar Homes -- what a --make session keeps of its home modules, locked while a compile's home package table is made
   , gsTmpDir :: FilePath -- the session's own temporary directory (see Note [A temporary directory per session])
   , gsModules :: Maybe (Set.Set Node) -- the modules and boot interfaces of the session's target, or Nothing if GHC's analysis of the target failed
-  , gsOutDir :: FilePath -- the output directory of the target's modules, for the way the session builds them, which identifies the target in Worker
   , gsOneShot :: Bool -- whether the session compiles in one-shot mode (see Note [One-shot sessions])
   , gsExternal :: MVar (M.Map [String] ExternalUnitCache) -- the external package states that the compiles read interfaces into, keyed by 'interfaceKey'; all the one-shot sessions share one map
   , gsInterpLock :: Maybe (MVar ()) -- the lock that each of the session's compiles holds while it runs, or Nothing if the session's interpreter needs no lock (see 'interpreterLock')
@@ -166,7 +165,7 @@ newSession libdir files names shared mode r = do
     hsc <- if oneShot then oneShotEnv shared r hsc0 else pure hsc0
     external <- if oneShot then pure (shExternal shared) else newMVar M.empty
     let env = hsc{hsc_FC = withFileHashes files fc, hsc_hooks = stableForeignSources tmp (hsc_hooks hsc)}
-    GhcSession env <$> newMVar (Homes M.empty M.empty) <*> pure tmp <*> pure (if analysed then Just modules else Nothing) <*> pure (reqOutDir r) <*> pure oneShot <*> pure external <*> interpreterLock (hsc_dflags hsc)
+    GhcSession env <$> newMVar (Homes M.empty M.empty) <*> pure tmp <*> pure (if analysed then Just modules else Nothing) <*> pure oneShot <*> pure external <*> interpreterLock (hsc_dflags hsc)
   where
     sources dir = do
       entries <- listDirectory dir
@@ -225,34 +224,22 @@ sharedAt var k make = modifyMVar var $ \m -> case M.lookup k m of
   Nothing -> make >>= \v -> pure (M.insert k v m, v)
 
 -- | The key under which a compile reads interfaces into an external package
--- state. Only compiles with the same key share a state. Besides the modules
--- themselves, the interfaces that GHC reads depend on two things:
+-- state. Two configurations can build different interfaces for the same
+-- unit and module. The toolchain gives each configuration its own worker,
+-- so the cache only needs to distinguish how GHC reads an interface.
+-- That depends on the session flags and the module's pragmas (see Note
+-- [The flags an interface is read with]).
 --
--- - The build configuration. Two configurations can build a module with the
---   same unit id but different interfaces.
--- - The compile's flags, which are its session's flags followed by those of
---   its module's pragmas (see Note [The flags an interface is read with]).
---   The key holds them as GHC has applied them, where it can: the set of
---   general flags (the -f flags) that are on, and the ways that change what
---   GHC reads (profiled or dynamic). Two compiles whose flags differ only in
---   order, or repeat a flag, then share a state. The flags whose effect
---   those don't record stay in the key as given.
---
--- buck2 puts each configuration's outputs under
--- buck-out/v2/art/<cell>/<configuration hash>, so that part of the output
--- directory identifies the configuration. If the output directory isn't in
--- that layout (in the worker's own tests, for example), the whole output
--- directory is used instead, so each target reads interfaces of its own.
+-- The key records the general flags and ways as GHC has applied them.
+-- Compiles whose flags differ only in order or repetition can then share
+-- a state. Flags whose effects those sets don't capture stay in the key
+-- as given.
 interfaceKey :: Request -> DynFlags -> [String] -> [String]
 interfaceKey r dflags pragmas =
-  configuration
-    : unwords ("general" : [show f | f <- EnumSet.toList (generalFlags dflags), f /= Opt_ExternalInterpreter])
+  unwords ("general" : [show f | f <- EnumSet.toList (generalFlags dflags), f /= Opt_ExternalInterpreter])
     : unwords ("ways" : [show w | w <- Set.toList (ways dflags), w `elem` [WayProf, WayDyn]])
     : filter (not . recorded) (readingFlags (sessionFlags r ++ pragmas))
   where
-    configuration = case break (== "art") (splitDirectories (reqOutDir r)) of
-      (before, art : cell : hash : _) -> joinPath (before ++ [art, cell, hash])
-      _ -> reqOutDir r
     -- Whether the flag's whole effect is among the general flags or the ways
     -- above. An -O flag sets the general flags of its level. GHC parses
     -- -fPIC apart from its other general flags, so fFlags doesn't name it.

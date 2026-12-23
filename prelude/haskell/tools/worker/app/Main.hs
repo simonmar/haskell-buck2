@@ -126,7 +126,7 @@ persistent path = do
 -- build, and buck2 doesn't change a file during a build.
 --
 -- Comparing the expanded session flags on every request would be slow too.
--- So a request's session key is its session flags with each response file
--- replaced by the hash of its contents. Files with the same contents give
--- the same key, so modules whose flags come from different files with the
--- same contents share a session.
+-- The session key pairs the target with its session flags. We replace each
+-- response file in the flags with the hash of its contents, so modules of
+-- the target can share a session even if their flags come from different
+-- files with the same contents.

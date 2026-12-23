@@ -388,14 +388,10 @@ modName i
 alias :: Int -> String
 alias j = "X" ++ show j
 
--- | The directories of the sources and outputs of a node's package. The
--- outputs of both packages are under one configuration's directory, laid
--- out as buck2 lays them out, so that the worker's one-shot sessions for the
--- two packages share their external state (see 'interfaceKey' in the
--- worker's Session).
+-- | The directories of the sources and outputs of a node's package.
 srcDir, outDir :: Int -> FilePath
 srcDir i = if inP i then "psrc" else "src"
-outDir i = "art" </> "root" </> "cfg" </> if inP i then "pout" else "out"
+outDir i = if inP i then "pout" else "out"
 
 suffix :: Node -> String
 suffix (_, boot) = if boot then "-boot" else ""
@@ -685,6 +681,7 @@ workerBuild cfg h b mods lastOk libSeen stats = do
     depFile node@(i, _) = "dep" </> (if inP i then "p-" else "") ++ nodeName node <.> "dep"
     request node@(i, boot) =
       [ "--request", "--contract", contract, "--libdir", cLibdir cfg
+      , "--target", if inP i then "p" else "main"
       , "--depfile", depFile node, "--abi", outDir i </> modName i <.> ("abi" ++ suffix node), "--diagnostics", outDir i </> modName i <.> ("diag" ++ suffix node), "--module", modName i
       , "--source", source node, "--outdir", outDir i, "--hidir", outDir i, "--hisuf", "hi", "--srcroot=" ++ srcDir i
       ] ++ ["--boot" | boot] ++ ["--loadable=" ++ modName k | not boot, isJust (mSplice (mods M.! i)), k <- closureOf mods i]
