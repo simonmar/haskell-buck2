@@ -76,6 +76,7 @@ main = do
              , testCase "drops a target's session once its modules are all compiled" $ getW >>= \w -> finishedDrop w ghc
              , testCase "never finishes a target whose analysis failed" $ getW >>= \w -> unanalysed w ghc
              , testCase "reads the interfaces a module imports as ghc -c does with its OPTIONS_GHC" $ getW >>= \w -> pragmaFlags w ghc
+             , testCase "shares a session across object directories" $ getW >>= \w -> objectDirectories w ghc
              , testCase "compiles a module once per target even when object directories change" $ getW >>= compilesOnce
              , testCase "compilation order does not affect objects with generated C and C++" $ getW >>= foreignSources
              , testCase "makes the same object as the compile tool's ghc -c" $ getW >>= \w -> sameAsTool w ghc libdir
@@ -791,6 +792,24 @@ otherLibdir :: Send -> IO ()
 otherLibdir send = do
   (code, err) <- send (req "T.E" "T/E"){libdirOf = Just "/no/such/libdir"}
   assertBool ("a request for another libdir is refused: " ++ err) (code /= 0 && "/no/such/libdir" `isInfixOf` err)
+
+-- The producer writes its object to out, but has no objects to load.
+-- The consumer's splice must look in out even though the request that
+-- started the session gave a different search directory.
+objectDirectories :: TestWorker -> String -> IO ()
+objectDirectories w ghc = do
+  pkg <- targetOf w ghc "directories"
+    [ ("Producer", "module F.Producer where\nvalue :: Int\nvalue = 42\n")
+    , ("Consumer", "{-# LANGUAGE TemplateHaskell #-}\nmodule F.Consumer where\nimport F.Producer (value)\nimport Language.Haskell.TH.Syntax (lift)\nresult :: Int\nresult = $(lift value)\n")
+    ]
+  let flags = ["-this-unit-id", pkg, "-dynamic", "-package", "template-haskell"]
+      compile request = do
+        (code, err) <- twSendIn w pkg request{extraFlags = flags}
+        assertBool (node request ++ " compiles: " ++ err) (code == 0)
+  compile (req "F.Producer" "F/Producer"){objectDir = Just "empty"}
+  compile (req "F.Consumer" "F/Consumer"){loadable = ["F.Producer"]}
+  logged <- B.readFile (twDir w </> "worker.log")
+  assertBool "the consumer reused the producer's session" (not ("session for the flags of F/Consumer" `B.isInfixOf` logged))
 
 -- | A toolchain whose GHC is built from source gives its compiler command
 -- the GHC's libdir with -B. The worker isn't the ghc program, and takes the

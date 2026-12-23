@@ -381,7 +381,11 @@ compile s report r = maybe id (\l -> withMVar l . const) (gsInterpLock s) (compi
 compileHeld :: GhcSession -> (Diagnostic -> IO ()) -> Request -> IO Node
 compileHeld s report r = do
   mapM_ (createDirectoryIfMissing True) (reqMkdirs r)
-  hsc0 <- withInterfaces r (gsEnv s)
+  -- The finder derives object paths from -odir when we populate the
+  -- cache. Each splice can have a different directory of object links.
+  let env = gsEnv s
+      flags = (hsc_dflags env){objectDir = Just (reqOutDir r)}
+  hsc0 <- withInterfaces r (hscSetFlags flags env)
   ems <- summariseSource hsc0 (reqSource r)
   ms1 <- either (throwDriverErrors hsc0) pure ems
   -- Before GHC 9.12, summariseFile treats a boot file as an ordinary
@@ -399,10 +403,8 @@ compileHeld s report r = do
       createDirectoryIfMissing True (takeDirectory file)
       pure ms0{ms_location = setLocationFile HieFile file (ms_location ms0)}
     Nothing -> pure ms0
-  -- Likewise, use the object and interface files that the request names.
-  -- GHC would otherwise put the object under the session's -odir, except
-  -- for a Main module whose file has another name, and the interface under
-  -- its -hidir, which isn't the output directory (see outputDirFlags).
+  -- Both -odir and -hidir are search paths. The request
+  -- names the files where GHC should write this module's outputs.
   let outputs = [(ObjFile, "-o"), (HiFile, "-ohi"), (DynObjFile, "-dyno"), (DynHiFile, "-dynohi")]
       withOutputs =
         withHie
@@ -465,7 +467,7 @@ type Node = (ModuleName, IsBootInterface)
 -- | What a --make session keeps of its home modules (see Note [Each
 -- compile's home modules]):
 --
--- - hIfaces: each node's interface and object, read from disk once, or kept
+-- - hIfaces: each node's interface, read from disk once, or kept
 --   from the session's own compile of the node.
 -- - hEntries: the home package table entries made from those interfaces.
 --   An entry is keyed by the 'interfaceKey' of the compiles it was made for,
@@ -475,7 +477,7 @@ type Node = (ModuleName, IsBootInterface)
 -- module is compiled once, so no interface is replaced after entries have
 -- been made from it.
 data Homes = Homes
-  { hIfaces :: M.Map Node (ModIface, HomeModLinkable)
+  { hIfaces :: M.Map Node ModIface
   , hEntries :: M.Map ([String], Node, Set.Set ModuleName) HomeModInfo
   }
 
@@ -485,7 +487,7 @@ data Homes = Homes
 compiled :: [String] -> Node -> Set.Set ModuleName -> HomeModInfo -> Homes -> Homes
 compiled key n boots hmi h =
   Homes
-    { hIfaces = M.insert n (hm_iface hmi, hm_linkable hmi) (hIfaces h)
+    { hIfaces = M.insert n (hm_iface hmi) (hIfaces h)
     , hEntries = M.insert (key, n, boots) hmi (hEntries h)
     }
 
@@ -520,7 +522,7 @@ homeView s r key hsc ms = modifyMVar (gsHomes s) $ \homes0 -> do
   -- directly, or if anything below an import imports it whole. Otherwise
   -- it is seen as its boot interface. The module being compiled always
   -- sees its own boot interface.
-  let recordedBelow mn = M.fromList [(gwib_mod b, gwib_isBoot b) | (u, b) <- Set.toList (dep_boot_mods (mi_deps (fst (hIfaces homes1 M.! (mn, NotBoot))))), u == unit]
+  let recordedBelow mn = M.fromList [(gwib_mod b, gwib_isBoot b) | (u, b) <- Set.toList (dep_boot_mods (mi_deps (hIfaces homes1 M.! (mn, NotBoot)))), u == unit]
       recorded = M.unionsWith min (map recordedBelow imports ++ [M.fromList [(mn, IsBoot) | mn <- sources]])
       bootness = M.fromList [(mn, NotBoot) | mn <- imports] `M.union` M.insert own IsBoot recorded
       node mn b = (mn, M.findWithDefault b mn bootness)
@@ -538,7 +540,7 @@ homeView s r key hsc ms = modifyMVar (gsHomes s) $ \homes0 -> do
         | n `M.member` graph = walk (h, graph) todo
         | otherwise = do
             h' <- ifaceOf r hsc h n
-            let iface = fst (hIfaces h' M.! n)
+            let iface = hIfaces h' M.! n
             let deps =
                   [node (gwib_mod d) (gwib_isBoot d) | (u, d) <- map directDep (Set.toList (dep_direct_mods (mi_deps iface))), u == unit]
                     ++ [node (gwib_mod b) IsBoot | (u, b) <- Set.toList (dep_boot_mods (mi_deps iface)), u == unit]
@@ -554,8 +556,18 @@ homeView s r key hsc ms = modifyMVar (gsHomes s) $ \homes0 -> do
   knot <- newIORef emptyTypeEnv
   let withKnot e = e{hsc_type_env_vars = knotVarsFromModuleEnv (mkModuleEnv [(ms_mod ms, knot)])}
       ownBootNode = [(own, IsBoot) | ownBoot]
+  -- A cached entry can name the temporary output of an earlier compile.
+  -- A splice must load the object through this request's links so that
+  -- its dep file records the content-based path of the object it used.
+  objects <- fmap M.fromList . forM (reqLoadable r) $ \name -> do
+    let mn = mkModuleName name
+    found <- findModuleByName hsc mn
+    object <- case found of
+      Found location m -> findObjectLinkableMaybe m location
+      _ -> pure Nothing
+    pure ((mn, NotBoot), emptyHomeModInfoLinkable{homeMod_object = object})
   env0 <- emptyHome hsc
-  (homes3, env, below) <- foldM (addScc key graph ownBootNode withKnot) (homes2, env0, M.empty) (stronglyConnComp [(n, n, deps) | (n, deps) <- M.toList graph])
+  (homes3, env, below) <- foldM (addScc key graph ownBootNode withKnot objects) (homes2, env0, M.empty) (stronglyConnComp [(n, n, deps) | (n, deps) <- M.toList graph])
   pure (homes3, (withKnot env, Set.unions [bootsBelow (below M.! n) | n <- roots]))
 
 -- | What is below a node in a compile's view of the home modules, including
@@ -570,8 +582,8 @@ data Below = Below {bootsBelow :: Set.Set ModuleName, nodesBelow :: Set.Set Node
 -- compile's own boot interface (the third argument, which is empty if there
 -- is none), its entries are typechecked with the compile's knot, for this
 -- compile alone (see Note [Modules above the compile's boot interface]).
-addScc :: [String] -> M.Map Node [Node] -> [Node] -> (HscEnv -> HscEnv) -> (Homes, HscEnv, M.Map Node Below) -> SCC Node -> IO (Homes, HscEnv, M.Map Node Below)
-addScc key graph ownBoot withKnot (h, env, below) scc = do
+addScc :: [String] -> M.Map Node [Node] -> [Node] -> (HscEnv -> HscEnv) -> M.Map Node HomeModLinkable -> (Homes, HscEnv, M.Map Node Below) -> SCC Node -> IO (Homes, HscEnv, M.Map Node Below)
+addScc key graph ownBoot withKnot objects (h, env, below) scc = do
   let members = flattenSCC scc
       outside = [below M.! d | m <- members, d <- graph M.! m, d `notElem` members]
       -- What is below the members, other than the members themselves. Its
@@ -585,33 +597,32 @@ addScc key graph ownBoot withKnot (h, env, below) scc = do
       -- made in the compile's table (see Note [The compile's own boot
       -- interface]). Neither is cached for other compiles.
       cacheable = not aboveOwnBoot && members /= ownBoot
+      linkable m = M.findWithDefault emptyHomeModInfoLinkable m objects
       cachedEntries = if cacheable then mapM (\m -> M.lookup (key, m, bootsBelow under) (hEntries h)) members else Nothing
   case cachedEntries of
     Just hmis -> do
-      env' <- foldM (\e (m, hmi) -> insertHome e (fst m) hmi) env (zip members hmis)
+      env' <- foldM (\e (m, hmi) -> insertHome e (fst m) hmi{hm_linkable = linkable m}) env (zip members hmis)
       pure (h, env', below')
     Nothing -> do
-      (env', hmis) <- addHomes (if aboveOwnBoot then withKnot env else env) [hIfaces h M.! m | m <- members]
+      (env', hmis) <- addHomes (if aboveOwnBoot then withKnot env else env) [(hIfaces h M.! m, linkable m) | m <- members]
       let entries = if cacheable then foldr (\(m, hmi) -> M.insert (key, m, bootsBelow under) hmi) (hEntries h) (zip members hmis) else hEntries h
       pure (h{hEntries = entries}, env'{hsc_type_env_vars = hsc_type_env_vars env}, below')
 
--- | Read the node's interface and object from disk into 'hIfaces', unless
--- they are there already.
+-- | Read the node's interface from disk unless 'hIfaces' already holds it.
 ifaceOf :: Request -> HscEnv -> Homes -> Node -> IO Homes
 ifaceOf r hsc h n
   | n `M.member` hIfaces h = pure h
   | otherwise = do
       found <- findModuleByName hsc (fst n)
       case found of
-        Found loc0 m -> do
+        Found loc0 _ -> do
           let loc = case snd n of
                 NotBoot -> loc0
                 IsBoot -> case M.lookup (reqHomeUnit r, moduleNameString (fst n) ++ "-boot") (reqInterfaces r) of
                   Just files -> setLocationFile HiFile (interfacePath files) loc0
                   Nothing -> addBootSuffixLocn loc0
           iface <- readInterfaceIn hsc (ml_hi_file loc)
-          obj <- if snd n == IsBoot then pure Nothing else findObjectLinkableMaybe m loc
-          pure h{hIfaces = M.insert n (iface, emptyHomeModInfoLinkable{homeMod_object = obj}) (hIfaces h)}
+          pure h{hIfaces = M.insert n iface (hIfaces h)}
         _ -> throwGhcExceptionIO (ProgramError ("buck2-ghc-worker: no interface for home module " ++ moduleNameString (fst n)))
 
 -- | Like `try`, except that asynchronous exceptions (a cancelled request,

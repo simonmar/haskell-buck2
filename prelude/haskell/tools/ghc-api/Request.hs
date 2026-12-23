@@ -40,7 +40,7 @@ data Request = Request
   , reqDiagnostics :: FilePath -- where to write the compile's messages, such as warnings
   , reqModPath :: String -- Foo/Bar
   , reqSource :: FilePath
-  , reqOutDir :: FilePath -- where the target's objects are
+  , reqOutDir :: FilePath -- where GHC looks for objects to load into the interpreter
   , reqHisuf :: String
   , reqHidir :: FilePath -- where the worker searches for home modules missing from the map
   , reqUnitHidirs :: [(String, FilePath)] -- the dependencies' interface (and .abi) dirs, by unit id
@@ -163,13 +163,9 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
 --   built from source passes it as part of the compiler command. The worker
 --   takes the libdir from the request instead (@--libdir@).
 --
--- To those, this adds:
---
--- - @-odir@ and @-hidir@ (see 'outputDirFlags').
--- - The trees of the target's sources, on the import path.
---
--- Every other flag comes from the rules, so that the worker compiles with
--- the same flags as the compile tool's @ghc -c@.
+-- The session also needs the interface directory and the target's
+-- source trees. Each request supplies its own object directory so that
+-- splices with different sets of inputs can share a session.
 sessionFlags :: Request -> [String]
 sessionFlags r = sessionFlagsWith (reqSessionArgs r) r
 
@@ -178,7 +174,7 @@ sessionFlags r = sessionFlagsWith (reqSessionArgs r) r
 sessionFlagsWith :: [String] -> Request -> [String]
 sessionFlagsWith args r =
   filter (not . ("-B" `isPrefixOf`)) (withoutRts args)
-    ++ outputDirFlags r
+    ++ ["-hidir", reqHidir r]
     ++ ["-i" ++ d | d <- reqSrcRoots r]
 
 -- | The session arguments of a command line that 'parseRequest' would
@@ -187,9 +183,8 @@ sessionFlagsWith args r =
 commandSessionArgs :: [String] -> [String]
 commandSessionArgs args = takeWhile (/= "--") (drop 2 (dropWhile (/= "--") (drop 1 (dropWhile (/= "--request") args))))
 
--- | Where GHC finds the outputs of the target's modules: their objects in
--- the output directory, and their interfaces in the request's interface
--- directory.
+-- | Where GHC looks for objects and interfaces of other home modules.
+-- The request gives separate paths for the module being compiled.
 outputDirFlags :: Request -> [String]
 outputDirFlags r = ["-odir", reqOutDir r, "-hidir", reqHidir r]
 
