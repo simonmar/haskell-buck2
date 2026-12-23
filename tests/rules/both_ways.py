@@ -125,7 +125,7 @@ def check_discovered_module(st):
     changes no file that BT.Disc's compile names, but it changes what the
     preprocessor writes. Compiled per-module, the target's other modules
     don't compile again, including BT.DiscUser, which finds BT.Disc.A's
-    interface through the target's interface view."""
+    interface through its interface map."""
     targets = {c: configured("//build-tools:discover", c) for c in COMPILES}
     build(*targets.values())
     with open("build-tools/BT/Disc/B.hs", "w") as f:

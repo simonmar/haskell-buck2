@@ -8,6 +8,7 @@
 module Compat
   ( analyseTargets
   , sharedFileHashes
+  , withInterfaceFinder
   , withFileHashes
   , emptyHome
   , withModuleGraph
@@ -28,10 +29,26 @@ module Compat
 import Control.Concurrent.MVar (newMVar, withMVar)
 #else
 import Control.Concurrent.MVar (MVar, newMVar)
+import Control.Monad (forM_, unless)
+import Data.Maybe (isJust)
 #endif
 
+import Data.List (isSuffixOf)
+import Data.Maybe (fromMaybe)
+
 import GHC
-import GHC.Unit.Finder (initFinderCache)
+import GHC.Driver.Config.Finder (initFinderOpts)
+import GHC.Unit.Finder (initFinderCache, mkHiOnlyModLocation)
+#if MIN_VERSION_ghc(9,12,0)
+import GHC.Unit.Finder.Types (InstalledFindResult (..))
+import GHC.Unit.Types (unitIdString)
+#if !MIN_VERSION_ghc(9,14,0)
+import GHC.Unit.Types (GenWithIsBoot (..))
+#endif
+#else
+import GHC.Unit.Finder (addModuleToFinder)
+import GHC.Unit.Types (Definite (..), GenUnit (RealUnit), stringToUnitId)
+#endif
 import GHC.Unit.Finder.Types (FinderCache (..))
 import GHC.Driver.Main (initModDetails)
 import GHC.Unit.Home.ModInfo (HomeModInfo (..), HomeModLinkable)
@@ -78,6 +95,8 @@ import GHC.Unit.Home.ModInfo (addListToHpt, addToHpt, emptyHomePackageTable)
 import System.IO (fixIO)
 #endif
 
+import Request
+
 -- | Run GHC's dependency analysis of the session's targets, and return
 -- whether it found no errors. If it found any, GHC leaves the session's
 -- module graph empty.
@@ -103,13 +122,63 @@ sharedFileHashes = do
   pure fc
 #endif
 
--- | Make a session's finder cache (the second argument) use the shared file
+-- | Make a compile's finder cache (the second argument) use the shared file
 -- hashes of the first, which 'sharedFileHashes' made, instead of its own.
 withFileHashes :: FinderCache -> FinderCache -> FinderCache
 #if MIN_VERSION_ghc(9,12,0)
 withFileHashes shared fc = fc{lookupFileCache = lookupFileCache shared}
 #else
 withFileHashes shared fc = fc{fcFileCache = fcFileCache shared}
+#endif
+
+-- | A compile usually needs only a few of its transitive imports.
+-- From GHC 9.12 we can supply locations when GHC asks for them.
+-- Older versions need the whole map in the cache before compilation.
+withInterfaceFinder :: DynFlags -> Request -> (FinderCache -> IO a) -> IO a
+withInterfaceFinder flags request compile = do
+  cache <- initFinderCache
+#if MIN_VERSION_ghc(9,12,0)
+  withFinderRequest request $ \getRequest -> do
+    let find key = do
+          cached <- lookupFinderCache cache key
+          case cached of
+            Just _ -> pure cached
+            Nothing -> mapped key <$> getRequest
+    compile cache{lookupFinderCache = find}
+  where
+#if MIN_VERSION_ghc(9,14,0)
+    mapped key current = InstalledFound <$> location current (unitIdString (moduleUnit key)) (moduleName key)
+#else
+    mapped (GWIB key NotBoot) current = (\loc -> InstalledFound loc key) <$> location current (unitIdString (moduleUnit key)) (moduleName key)
+    mapped _ _ = Nothing
+#endif
+#else
+  forM_ (interfaceEntries request) $ \(unit, node, files) -> do
+    let boot = "-boot" `isSuffixOf` node
+        name = mkModuleName (takeWhile (/= '-') node)
+        key = mkModule (RealUnit (Definite (stringToUnitId unit))) name
+    unless (boot && isJust (lookupInterface request unit (moduleNameString name))) $
+      addModuleToFinder cache key (makeLocation request name boot files)
+  compile cache
+  where
+#endif
+    makeLocation current name boot files = setLocationFile HiFile (path hi) (setLocationFile DynHiFile (path dyn) base)
+      where
+        -- GHC adds the boot suffix itself. When both interfaces exist,
+        -- ifaceOf looks up the boot file in the map directly.
+        path file = if boot then take (length file - length "-boot") file else file
+        dyn = fromMaybe (interfacePath files) (dynamicInterfacePath files)
+        hi = if "dyn_hi" `isSuffixOf` reqHisuf current then dyn else interfacePath files
+        base = mkHiOnlyModLocation (initFinderOpts flags) mempty mempty mempty basename
+#if MIN_VERSION_ghc(9,12,0)
+        basename = unsafeEncodeUtf (moduleNameSlashes name)
+#else
+        basename = moduleNameSlashes name
+#endif
+#if MIN_VERSION_ghc(9,12,0)
+    location current unit name = case lookupInterface current unit (moduleNameString name) of
+      Just files -> Just (makeLocation current name False files)
+      Nothing -> makeLocation current name True <$> lookupInterface current unit (moduleNameString name ++ "-boot")
 #endif
 
 -- | Give the environment an empty home package table of its own. Before

@@ -40,6 +40,7 @@ import Test.Tasty.HUnit
 
 import Client
 import Contract (contract)
+import qualified Request.Tests
 
 main :: IO ()
 main = do
@@ -84,6 +85,7 @@ main = do
     ]
       ++ [ withTestWorker "one worker in session mode auto" "auto" worker ghc libdir $ \getW ->
              [testCase "compiles a target one-shot, and one with boot files with --make" $ getW >>= \w -> autoModes w ghc]
+         , Request.Tests.tests
          , withTestWorker "a new worker's first splices, two at once" "auto" worker ghc libdir $ \getW ->
              [testCase "both compile" $ getW >>= \w -> firstSplices (sendOwn w) (twDir w)]
          , withTestWorker "two targets whose splices make the same libraries" "auto" worker ghc libdir $ \getW ->

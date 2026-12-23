@@ -20,7 +20,7 @@ import System.Posix.Process (exitImmediately, getParentProcessID)
 import GHC.Utils.Panic (GhcException (..))
 import Grpc (serve)
 import GHC.ResponseFile (expandResponse)
-import Request (commandSessionArgs, parseRequest, sessionFlagsWith)
+import Request (commandSessionArgs, readRequest, sessionFlagsWith)
 import Worker
 
 main :: IO ()
@@ -77,16 +77,15 @@ persistent path = do
           hash <- getFileHash file
           let v = (args, '@' : show hash)
           sum (map length args) `seq` pure (M.insert file v m, v)
-      expand arg = case arg of
-        '@' : file -> fst <$> response file
-        _ -> pure [arg]
       keyArg arg = case arg of
         '@' : file -> snd <$> response file
         _ -> pure arg
       handle argv = do
         let command = map B8.unpack argv
-        args <- concat <$> mapM expand command
-        case parseRequest args of
+        -- Caching interface maps would retain every module's transitive
+        -- closure for the whole build. Only cache the shared files.
+        parsed <- readRequest (fmap fst . response) command
+        case parsed of
           Left err -> pure (2, utf8 ("buck2-ghc-worker: " ++ err ++ "\n"))
           Right req -> do
             _ <- tryPutMVar first req
@@ -118,12 +117,12 @@ persistent path = do
 
 -- Note [Response files]
 --
--- The rules pass a target's package flags and its dependencies' interface
--- directories in response files, which are the same for every module of
--- the target. With hundreds of dependencies they hold thousands of
--- arguments, which take several milliseconds to expand. So the worker
--- expands each file once, which is safe because a worker lives for one
--- build, and buck2 doesn't change a file during a build.
+-- Modules with the same package flags share response files for those
+-- flags and their dependencies' interface directories. With hundreds of
+-- dependencies these files hold thousands of arguments and take several
+-- milliseconds to expand. The worker can expand each shared file once
+-- because buck2 doesn't change a file during a build and the worker lives
+-- for one build.
 --
 -- Comparing the expanded session flags on every request would be slow too.
 -- The session key pairs the target with its session flags. We replace each

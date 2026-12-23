@@ -19,21 +19,6 @@ HaskellLibraryProvider = provider(
     },
 )
 
-# The files of one module of a library compiled per-module that modules of
-# other targets need when they import it:
-#
-# - hi: the module's interface.
-# - abi: a file containing just the interface's ABI hash, which is what the
-#   importers' dep files refer to (see Note [Early cut-off by dep files] in
-#   compile_per_module.bzl).
-# - dyn_hi: the module's dynamic interface, if it was compiled with
-#   -dynamic-too, and None otherwise.
-HaskellModuleFiles = record(
-    hi = field(Artifact),
-    abi = field(Artifact),
-    dyn_hi = field(Artifact | None, None),
-)
-
 # A record of a Haskell library.
 HaskellLibraryInfo = record(
     # The library target name: e.g. "rts"
@@ -83,9 +68,9 @@ HaskellLibraryInfo = record(
     data_dirs = field(dict[str, Artifact], {}),
     # The remaining fields are only set for a library compiled per-module.
     #
-    # The files of each of the library's modules and boot files, keyed by
-    # node name: the module's name, or "<module>-boot" for a boot file.
-    modules = field(dict[str, HaskellModuleFiles] | None, None),
+    # A --make consumer needs the whole interface tree. Its database can
+    # name the tree once the interfaces exist, without waiting for the link.
+    nolib_db = field(Artifact | None, None),
     # For each module, the interface files of the module itself and of
     # everything it imports, directly or indirectly, from libraries compiled
     # per-module. A dependent's module uses these to depend on exactly the
