@@ -47,21 +47,15 @@ load(
     "LinkStyle",
 )
 
-# A module's closure set holds the interface files of the module's closure:
-# the module itself, and everything it imports, directly or indirectly, from
-# targets compiled per-module (see Note [Per-module compilation]). It is a
-# transitive set whose value is the module's own files, and whose children
-# are the closure sets of the modules it imports. Each target passes its
-# modules' closure sets on to its dependents (in PerModuleClosures), so no
-# target ever has to list a whole closure itself.
-def _interfaces(files: HaskellModuleFiles):
-    return [files.hi, files.abi] + ([files.dyn_hi] if files.dyn_hi != None else [])
+# A module's closure set contains its interface files and those of all
+# the modules it imports, directly or indirectly, from targets compiled
+# per-module. A transitive set lets us share the closures of imports
+# without listing all their files. Modules in a cycle share a single
+# closure set when another unit imports them.
+_ModuleClosureTSet = transitive_set(args_projections = {"interfaces": lambda args: args})
 
-_ModuleClosureTSet = transitive_set(args_projections = {"interfaces": _interfaces})
-
-# The provider that a per-module target's dynamic output returns: the
-# closure set of each of the target's modules, keyed by node name (see
-# _nodes).
+# Each module's external closure for use by other units. See Note
+# [Compiling against dependencies module by module], section 3.
 PerModuleClosures = provider(fields = {"by_module": provider_field(dict)})
 
 # The package db flags for a per-module compile, and the inputs that go
@@ -414,29 +408,51 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     tools = s.tools
     compile_script = s.compile_script
 
-    imports, upstream, th_nodes, splice_imports, program_nodes, cpp_nodes = _read_deps(s.label, deps.read_json(), nodes, module_libs)
+    graph = deps.read_json()
+    imports, upstream, th_nodes, splice_imports, program_nodes, cpp_nodes = _read_deps(s.label, graph["nodes"], nodes, module_libs)
     order, left = _dependency_order(nodes, imports)
     if left:
         fail("{}: import cycle among {}".format(s.label, ", ".join(left)))
     closure = _transitive_closure(order, imports)
 
-    # Make two transitive sets for each node, in dependency order:
-    #
-    # - closure_sets[n] is the node's closure set, for the target's
-    #   dependents. It includes the node's own files.
-    # - upstream_closure_sets[n] holds the interfaces from dependencies
-    #   compiled per-module that the node's compile may read: the closure
-    #   sets of the modules that the node imports from those dependencies,
-    #   or that anything it imports from this target does. It doesn't
-    #   include this target's own interfaces, which are added separately
-    #   below.
     dep_closure_sets = {name: dv.providers[PerModuleClosures].by_module for name, dv in dep_closures.items()}
-    closure_sets = {}
+    upstream_sets = {
+        n: [dep_closure_sets[pkg][mod] for pkg, mod in upstream[n] if mod in dep_closure_sets.get(pkg, {})]
+        for n in order
+    }
+
+    def interface_args(n):
+        files = modules[n]
+        return [files.hi, files.abi] + ([files.dyn_hi] if files.dyn_hi != None else [])
+
+    # Within this unit a SOURCE import can use a boot interface.
+    # Keeping the boot file separate lets us compile the importer
+    # before the implementation.
+    home_closures = {}
     upstream_closure_sets = {}
     for n in order:
-        ups = [dep_closure_sets[pkg][mod] for pkg, mod in upstream[n] if mod in dep_closure_sets.get(pkg, {})]
-        upstream_closure_sets[n] = actions.tset(_ModuleClosureTSet, children = [upstream_closure_sets[i] for i in imports[n]] + ups)
-        closure_sets[n] = actions.tset(_ModuleClosureTSet, value = modules[n], children = [closure_sets[i] for i in imports[n]] + ups)
+        children = [home_closures[i] for i in imports[n]] + upstream_sets[n]
+        home_closures[n] = actions.tset(_ModuleClosureTSet, value = interface_args(n), children = children)
+
+        # The compile gets this unit's own interfaces separately below.
+        upstream_closure_sets[n] = actions.tset(_ModuleClosureTSet, children = [upstream_closure_sets[i] for i in imports[n]] + upstream_sets[n])
+
+    # Other units need full interfaces even across SOURCE imports.
+    # Following those imports to the implementations can create cycles.
+    # All modules in a cycle have the same transitive closure, so we
+    # build one set per strongly connected component. See Note
+    # [Compiling against dependencies module by module], section 3.
+    external_closures = home_closures
+    if graph["external_groups"]:
+        external_closures = {}
+        for group in graph["external_groups"]:
+            members = set(group)
+            children = [external_closures[i] for n in group for i in imports[n] if i not in members]
+            children += [dep for n in group for dep in upstream_sets[n]]
+            files = cmd_args([interface_args(n) for n in group if not _is_boot(n)])
+            group_closure = actions.tset(_ModuleClosureTSet, value = files, children = children)
+            for n in group:
+                external_closures[n] = group_closure
 
     runs_th = {n: n in th_nodes for n, _ in nodes}
 
@@ -719,7 +735,8 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     actions.write(out[s.advice["haskell_template_haskell_from_flags"]], json.encode(_template_haskell_from_flags(th_nodes)))
     actions.write(out[s.advice["haskell_ann_pragmas"]], json.encode(_ann_pragmas(th_nodes)))
     actions.write(out[s.advice["haskell_modules_outside_worker"]], json.encode(_modules_outside_worker(outside_worker, runs_th)))
-    return [PerModuleClosures(by_module = closure_sets)]
+
+    return [PerModuleClosures(by_module = external_closures)]
 
 _register_modules = dynamic_actions(
     impl = _register_modules_impl,
@@ -1309,6 +1326,28 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # it already does. Every module of the target already waits for M's
 # interfaces, and M, being built with --make, can't be compiled until all of
 # D has been.
+#
+# 3. Home and external interfaces
+#
+# Suppose A imports B with {-# SOURCE #-} and B imports A. To compile A
+# we need B.hi-boot. Waiting for B.hi would create a cycle.
+#
+# Now suppose X imports A normally. When GHC inlines a function from A
+# in X, it may need a definition from B. Which interface does it read?
+#
+# - If X is in the same unit as A and B, they are home modules. GHC
+#   uses B.hi-boot if X reaches B only through SOURCE imports, even if
+#   B.hi already exists. If X also imports B normally, directly or
+#   indirectly, GHC uses B.hi.
+# - If X is in another unit, A and B are external modules. GHC always
+#   looks for B.hi, so X must wait for B and everything B imports.
+#
+# The home graph keeps each boot file separate from its module. In the
+# external graph we treat them as one node. That puts A and B in a cycle.
+# Every module in the cycle has the same external closure, so we give
+# them one transitive set containing their full interfaces. The deps tool
+# gives us these groups in dependency order. When there are no boot files
+# we can reuse the home graph directly.
 
 # Note [Early cut-off by dep files]
 #
