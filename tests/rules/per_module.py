@@ -722,6 +722,9 @@ def check_cutoff_comment(st):
         paths = glob.glob("buck-out/v2/art/root/lib/__lib__/*/per-module-{}/out/A/Base.{}".format(DEV_STYLE, suffix))
         return {p for p in paths if re.search(r"/__lib__/[0-9a-f]{16}/", p)}
 
+    build("//lib:lib[diagnostics.txt]")
+    expect("A.Base's diagnostics have a content-based path", outputs("diag"))
+    expect("A.Base's object has a content-based path", outputs("*o"))
     interfaces = outputs("*hi")
     abis = outputs("abi")
     append("lib/A/Base.hs", "\n-- a comment\n")
@@ -800,6 +803,18 @@ def check_native_library_change_recompiles(st):
                {"th-ffi-splice:U.V", "th-ffi-splice:U.W"} <= ran)
         expect_output("//th-ffi-splice:show", "after the edit to //c-lib:c-lib", "(8,8)")
     restoring("c-lib/cl.c", check)
+
+
+def check_splice_object(st):
+    """P.Use's dep file names the object that its splice loaded. Force
+    the worker's --make session so that it can reuse P.Gen's entry in
+    the home package table, which initially names a temporary output."""
+    target = "//th-internal-splice:th-internal-splice"
+    build("-c", "haskell.per_module_worker_session_mode=make", target)
+    entries = raw_dep_file("th-internal-splice", "th-internal-splice", "P.Use")
+    suffix = "o" if st.external_interpreter and DEV_STYLE != "shared" else "dyn_o"
+    expect_set("P.Use's dependencies", entries,
+               {"th-internal-splice:P.Gen.abi", "th-internal-splice:P.Gen." + suffix})
 
 
 def check_local_splices_in_modes(st):

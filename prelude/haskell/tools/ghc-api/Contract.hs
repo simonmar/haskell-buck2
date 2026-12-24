@@ -6,4 +6,4 @@
 module Contract (contract) where
 
 contract :: String
-contract = "11"
+contract = "13"

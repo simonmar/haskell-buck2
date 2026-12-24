@@ -135,27 +135,6 @@ def _module_of(node: str) -> str:
 def _node_file(node: str, ext: str) -> str:
     return module_name_to_file(_module_of(node), ext + (_BOOT if _is_boot(node) else ""))
 
-# The directory, relative to the target's outputs, that holds everything a
-# per-module compile of the target writes for one combination of link style
-# and profiling (static, shared, profiled and so on). The modules' own
-# outputs are in a subdirectory of it (see per_module_out_dir).
-def per_module_dir(link_style: LinkStyle, enable_profiling: bool) -> str:
-    return "per-module-" + variant_name(link_style, enable_profiling) + "/"
-
-# The directory, relative to the target's outputs, where the target's
-# modules write their objects and interfaces, for one combination of link
-# style and profiling.
-def per_module_out_dir(link_style: LinkStyle, enable_profiling: bool) -> str:
-    return per_module_dir(link_style, enable_profiling) + "out"
-
-# The directory to give GHC as an import or output directory, worked out
-# from one node's output file in it. `artifact` is the node's file with
-# extension `ext`, and the result is the directory above the module's own
-# path: for the module Foo.Bar, whose interface is <dir>/Foo/Bar.hi, the
-# result is <dir>.
-def _dir_of(artifact, node: str, ext: str) -> cmd_args:
-    return cmd_args(artifact, parent = _node_file(node, ext).count("/") + 1)
-
 # Read the module graph that the deps tool wrote (see
 # tools/ghc-api/PerModuleDeps.hs). It returns:
 #
@@ -234,12 +213,10 @@ def _nodes(ctx: AnalysisContext) -> list:
             nodes.append((name if _is_boot(name) else name + _BOOT, src))
     return nodes
 
-# Only the object files need predictable paths. GHC's interpreter looks
-# for a dynamic object beside the corresponding static or profiled object.
 # See Note [Content-based paths for module outputs].
 def _declare_module_outputs(ctx: AnalysisContext, out_dir: str, nodes: list, osuf: str, hisuf: str, dynamic_too: bool, dyn_osuf: str, dyn_hisuf: str):
     def declare(n, ext):
-        return ctx.actions.declare_output(out_dir + "/" + _node_file(n, ext), has_content_based_path = ext in (hisuf, dyn_hisuf, "abi"))
+        return ctx.actions.declare_output(out_dir + "/" + _node_file(n, ext))
 
     return struct(
         o = {n: declare(n, osuf) for n, _ in nodes},
@@ -253,11 +230,9 @@ def _declare_module_outputs(ctx: AnalysisContext, out_dir: str, nodes: list, osu
 # For each node, the object that a splice loads to run that module's code
 # (see Note [Template Haskell modules], section 6).
 #
-# GHC looks for a module's dynamic object as <module>.dyn_o in the output
-# directory. A profiled compile makes no dynamic objects, so it puts links
-# there to the dynamic objects of the non-profiled compile, `dynamic_from`.
-# compile() copies the same objects in for --make.
-def _splice_objects(ctx: AnalysisContext, out_dir: str, nodes: list, o_of: dict, dynamic_objects: dict, enable_profiling: bool, dynamic_from: [CompileResultInfo, None]) -> dict:
+# A profiled compile gets its dynamic objects from the non-profiled
+# compile of the same sources.
+def _splice_objects(ctx: AnalysisContext, o_of: dict, dynamic_objects: dict, enable_profiling: bool, dynamic_from: [CompileResultInfo, None]) -> dict:
     kind = splice_objects_kind(ctx, enable_profiling)
     if kind == "own":
         return o_of
@@ -265,14 +240,7 @@ def _splice_objects(ctx: AnalysisContext, out_dir: str, nodes: list, o_of: dict,
         return dynamic_objects
     if dynamic_from == None or dynamic_from.dynamic_objects == None:
         fail("a profiled per_module compile needs a non-profiled per_module compile to take its splices' dynamic objects from")
-    links = {}
-    for n, _ in nodes:
-        if n in dynamic_from.dynamic_objects:
-            # At a fixed path in the output directory, where GHC looks for it.
-            link = ctx.actions.declare_output(out_dir + "/" + _node_file(n, "dyn_o"), has_content_based_path = False)
-            ctx.actions.symlink_file(link, dynamic_from.dynamic_objects[n])
-            links[n] = link
-    return links
+    return dynamic_from.dynamic_objects
 
 # The version of the request that each compile action sends, and of the
 # files that the worker writes back. The worker and the compile tool refuse a
@@ -280,7 +248,7 @@ def _splice_objects(ctx: AnalysisContext, out_dir: str, nodes: list, o_of: dict,
 # of the rules reports the mismatch rather than misreading the request. When
 # either the request or the worker's outputs change, bump this and the
 # version in tools/ghc-api/Contract.hs.
-_WORKER_CONTRACT = "11"
+_WORKER_CONTRACT = "13"
 
 # The dynamic output of a per-module compile. It runs once the deps tool has
 # written the module graph. It registers a compile action for each node,
@@ -314,7 +282,6 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     tag = s.tag
     hie = s.hie
     src_tree = s.src_tree
-    module_list = actions.write(prefix + "modules", [n for n, _ in nodes])
     extra_srcs = s.extra_srcs
     base_cmd = s.base_cmd
     data_dirs = s.data_dirs
@@ -450,6 +417,9 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             )
         return tag.tag_artifacts(cmd_args(unit_hidirs_files[p.name], format = "@{}"))
 
+    module_list = actions.write(prefix + "modules", [n for n, _ in nodes])
+    empty_dir = actions.symlinked_dir(prefix + "empty", {})
+
     # Register the compiles in dependency order. An action's inputs, and the
     # artifacts that a symlinked_dir links to, must be outputs of actions
     # that have already been registered.
@@ -470,18 +440,17 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         # they can load. A boot file has no code to load.
         loadable = [d for d in depth_first_traversal(imports, imports[n]) if not _is_boot(d)] if runs_th[n] else []
 
-        closure_files = []
+        # GHC looks for the ordinary object first, even when it will load
+        # the dynamic object beside it. See Note [Template Haskell modules],
+        # section 6.
+        links = {}
         for d in loadable:
-            if d in splice_objects:
-                # The objects a splice may load (see _splice_objects).
-                closure_files.append(splice_objects[d])
-                if splice_objects[d] != o_of[d]:
-                    # GHC finds a module's dynamic object through its
-                    # object for the compile's way. It first checks that the
-                    # object file for that way exists, and only then loads
-                    # the .dyn_o next to it. So the compile needs that object
-                    # as well. See Note [Template Haskell modules], section 6.
-                    closure_files.append(o_of[d])
+            if d not in splice_objects:
+                continue
+            links[_node_file(d, osuf)] = o_of[d]
+            if splice_objects[d] != o_of[d]:
+                links[_node_file(d, "dyn_o")] = splice_objects[d]
+        object_dir = actions.symlinked_dir(prefix + "splice-objects/" + n, links) if links else empty_dir
         # These are the build tools that the module's compile may run. Only
         # these tools are on the compile's PATH, so the compile depends only
         # on them. GHC itself may run a build tool, such as a preprocessor
@@ -502,13 +471,10 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         stubdir = actions.declare_output(prefix + "stubs/" + n, dir = True)
         module_flags = cmd_args("-c", src_of[n], "-o", out[o_of[n]], "-ohi", out[hi_of[n]], "-stubdir", stubdir.as_output())
         mkdirs = [stubdir.as_output()]
-        if closure_files:
-            module_flags.add(tag.tag_artifacts(cmd_args(hidden = closure_files)))
         if program_nodes[n]:
-            # If the compile runs programs, such as a preprocessor that
-            # lists a directory (like hspec-discover), the program may write
-            # a module that depends on the target's set of modules. So we
-            # need to compile again whenever that set changes.
+            # A preprocessor can list a directory to discover modules.
+            # Adding a module can change the code it generates even if
+            # the imports stay the same.
             module_flags.add(cmd_args(hidden = module_list))
         if n in cpp_nodes:
             # Every compile already has the target's cpp_includes as phantom inputs
@@ -534,7 +500,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         if hie != None:
             path = _node_file(n, "hie")
             hie_map[path] = actions.declare_output(prefix + "hie/" + n + "/" + path)
-            module_flags.add("-hiedir", _dir_of(hie_map[path].as_output(), n, "hie"))
+            module_flags.add("-hiedir", cmd_args(hie_map[path].as_output(), parent = path.count("/") + 1))
 
         # The request that the action sends to the worker, or to the compile
         # tool if there is no worker (see Note [The persistent worker]).
@@ -560,15 +526,13 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             "--source",
             src_of[n],
             "--outdir",
-            _dir_of(out[o_of[n]], n, osuf),
+            tag.tag_artifacts(object_dir),
             "--hisuf",
             hisuf,
             "--boot" if _is_boot(n) else [],
             ["--loadable=" + d for d in loadable],
-            # Keep the worker's search path empty even if an old build
-            # left interfaces next to the objects.
             "--hidir",
-            cmd_args(_dir_of(out[o_of[n]], n, osuf), format = "{}/interfaces"),
+            empty_dir,
             tag.tag_artifacts(cmd_args(interface_map, format = "@{}", hidden = interfaces)),
             # Where each dependency's interfaces are (see unit_hidirs_arg).
             unit_hidirs_arg(mod_packages),
@@ -756,7 +720,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     osuf, hisuf = output_extensions(link_style, enable_profiling)
     # The suffixes of the outputs of -dynamic-too (see ghc_flags).
     dyn_osuf, dyn_hisuf = output_extensions(LinkStyle("shared"), enable_profiling)
-    prefix = per_module_dir(link_style, enable_profiling)
+    prefix = "per-module-" + variant + "/"
 
     # When GHC's internal interpreter loads dynamic objects, a static compile
     # makes them too, in case a splice runs one of the target's own modules
@@ -867,8 +831,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             {_module_of(n).replace(".", "/") + src.extension: src for n, src in nodes},
         )
 
-    out_dir = per_module_out_dir(link_style, enable_profiling)
-    module_outputs = _declare_module_outputs(ctx, out_dir, nodes, osuf, hisuf, dynamic_too, dyn_osuf, dyn_hisuf)
+    module_outputs = _declare_module_outputs(ctx, prefix + "out", nodes, osuf, hisuf, dynamic_too, dyn_osuf, dyn_hisuf)
     o_of = module_outputs.o
     hi_of = module_outputs.hi
     abi_of = module_outputs.abi
@@ -878,7 +841,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # A profiled compile's dynamic objects are profiled code, which GHC's
     # internal interpreter can't load.
     dynamic_objects = {} if enable_profiling else o_of if link_style == LinkStyle("shared") else dyn_o_of
-    splice_objects = _splice_objects(ctx, out_dir, nodes, o_of, dynamic_objects, enable_profiling, dynamic_from)
+    splice_objects = _splice_objects(ctx, o_of, dynamic_objects, enable_profiling, dynamic_from)
     objects = ctx.actions.declare_output("objects-" + variant, dir = True)
     hi = ctx.actions.declare_output("hi-" + variant, dir = True)
     stubs = ctx.actions.declare_output("stubs-" + variant, dir = True)
@@ -1056,9 +1019,10 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #   A compile gets complete interface directories for prebuilt libraries,
 #   libraries built with `ghc --make` and their dependencies. See Note
 #   [Compiling against dependencies module by module].
-# - The object files share a fixed output directory for each way the
-#   target is compiled. Interfaces have content-based paths. See
-#   Note [Content-based paths for module outputs].
+# - Each module's outputs have content-based paths. The compile tool
+#   and the worker get a map of the interfaces and a directory of links
+#   to the objects that a splice may need. See Note [Content-based paths
+#   for module outputs].
 # - A per-module dependency's early package db is available before any
 #   module compiles. Its library-less db names the complete interface
 #   tree. Its final db also names its library. See Note [Compiling against
@@ -1133,9 +1097,13 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # names A.abi, whose path and contents are unchanged. See Note [Early
 # cut-off by dep files].
 #
-# The objects stay at fixed paths. GHC's linker looks for a dynamic
-# object beside the ordinary object when it runs a splice. See Note
-# [Template Haskell modules], section 6.
+# 4. Why splices still need links
+#
+# When a splice loads a home module, GHC's linker ignores the dynamic
+# object path in ModLocation and looks beside the ordinary object instead
+# (GHC #28366). The two objects have different hashes, so the rules put
+# links to them in the same directory. See Note [Template Haskell modules],
+# section 6.
 
 # Note [Compiling against dependencies module by module]
 #
@@ -1400,11 +1368,11 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # 6. Splices that run the target's own modules
 #
 # A splice can run code of the target's own modules, as it can with --make.
-# GHC loads the objects of those modules from the output directory. So the
-# compile action of a Template Haskell module has the objects of all the
-# modules in its closure as tagged inputs. Its dep file lists only the
-# objects that a splice actually loaded (see Note [Early cut-off by dep
-# files]).
+# GHC looks for their objects under -odir. A compile that can run
+# splices gets its own directory of links to the objects in its closure.
+# The directory is a tagged input. The dep file lists the objects that
+# a splice actually loaded, using their content-based paths (see Note
+# [Early cut-off by dep files]).
 #
 # When GHC loads one of the target's modules, it also loads the libraries
 # that the module uses. It does this even when the splice only reads a
@@ -1452,11 +1420,12 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # itself, because B may not be compiled yet. If a splice in T runs A's
 # code, that code may call B's, and then GHC has to link B. But B's object
 # isn't an input of T's compile. So with per_module, a splice can't run
-# code of a module that T reaches only through boot files. GHC might still
-# find B's object in the output directory, left there by an earlier build,
-# but then T's compile would depend on a file that buck2 doesn't know
-# about. So the compile fails if a splice loaded such an object (see
-# DepFile in tools/ghc-api).
+# code of a module that T reaches only through boot files.
+#
+# T's object directory has no link to B. But the worker's interpreter
+# may already have loaded B for another splice. If GHC reports that T's
+# splice used B, we fail the compile because buck2 would have no way to
+# know when a change to B should recompile T (see DepFile in tools/ghc-api).
 #
 # In the persistent worker, a splice like this can fail even when T also
 # imports B normally. T's session sees B in the way that T's imports record
@@ -1658,11 +1627,19 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # Suppose the worker compiles A and then B, which imports A. We want B
 # to reuse what GHC already knows about A. But the path where GHC wrote
 # A.hi during A's compile was temporary. Only after that compile finished
-# could buck2 hash A.hi and give B its path.
+# could buck2 hash A.hi and give B its path. The same goes for A.o.
 #
 # Each request gets its own finder cache. Two compiles can run at the
 # same time with different inputs, so one must never pick up a file
-# location from the other.
+# location from the other. The worker sets -odir on the request's copy
+# of the session environment before GHC looks up any objects. This lets
+# requests with different object directories share a session.
+#
+# Suppose a splice in B runs code from A. In a --make session, B can
+# reuse A's entry in the home package table, but the worker must look
+# up A's object again through the links in B's object directory.
+# Otherwise GHC could record the temporary path and B's dep file could
+# miss the object whose code the splice ran.
 #
 # 2. Which requests share a session
 #
