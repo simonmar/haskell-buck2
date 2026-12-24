@@ -52,7 +52,7 @@ def _impl(ctx: bxl.Context):
         results[analysis.unwrap().as_dependency().label] = {spec.name: spec.validation_result for spec in validation_info.validations}
 
     actions = ctx.bxl_actions().actions
-    out = actions.declare_output("haskell-advice.txt", has_content_based_path = False)
+    out = actions.declare_output("haskell-advice.txt")
     actions.dynamic_output_new(_report(results = results, output = out.as_output()))
     ctx.output.print(ctx.output.ensure(out).abs_path())
 

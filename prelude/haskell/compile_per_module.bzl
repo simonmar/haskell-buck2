@@ -6,7 +6,6 @@ load(
     "@prelude//haskell:compile.bzl",
     "CompileResultInfo",
     "data_dirs_env",
-    "declare_hie_dir",
     "direct_dependency_libs",
     "get_exposed_package_args",
     "build_tools",
@@ -20,6 +19,7 @@ load(
     "splice_objects_kind",
     "tools_env",
     "uses_library_less_db",
+    "writes_hie_files",
 )
 load(
     "@prelude//haskell:library_info.bzl",
@@ -797,7 +797,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # reads the target's stubs directory, so we can also use it wherever
     # GHC needs an empty search path.
     empty_dir = ctx.actions.symlinked_dir("stubs-" + variant, {})
-    hie = declare_hie_dir(ctx, variant)
+    hie = ctx.actions.declare_output("hie-" + variant, dir = True) if writes_hie_files(ctx) else None
 
     # The libdir of the GHC that compiles the target. The tools need it to
     # run GHC's code (see Libdir and Request in tools/ghc-api).

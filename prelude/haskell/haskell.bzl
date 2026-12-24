@@ -522,9 +522,7 @@ def _make_package(
     # Don't expose boot sources, as they're only meant to be used for compiling.
     modules = [x for x, src in srcs_to_pairs(ctx.attrs.srcs) if is_haskell_src(src)]
 
-    # At a fixed path: the conf gives the directories it names from the db's
-    # own location (${pkgroot}).
-    db = ctx.actions.declare_output("db-" + db_variant, has_content_based_path = False)
+    db = ctx.actions.declare_output("db-" + db_variant)
 
     # The package names the directories of the interfaces and libraries it
     # was given, wherever they are, by their paths relative to ${pkgroot}: the
@@ -1513,8 +1511,7 @@ def _run_tools(ctx: AnalysisContext) -> list[Artifact]:
 # working if the binary is started from another directory (a test run by
 # run_in_cwd, say) or changes directory itself.
 def _run_wrapper(ctx: AnalysisContext, binary: Artifact) -> Artifact:
-    # At a fixed path: it finds the data dirs by paths relative to its own.
-    script = ctx.actions.declare_output(binary.basename + "-run", has_content_based_path = False)
+    script = ctx.actions.declare_output(binary.basename + "-run")
     tools = _run_tools(ctx)
     ctx.actions.write(
         script,
@@ -1581,9 +1578,7 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         dynamic_from = dynamic_from,
     )
 
-    # At a fixed path: it finds its shared libraries by paths relative to its
-    # own, which are worked out before it is linked.
-    output = ctx.actions.declare_output(ctx.attrs.exe_name or ctx.attrs.name, has_content_based_path = False)
+    output = ctx.actions.declare_output(ctx.attrs.exe_name or ctx.attrs.name)
     link = cmd_args(
         [haskell_toolchain.compiler] + ["-o", output.as_output()] + [haskell_toolchain.linker_flags] + [ctx.attrs.linker_flags],
         hidden = compiled.stubs,
@@ -1840,7 +1835,7 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         )
         linker_type = get_cxx_toolchain_info(ctx).linker_info.type
         rpath_ref = get_rpath_origin(linker_type)
-        rpath_ldflag = "-Wl,{}/{}".format(rpath_ref, sos_dir)
+        rpath_ldflag = cmd_args(symlink_dir, relative_to = (output, 1), format = "-Wl," + rpath_ref + "/{}")
         is_gnu_linker = linker_type == LinkerType("gnu")
 
         # `--disable-new-dtags`: without it, GNU ld's default emits the

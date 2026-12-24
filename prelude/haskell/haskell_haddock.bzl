@@ -9,7 +9,7 @@
 load("@prelude//:prelude_rule.bzl", "prelude_rule")
 load("@prelude//decls:common.bzl", "buck")
 load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
-load("@prelude//haskell:compile.bzl", "CompileResultInfo", "compile_args", "ghc_file_args", "haddock_from_interfaces", "run_ghc", "target_splice_env")
+load("@prelude//haskell:compile.bzl", "CompileResultInfo", "compile_args", "declare_incremental_dir", "ghc_file_args", "haddock_from_interfaces", "run_ghc", "target_splice_env")
 load("@prelude//linking:link_info.bzl", "LinkStyle")
 load(
     "@prelude//haskell:toolchain.bzl",
@@ -33,7 +33,7 @@ def haskell_haddock_lib(ctx: AnalysisContext, pkgname: str, link_style: LinkStyl
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
 
     iface = ctx.actions.declare_output("haddock-interface")
-    odir = ctx.actions.declare_output("haddock-html", dir = True)
+    odir = declare_incremental_dir(ctx, "haddock-html")
 
     # From the compile's interfaces, where haddock can, it runs no splices,
     # so it needs no dependency's library. Otherwise it compiles the
@@ -95,7 +95,7 @@ def haskell_haddock_lib(ctx: AnalysisContext, pkgname: str, link_style: LinkStyl
 def haskell_haddock_impl(ctx: AnalysisContext) -> list[Provider]:
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
 
-    out = ctx.actions.declare_output("haddock-html", dir = True)
+    out = declare_incremental_dir(ctx, "haddock-html")
 
     cmd = cmd_args(haskell_toolchain.haddock)
 
