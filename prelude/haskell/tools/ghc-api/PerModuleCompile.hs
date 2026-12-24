@@ -11,16 +11,18 @@
 module Main (main) where
 
 import Control.Exception (SomeException, displayException, fromException, handle, throwIO)
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, when)
+import qualified Data.Map.Strict as M
 import GHC.ResponseFile (expandResponse)
 import qualified Data.ByteString as B
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, createDirectoryLink, createFileLink, getTemporaryDirectory, makeAbsolute)
 import System.Environment (getArgs, getEnvironment)
 import System.Exit (ExitCode (..), exitWith)
-import System.FilePath (takeDirectory)
+import System.FilePath (takeDirectory, takeExtension, (</>))
 import System.IO (Handle, IOMode (WriteMode), hPutStrLn, hSetBinaryMode, stderr, withBinaryFile)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, waitForProcess)
 
+import GHC.Utils.TmpFs (withTempDirectory)
 import GHC.Utils.Panic (GhcException (..))
 
 import DepFile (writeDepFiles)
@@ -36,14 +38,44 @@ main = handle failed $ do
   -- GHC's environment. So GHC gets the variables of the request's data dirs
   -- (see Note [Data files of splices] in compile_per_module.bzl).
   env <- withRequestEnv r <$> getEnvironment
-  (_, _, Just err, p) <- createProcess (proc (reqCompiler r) (reqSessionArgs r ++ outputDirFlags r ++ reqModuleArgs r)){std_err = CreatePipe, env = Just env}
-  createDirectoryIfMissing True (takeDirectory (reqDiagnostics r))
-  withBinaryFile (reqDiagnostics r) WriteMode (relay err)
-  code <- exitCode <$> waitForProcess p
+  tmp <- getTemporaryDirectory
+  code <- withTempDirectory tmp "interfaces" $ \dir -> do
+    flags <- interfaceFlags dir r
+    (_, _, Just err, p) <- createProcess (proc (reqCompiler r) (flags ++ reqModuleArgs r)){std_err = CreatePipe, env = Just env}
+    createDirectoryIfMissing True (takeDirectory (reqDiagnostics r))
+    withBinaryFile (reqDiagnostics r) WriteMode (relay err)
+    exitCode <$> waitForProcess p
   when (code /= 0) $ exitWith (ExitFailure code)
   case moduleArg "-ohi" r of
     Just hi -> readInterface (reqLibdir r) hi >>= writeDepFiles r
     Nothing -> hPutStrLn stderr "per_module_compile: the request names no interface file (-ohi)" >> exitWith (ExitFailure 2)
+
+-- GHC expands ${pkgroot} relative to the path of the package db. A link
+-- to each early db lets us supply a private tree without registering the
+-- package again. Other packages already have complete import directories.
+interfaceFlags :: FilePath -> Request -> IO [String]
+interfaceFlags dir r = do
+  let home = dir </> "home"
+      units = M.fromList [(unit, db) | (unit, _) <- M.keys (reqInterfaces r), Just db <- [M.lookup unit (reqEarlyDbs r)]]
+      roots = M.fromList [(unit, dir </> show index) | (index, unit) <- zip [1 :: Int ..] (M.keys units)]
+      databases = M.fromList [(db, roots M.! unit </> "db") | (unit, db) <- M.toList units]
+      importDirs = M.insert (reqHomeUnit r) home (M.map (</> "interfaces") roots)
+      redirect ("-package-db" : db : rest) = "-package-db" : M.findWithDefault db db databases : redirect rest
+      redirect (arg : rest) = arg : redirect rest
+      redirect [] = []
+  forM_ (M.toList databases) $ \(db, link) -> do
+    createDirectoryIfMissing True (takeDirectory link)
+    makeAbsolute db >>= flip createDirectoryLink link
+  forM_ (M.toList (reqInterfaces r)) $ \((unit, node), files) ->
+    forM_ (M.lookup unit importDirs) $ \root -> do
+      let name = takeWhile (/= '-') node
+          link path = do
+            let dest = root </> map (\c -> if c == '.' then '/' else c) name ++ takeExtension path
+            createDirectoryIfMissing True (takeDirectory dest)
+            makeAbsolute path >>= flip createFileLink dest
+      link (interfacePath files)
+      mapM_ link (dynamicInterfacePath files)
+  pure (redirect (reqSessionArgs r) ++ outputDirFlags r{reqHidir = home})
 
 -- | Copy GHC's diagnostics to stderr as they come, and to the request's
 -- diagnostics file, bytes unchanged.

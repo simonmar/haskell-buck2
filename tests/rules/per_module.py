@@ -198,7 +198,7 @@ def check_advice_report(st):
 
 def check_early_db_conf(st):
     """lib's early package db names no library, and its import dir is the
-    per-module output dir; its final db names the library."""
+    directory the compile tool creates. Its final db names the library."""
     out = buck2("aquery", "all_actions(root//lib:lib)", "--output-all-attributes").stdout
     confs = {v.get("identifier"): v.get("contents", "") for v in json.loads(out).values() if v.get("kind") == "write"}
     expect("aquery shows the write of pkg-early-shared.conf (got {})".format(sorted(confs)), "pkg-early-shared.conf" in confs)
@@ -207,8 +207,7 @@ def check_early_db_conf(st):
     library_fields = {"hs-libraries", "extra-libraries", "library-dirs", "dynamic-library-dirs"}
     expect_set("library fields of lib's early db conf", set(early) & library_fields, set())
     dirs = early.get("import-dirs", [])
-    expect("lib's early db conf has one import-dir, the modules' output directory (got {})".format(dirs),
-           len(dirs) == 1 and re.fullmatch(r'"\$\{pkgroot\}/per-module-' + DEV_STYLE + r'/out"', dirs[0]) is not None)
+    expect_set("lib's early db import directory", set(dirs), {'"${pkgroot}/interfaces"'})
     expect("lib's final db conf names its library (fields: {})".format(sorted(final)), "extra-libraries" in final)
 
 
@@ -440,17 +439,17 @@ def check_plain_module_uses_early_dbs(st):
     - B.M against lib's early db;
     - flat-sources's User against make-lib's library-less db (make-lib is
       built with --make), with make-lib's interface dir;
-    - Chain.T, which imports Chain.M of m (built with --make), against m's
-      library-less db and p's early db (p is compiled per-module, below
-      m)."""
+    - Chain.T against the library-less dbs of both m and p. Building m
+      with --make already requires all of p's interfaces."""
     c = find_compile(st.actions, "lib-user", "B.M")
     expect_set("B.M's package dbs", c["dbs"], {"lib:early", "prebuilt-nolib"})
-    expect_set("B.M's interface dirs", c["hidirs"], {"lib:out"})
+    expect_set("B.M's interface dirs", c["hidirs"], set())
     c = find_compile(st.actions, "flat-sources", "User")
     expect_set("User's package dbs", c["dbs"], {"make-lib:nolib", "prebuilt-nolib"})
     expect_set("User's interface dirs", c["hidirs"], {"make-lib:hi"})
     c = find_compile(st.actions, "t", "Chain.T")
-    expect_set("Chain.T's package dbs", c["dbs"], {"m:nolib", "p:early", "prebuilt-nolib"})
+    expect_set("Chain.T's package dbs", c["dbs"], {"m:nolib", "p:nolib", "prebuilt-nolib"})
+    expect_set("Chain.T's interface dirs", c["hidirs"], {"m:hi", "p:hi"})
 
 
 def check_binary_unit(st):
@@ -481,7 +480,7 @@ def check_th_modules_dbs(st):
     for module in ["C.Splice", "C.Ann"]:
         c = find_compile(st.actions, "th-local-splice", module)
         expect_set("{}'s package dbs".format(module), c["dbs"], {"lib:early", "th-gen:final", "prebuilt"})
-        expect_set("{}'s interface dirs".format(module), c["hidirs"], {"lib:out", "th-gen:hi"})
+        expect_set("{}'s interface dirs".format(module), c["hidirs"], {"th-gen:hi"})
     c = find_compile(st.actions, "th-prebuilt-splice", "D.Splice")
     expect_set("D.Splice's package dbs", c["dbs"], {"lib:early", "th-gen:early", "prebuilt"})
     c = find_compile(st.actions, "th-make-dep", "MK.Lit")
@@ -703,6 +702,12 @@ def check_boot_cycle_inline(st):
     same. When Loop.Via compiles in another package, GHC needs Loop.B's
     full interface instead."""
     build("//boot-cycle-inline:boot-cycle-inline", "//boot-cycle-inline:client[interfaces]")
+    # The client needs the whole cycle, but only its full interfaces.
+    maps = glob.glob("buck-out/v2/art/root/boot-cycle-inline/__client__/__action___*/*/per-module-{}/maps/Loop.Via.interfaces".format(DEV_STYLE))
+    expect("the client has an interface map", maps)
+    with open(max(maps, key=os.path.getmtime)) as f:
+        args = f.read().splitlines()
+    expect_set("the client's interfaces", {args[i + 2] for i, arg in enumerate(args) if arg == "--interface"}, {"Loop.A", "Loop.B"})
 
 
 def rebuild(st):
@@ -713,9 +718,17 @@ def rebuild(st):
 
 def check_cutoff_comment(st):
     """A comment-only edit to A.Base recompiles A.Base alone."""
+    def outputs(suffix):
+        paths = glob.glob("buck-out/v2/art/root/lib/__lib__/*/per-module-{}/out/A/Base.{}".format(DEV_STYLE, suffix))
+        return {p for p in paths if re.search(r"/__lib__/[0-9a-f]{16}/", p)}
+
+    interfaces = outputs("*hi")
+    abis = outputs("abi")
     append("lib/A/Base.hs", "\n-- a comment\n")
     ran = rebuild(st)
     expect_set("modules compiled after a comment-only edit to A.Base", ran, {"lib:A.Base"})
+    expect("A.Base's changed interface has a new content-based path", interfaces and outputs("*hi") - interfaces)
+    expect("A.Base's ABI keeps its content-based path", abis and outputs("abi") == abis)
 
 
 # The categories of library and executable links.
@@ -912,6 +925,29 @@ def check_cutoff_instances(st):
         expect("I.High fails to compile after an edit to {} (got:\n{})".format(path, tail(p.stderr, 15)),
                p.returncode != 0 and "haskell_compile {}/I.High".format(DEV_LIBRARY_COMPILE) in p.stderr and error in p.stderr)
         build("//instances:high")
+
+
+def check_cutoff_below_make(st):
+    """When Chain.T imports Chain.P directly as well as through a library
+    built with --make, its dep file still tracks Chain.P's ABI."""
+    t = "make-between/Chain/T.hs"
+    p = "make-between/Chain/P.hs"
+    target = "//make-between:t"
+
+    def check():
+        replace(t, "import Chain.M (m)", "import Chain.M (m)\nimport Chain.P (P(..))")
+        replace(t, "t = show m", "t = show m ++ show (P 2)")
+        build(target)
+        tagged, _ = dep_file(target, "haskell_compile", DEV_LIBRARY_COMPILE + "/Chain.T")
+        expect("Chain.T's dep file lists Chain.P's ABI", "p:Chain.P.abi" in tagged)
+        append(p, "\n-- a comment\n")
+        build(target)
+        expect_set("per-module compiles after a comment in Chain.P", compiled_modules(what_ran()), {"p:Chain.P"})
+        replace(p, "deriving (Show)", "deriving (Show, Eq)")
+        build(target)
+        expect_set("per-module compiles after Chain.P gains an instance", compiled_modules(what_ran()), {"p:Chain.P", "t:Chain.T"})
+
+    restoring(t, lambda: restoring(p, check))
 
 
 def check_unrelated_modules(st):

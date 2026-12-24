@@ -83,7 +83,6 @@ load(
     "HaskellLibraryInfo",
     "HaskellLibraryInfoTSet",
     "HaskellLibraryProvider",
-    "HaskellModuleFiles",
 )
 load(
     "@prelude//haskell:link_info.bzl",
@@ -505,9 +504,6 @@ def _make_package(
     # is ignored for an early or library-less package.
     dynamic_lib: list[Artifact],
     enable_profiling: bool,
-    # The directory, relative to the target's outputs, that the interfaces are
-    # written to (see import_dir on CompileResultInfo). 
-    import_dir: str,
     # Every library this one depends on, when it re-exports modules: the
     # package the module is defined in may be one that the dependency re-exports it
     # from, and ghc-pkg has to find it.
@@ -536,20 +532,11 @@ def _make_package(
     def pkgroot_path(artifact: Artifact, parent: int = 0) -> cmd_args:
         return cmd_args(artifact, parent = parent, relative_to = (db, 1), format = '"${pkgroot}/{}"')
 
-    # An early db mustn't depend on the target's interfaces. It is registered
-    # before any of the target's modules compile, so that a dependent's module
-    # can compile as soon as the interfaces it imports exist. So it refers to 
-    # the directory that the interfaces are written to by its path (`import_dir`),
-    # rather than by an artifact.
-    #
-    # It also has to use only that one directory, because GHC's dependency
-    # analysis accepts interfaces that don't exist yet _only_ when a package has
-    # a single import directory.
-    #
-    # Every other db names its interfaces using the `hi` artifacts, which is
-    # a lot simpler. 
+    # GHC can resolve imports before the interfaces exist when the db
+    # has exactly one import directory. The compile tool supplies that
+    # directory relative to its private link to the early db.
     if early:
-        import_dirs = cmd_args('"${pkgroot}/' + import_dir + '"')
+        import_dirs = '"${pkgroot}/interfaces"'
     else:
         import_dirs = cmd_args([pkgroot_path(d) for d in hi], delimiter = ", ")
     native_dirs = [pkgroot_path(native_libs.dir)] if native_libs != None else []
@@ -673,8 +660,7 @@ def _link_library(
     nlis: list[MergedLinkInfo],  # native link infos from all deps
     link_style: LinkStyle,
     enable_profiling: bool,
-    # The variant's compile. For "shared", this may be the dynamic view of
-    # a static compile (see _dynamic_view).
+    # A static -dynamic-too compile also supplies the shared variant.
     compiled: CompileResultInfo,
 ) -> Library:
     linker_info = ctx.attrs._cxx_toolchain[CxxToolchainInfo].linker_info
@@ -841,7 +827,6 @@ def _register_library(
         [library.libs[0]],
         [splice_variant.libs[0]],
         enable_profiling = enable_profiling,
-        import_dir = compiled.import_dir,
         all_hlis = all_hlis,
         native_libs = native_libs,
     )
@@ -1029,35 +1014,14 @@ def _splice_variant_style(ctx: AnalysisContext, link_style: LinkStyle) -> LinkSt
     dynamic_ghc = ctx.attrs._haskell_toolchain[HaskellToolchainInfo].dynamic_ghc
     return LinkStyle("shared") if dynamic_ghc else link_style
 
-# Given a compilation built with -dynamic-too, produce a `CompileResultInfo`
-# that sees the "extra" dynamic interface files as the primary ones. The
-# objects need no change, because the shared variant's link takes the .dyn_o
-# files from the same directory.
-def _dynamic_view(compiled: CompileResultInfo) -> CompileResultInfo:
-    modules = None
-    if compiled.modules != None:
-        modules = {m: HaskellModuleFiles(hi = f.dyn_hi, abi = f.abi) for m, f in compiled.modules.items()}
-    return CompileResultInfo(
-        objects = compiled.objects,
-        hi = compiled.hi,
-        stubs = compiled.stubs,
-        hie = compiled.hie,
-        import_dir = compiled.import_dir,
-        modules = modules,
-        closures = compiled.closures,
-        dynamic_objects = compiled.dynamic_objects,
-        advice = compiled.advice,
-        diagnostics = compiled.diagnostics,
-    )
-
 # The HaskellLibraryInfo fields that per-module compiles of a library's
 # dependents use (see library_info.bzl). They are filled in for every
 # library, whether or not it is itself compiled per-module, because any of
 # its dependents might be:
 #
 # - For a library built with --make: its library-less db, and `below`.
-# - For a library compiled per-module: its early db, the files of each of
-#   its modules, and their closure sets.
+# - A library compiled per-module also supplies an early db and each
+#   module's closure set.
 def _per_module_fields(
         ctx: AnalysisContext,
         link_style: LinkStyle,
@@ -1069,16 +1033,17 @@ def _per_module_fields(
         all_hlis: list[HaskellLibraryInfo] = [],
         hi: list[Artifact] = [],
         below: [TransitiveSet, None] = None) -> dict:
-    if compiled.modules == None:
+    nolib_db = _make_package(ctx, link_style, pkgname, libname, hlis, hi, [], [], enable_profiling = enable_profiling, all_hlis = all_hlis, library_less = True)
+    if compiled.closures == None:
         # Built with --make: the library-less db its per-module dependents
         # compile against, and its dependencies.
         return {
             "below": below,
-            "early_db": _make_package(ctx, link_style, pkgname, libname, hlis, hi, [], [], enable_profiling = enable_profiling, import_dir = compiled.import_dir, all_hlis = all_hlis, library_less = True),
+            "early_db": nolib_db,
         }
     return {
-        "early_db": _make_package(ctx, link_style, pkgname, libname, hlis, [], [], [], enable_profiling = enable_profiling, import_dir = compiled.import_dir, all_hlis = all_hlis, early = True),
-        "modules": compiled.modules,
+        "early_db": _make_package(ctx, link_style, pkgname, libname, hlis, [], [], [], enable_profiling = enable_profiling, all_hlis = all_hlis, early = True),
+        "nolib_db": nolib_db,
         "closures": compiled.closures,
     }
 
@@ -1180,7 +1145,7 @@ def _library_variants(ctx: AnalysisContext, preferred_linkage: Linkage, consumed
             linkage = preferred_linkage,
             # When the shared variant and the static style that executables
             # use are both built, they come from one -dynamic-too compile
-            # instead of two independent ones (see _dynamic_view).
+            # that produces both sets of objects and interfaces.
             shared_from_static = consumed_static_link_style in unprof_styles and LinkStyle("shared") in unprof_styles,
         ),
         True: _Variants(
@@ -1321,8 +1286,6 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
         # `dynamic_from` on compile), which is built already.
         dynamic_from = libraries[_splice_variant_style(ctx, compile_style)].compiled if enable_profiling else None
         compiled = compile_variant(compile_style, enable_profiling, dynamic_from)
-        if compile_style != link_style:
-            compiled = _dynamic_view(compiled)
 
         # A profiled shared library is linked with the profiled libraries of
         # its dependencies.
@@ -1442,7 +1405,7 @@ def haskell_library_impl(ctx: AnalysisContext) -> list[Provider]:
     # it is compiled per-module.
     sub_targets["interfaces"] = [DefaultInfo(default_output = hlib_compiled[actual_link_style].hi)]
     sub_targets["repl"] = _repl(ctx, pkgname, native_libs)
-    if hlib_compiled[actual_link_style].modules != None:
+    if hlib_compiled[actual_link_style].closures != None:
         sub_targets["diagnostics.txt"] = [DefaultInfo(default_output = _diagnostics(ctx, hlib_compiled[actual_link_style]))]
 
     providers = [
@@ -1962,7 +1925,7 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         DefaultInfo(
             default_output = output,
             sub_targets = {"interfaces": [DefaultInfo(default_output = compiled.hi)], "repl": _repl(ctx, haskell_library_unit_id(ctx.label), _named_native_libs(ctx, _native_libs(ctx)))} | (
-                {"diagnostics.txt": [DefaultInfo(default_output = _diagnostics(ctx, compiled))]} if compiled.modules != None else {}
+                {"diagnostics.txt": [DefaultInfo(default_output = _diagnostics(ctx, compiled))]} if compiled.closures != None else {}
             ),
         ),
         RunInfo(args = run),

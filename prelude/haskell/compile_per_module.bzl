@@ -2,7 +2,6 @@
 # action per module instead of one `ghc --make` action per target. See the
 # Notes at the end of this file, starting with Note [Per-module compilation].
 
-load("@prelude//:paths.bzl", "paths")
 load(
     "@prelude//haskell:compile.bzl",
     "CompileResultInfo",
@@ -25,7 +24,6 @@ load(
 load(
     "@prelude//haskell:library_info.bzl",
     "HaskellLibraryInfoTSet",
-    "HaskellModuleFiles",
 )
 load(
     "@prelude//haskell:toolchain.bzl",
@@ -46,6 +44,7 @@ load(
     "@prelude//linking:link_info.bzl",
     "LinkStyle",
 )
+load("@prelude//utils:graph_utils.bzl", "depth_first_traversal")
 
 # A module's closure set contains its interface files and those of all
 # the modules it imports, directly or indirectly, from targets compiled
@@ -67,43 +66,30 @@ PerModuleClosures = provider(fields = {"by_module": provider_field(dict)})
 # library, so that the compile doesn't wait for its library to be built, or
 # depend on it:
 #
-# - A dependency compiled per-module: its early db. This adds no inputs,
-#   because each module's compile adds the particular interfaces it imports
-#   itself.
-# - A dependency built with --make: its library-less db, with the library's
-#   interface directories as inputs.
+# - A dependency built with --make and every library it depends on use
+#   their library-less dbs and complete interface directories.
+# - For other per-module dependencies the early db is enough. Each
+#   compile adds the particular interfaces it imports.
 #
 # A module that runs Template Haskell (`runs_th`) also has the libraries of
 # its final dbs as inputs, because GHC's interpreter loads them.
-# `below_make` names the dependencies compiled per-module that some
-# dependency built with --make depends on. Their whole interface
-# directories are inputs as well: see Note [Compiling against dependencies
-# module by module]. `import_dirs_tag` tags all the interface inputs, so
-# that a compile's dep file can list the ones it read.
 #
 # The dbs are tagged inputs (see Note [Package dbs as tagged inputs]).
 #
-# As well as the flags, the result has `local_import_dirs`, the interface
-# directories of the --make dependencies with their library names,
-# `early_names`, the names of the dependencies on their early dbs, and
-# `unit_dbs`, the db of each library with its unit id.
-def _package_dbs(libs: list, final: set[str], below_make: set[str], import_dirs_tag, runs_th: bool):
+# The compile tool uses local_import_dirs for libraries with complete
+# interface directories. It gives each early db its own directory of links.
+def _package_dbs(libs: list, final: set[str], dep_closures: dict, import_dirs_tag, runs_th: bool):
     packagedb_args = cmd_args()
     packagedb_set = set()
     local_import_dirs = []
-    early_names = set()
+    early_dbs = {}
     for lib in libs:
         library_less = uses_library_less_db(lib, final)
-        db = lib.early_db if library_less else lib.db
-        packagedb_set.add(db)
-        if library_less and lib.modules != None:
-            early_names.add(lib.name)
-            if lib.name in below_make:
-                # A library built with --make depends on this one, and its
-                # interfaces refer to this one's: see Note [Compiling against
-                # dependencies module by module].
-                packagedb_args.add(import_dirs_tag.tag_artifacts(cmd_args(hidden = lib.import_dirs)))
+        if library_less and lib.name in dep_closures:
+            packagedb_set.add(lib.early_db)
+            early_dbs[lib.id] = lib.early_db
             continue
+        packagedb_set.add((lib.nolib_db or lib.early_db) if library_less else lib.db)
         import_dirs = lib.import_dirs
         # A prebuilt library's interfaces are listed in dep files too, by
         # its unit id, and by its name, since GHC before 9.10 names its
@@ -129,7 +115,7 @@ def _package_dbs(libs: list, final: set[str], below_make: set[str], import_dirs_
     # refer to.
     for db in packagedb_set:
         packagedb_args.add("-package-db", import_dirs_tag.tag_artifacts(db))
-    return struct(packagedb_args = packagedb_args, local_import_dirs = local_import_dirs, early_names = early_names)
+    return struct(packagedb_args = packagedb_args, local_import_dirs = local_import_dirs, early_dbs = early_dbs)
 
 # The suffix that marks a boot source or interface (.hs-boot or
 # .hi-boot). A boot file's node name (its key in srcs) is
@@ -162,50 +148,6 @@ def per_module_dir(link_style: LinkStyle, enable_profiling: bool) -> str:
 def per_module_out_dir(link_style: LinkStyle, enable_profiling: bool) -> str:
     return per_module_dir(link_style, enable_profiling) + "out"
 
-# The target's interface view: a directory with a link to the interface of
-# each of the target's current modules, at the path it has in the output
-# directory (see per_module_out_dir). We give GHC the interface view to
-# search for the target's modules (as a `hidir`), so the view ensures
-# that GHC never sees any unexpected or stale interface files.
-#
-# In contrast, the output directory itself may hold stale interface files.
-# For example:
-#
-# 1. T has a module M.
-# 2. We compile T.
-# 3. M is moved from T to a dependency D.
-# 4. We compile T, and GHC would pick up the stale M.hi from step 2.
-#
-# buck2 won't clean up M.hi, because there is now no action that produces it.
-#
-# The links are made before any module compiles, so most of them dangle at
-# first, and GHC finds a module only once its interface is written.
-def _declare_interface_view(ctx: AnalysisContext, out_dir: str, identifier: str, nodes: list, hisuf: str, dynamic_too: bool, dyn_hisuf: str) -> struct:
-    # The view is beside the output directory.
-    base = paths.dirname(out_dir)
-    view = ctx.actions.declare_output(paths.join(base, "interface-view"), dir = True, has_content_based_path = False)
-    exts = [hisuf] + ([dyn_hisuf] if dynamic_too and hisuf != dyn_hisuf else [])
-
-    # `targets` maps each directory of the view to the links in it. Each link
-    # points to the same path in the output directory. The script makes all
-    # of a directory's links with one `ln`, because running a program for
-    # each link takes seconds for a target of a thousand modules.
-    targets = {}
-    for n, _ in nodes:
-        for ext in exts:
-            f = _node_file(n, ext)
-            d = paths.dirname(f) or "."
-            targets.setdefault(d, []).append("../" * (f.count("/") + 1) + paths.basename(out_dir) + "/" + f)
-    script = ["mkdir -p " + " ".join(targets.keys())] + ["ln -s {} {}/".format(" ".join(ts), d) for d, ts in targets.items()]
-    links = ctx.actions.write(paths.join(base, "interface-view.sh"), script, has_content_based_path = False)
-    ctx.actions.run(
-        cmd_args("sh", "-c", 'script=$PWD/$2; mkdir -p "$1" && cd "$1" && sh -e "$script"', "sh", view.as_output(), links),
-        category = "haskell_view",
-        identifier = identifier,
-    )
-    # The script that makes the links also lists the target's modules.
-    return struct(dir = view, links = links)
-
 # The directory to give GHC as an import or output directory, worked out
 # from one node's output file in it. `artifact` is the node's file with
 # extension `ext`, and the result is the directory above the module's own
@@ -218,10 +160,8 @@ def _dir_of(artifact, node: str, ext: str) -> cmd_args:
 # tools/ghc-api/PerModuleDeps.hs). It returns:
 #
 # - imports: for each node, the nodes of this target that it imports.
-# - upstream: for each node, the modules it imports from dependencies
-#   compiled per-module, as (package id, module name) pairs. Imports from
-#   other dependencies are left out, since those aren't tracked module by
-#   module.
+# - upstream: for each node, the (unit id, module name) pairs it imports
+#   from other units.
 # - th: the nodes that may run Template Haskell, with why (the deps tool's
 #   "th_reason").
 # - programs: for each node, the programs that GHC runs for it and finds on
@@ -232,9 +172,9 @@ def _dir_of(artifact, node: str, ext: str) -> cmd_args:
 #   re-exported module is the dependency that re-exports it. A local
 #   library's unit id is its name.
 # - cpp: the nodes that use the C preprocessor.
-def _read_deps(label, deps: dict, nodes: list, module_libs: dict):
+def _read_deps(label, deps: dict, nodes: list):
     imports = {n: [] for n, _ in nodes}
-    upstream = {n: [] for n, _ in nodes}
+    upstream = {n: set() for n, _ in nodes}
     th = {}
     cpp = set()
     programs = {n: [] for n, _ in nodes}
@@ -244,9 +184,7 @@ def _read_deps(label, deps: dict, nodes: list, module_libs: dict):
             fail("{}: GHC's dependency analysis found {}, but srcs has no such module (or boot file)".format(label, n))
         imports[n] = d["imports"]
         for pkg, mod in d["external"]:
-            lib = module_libs.get(pkg)
-            if lib != None and mod in lib.modules and (pkg, mod) not in upstream[n]:
-                upstream[n].append((pkg, mod))
+            upstream[n].add((pkg, mod))
         if d["th"]:
             th[n] = d.get("th_reason", "module")
         if d["cpp"]:
@@ -255,20 +193,6 @@ def _read_deps(label, deps: dict, nodes: list, module_libs: dict):
         if "splice" in d:
             splice_imports[n] = [(pkg, mod) for pkg, mod in d["splice"]]
     return imports, upstream, th, splice_imports, programs, cpp
-
-# For each node, all the nodes of this target that it imports directly or
-# indirectly, with its direct imports first. `order` must be a dependency
-# order (each node after the nodes it imports), so that an import's closure
-# has already been computed when its importers need it.
-def _transitive_closure(order: list[str], imports: dict) -> dict:
-    closure = {}
-    for n in order:
-        c = set(imports[n])
-        for d in imports[n]:
-            for x in closure[d]:
-                c.add(x)
-        closure[n] = list(c)
-    return closure
 
 # Sort the nodes into dependency order, so that each node comes after the
 # nodes it imports. It returns the sorted nodes, and the nodes that couldn't
@@ -310,18 +234,12 @@ def _nodes(ctx: AnalysisContext) -> list:
             nodes.append((name if _is_boot(name) else name + _BOOT, src))
     return nodes
 
-# Declare each node's output files, all in the target's output directory
-# (see per_module_out_dir). They are at fixed paths rather than
-# content-based ones, so that GHC can find a module's interface from the
-# module's name.
-#
-# They are declared here, before the module graph is known, rather than in
-# the dynamic output that registers the compiles. That way the target can
-# give them to its dependents directly (in HaskellModuleFiles), and not only
-# through the objects and hi directories that the dynamic output builds.
+# Only the object files need predictable paths. GHC's interpreter looks
+# for a dynamic object beside the corresponding static or profiled object.
+# See Note [Content-based paths for module outputs].
 def _declare_module_outputs(ctx: AnalysisContext, out_dir: str, nodes: list, osuf: str, hisuf: str, dynamic_too: bool, dyn_osuf: str, dyn_hisuf: str):
     def declare(n, ext):
-        return ctx.actions.declare_output(out_dir + "/" + _node_file(n, ext), has_content_based_path = False)
+        return ctx.actions.declare_output(out_dir + "/" + _node_file(n, ext), has_content_based_path = ext in (hisuf, dyn_hisuf, "abi"))
 
     return struct(
         o = {n: declare(n, osuf) for n, _ in nodes},
@@ -362,7 +280,7 @@ def _splice_objects(ctx: AnalysisContext, out_dir: str, nodes: list, o_of: dict,
 # of the rules reports the mismatch rather than misreading the request. When
 # either the request or the worker's outputs change, bump this and the
 # version in tools/ghc-api/Contract.hs.
-_WORKER_CONTRACT = "10"
+_WORKER_CONTRACT = "11"
 
 # The dynamic output of a per-module compile. It runs once the deps tool has
 # written the module graph. It registers a compile action for each node,
@@ -374,9 +292,6 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     out = {a: o for a, o in zip(artifacts, outputs)}
     nodes = s.nodes
     src_of = s.src_of
-    modules = s.modules
-    module_libs = s.module_libs
-    module_lib_dirs = s.module_lib_dirs
     splice_infos = s.splice_infos
     packages = s.packages
     early_packages = s.early_packages
@@ -399,8 +314,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     tag = s.tag
     hie = s.hie
     src_tree = s.src_tree
-    interface_view = s.interface_view.dir
-    module_list = s.interface_view.links
+    module_list = actions.write(prefix + "modules", [n for n, _ in nodes])
     extra_srcs = s.extra_srcs
     base_cmd = s.base_cmd
     data_dirs = s.data_dirs
@@ -409,11 +323,10 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     compile_script = s.compile_script
 
     graph = deps.read_json()
-    imports, upstream, th_nodes, splice_imports, program_nodes, cpp_nodes = _read_deps(s.label, graph["nodes"], nodes, module_libs)
+    imports, upstream, th_nodes, splice_imports, program_nodes, cpp_nodes = _read_deps(s.label, graph["nodes"], nodes)
     order, left = _dependency_order(nodes, imports)
     if left:
         fail("{}: import cycle among {}".format(s.label, ", ".join(left)))
-    closure = _transitive_closure(order, imports)
 
     dep_closure_sets = {name: dv.providers[PerModuleClosures].by_module for name, dv in dep_closures.items()}
     upstream_sets = {
@@ -422,20 +335,20 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     }
 
     def interface_args(n):
-        files = modules[n]
-        return [files.hi, files.abi] + ([files.dyn_hi] if files.dyn_hi != None else [])
+        return ["--interface", s.this_pkg, n, hi_of[n], abi_of[n], dyn_hi_of.get(n, "-")]
 
     # Within this unit a SOURCE import can use a boot interface.
     # Keeping the boot file separate lets us compile the importer
     # before the implementation.
     home_closures = {}
-    upstream_closure_sets = {}
+    import_interfaces = {}
     for n in order:
         children = [home_closures[i] for i in imports[n]] + upstream_sets[n]
         home_closures[n] = actions.tset(_ModuleClosureTSet, value = interface_args(n), children = children)
 
-        # The compile gets this unit's own interfaces separately below.
-        upstream_closure_sets[n] = actions.tset(_ModuleClosureTSet, children = [upstream_closure_sets[i] for i in imports[n]] + upstream_sets[n])
+        # To compile A we need only its imports' interfaces. A module
+        # that imports A also needs A's own interface.
+        import_interfaces[n] = actions.tset(_ModuleClosureTSet, children = children).project_as_args("interfaces")
 
     # Other units need full interfaces even across SOURCE imports.
     # Following those imports to the implementations can create cycles.
@@ -524,20 +437,15 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     # turn the usages GHC records into dep file entries, for a compile with
     # the package flags `p`. They change with the target's dependencies too,
     # so they are in a phantom input response file too.
-    #
-    # These are paths only, not inputs. The interfaces themselves are inputs
-    # already: through upstream_closure_sets, and, for --make libraries,
-    # through the package db flags. For a dependency compiled per-module, the
-    # path is worked out from one of its interface files, so as an input it
-    # would make the module wait for that particular interface for no reason.
     unit_hidirs_files = {}
 
     def unit_hidirs_arg(p):
         if p.name not in unit_hidirs_files:
-            dirs = sorted(p.local_import_dirs + [(name, d) for name, d in module_lib_dirs.items() if name in p.early_names], key = lambda u: u[0])
+            dirs = sorted(p.local_import_dirs, key = lambda u: u[0])
             unit_hidirs_files[p.name], _ = actions.write(
                 prefix + "unit-hidirs/" + p.name,
-                [cmd_args(d, format = "--unit-hidir=" + unit + "={}", ignore_artifacts = True) for unit, d in dirs],
+                [cmd_args(d, format = "--unit-hidir=" + unit + "={}", ignore_artifacts = True) for unit, d in dirs] +
+                [["--early-db", unit, db] for unit, db in p.early_dbs.items()],
                 allow_args = True,
             )
         return tag.tag_artifacts(cmd_args(unit_hidirs_files[p.name], format = "@{}"))
@@ -551,19 +459,20 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     # run, for the haskell_modules_outside_worker check.
     outside_worker = {}
     for n in order:
-        # The module finds the interfaces it imports from this target through
-        # the target's interface view (see _declare_interface_view).
-        # The interface files of the module's closure are tagged inputs, so
-        # the module waits for exactly those, and its dep file can list them.
-        #
-        # (Giving each module a symlink tree of just its own closure was tried, but
-        # the trees took longer to materialise than the compiles themselves.)
+        mod_packages = splice_packages(n) if runs_th[n] else early_packages
+
+        # The map is a phantom input. See Note [Content-based paths for
+        # module outputs], section 3.
+        interfaces = import_interfaces[n]
+        interface_map, _ = actions.write(prefix + "maps/" + n + ".interfaces", interfaces, allow_args = True)
+
+        # Only splices need a list of the local modules whose objects
+        # they can load. A boot file has no code to load.
+        loadable = [d for d in depth_first_traversal(imports, imports[n]) if not _is_boot(d)] if runs_th[n] else []
+
         closure_files = []
-        for d in closure[n]:
-            closure_files += [hi_of[d], abi_of[d]]
-            if dynamic_too:
-                closure_files.append(dyn_hi_of[d])
-            if runs_th[n] and d in splice_objects:
+        for d in loadable:
+            if d in splice_objects:
                 # The objects a splice may load (see _splice_objects).
                 closure_files.append(splice_objects[d])
                 if splice_objects[d] != o_of[d]:
@@ -573,7 +482,6 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
                     # the .dyn_o next to it. So the compile needs that object
                     # as well. See Note [Template Haskell modules], section 6.
                     closure_files.append(o_of[d])
-        mod_packages = splice_packages(n) if runs_th[n] else early_packages
         # These are the build tools that the module's compile may run. Only
         # these tools are on the compile's PATH, so the compile depends only
         # on them. GHC itself may run a build tool, such as a preprocessor
@@ -587,15 +495,14 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         # has no splices. See Note [Data files of splices].
         module_data_dirs = {}
         if module_tools or runs_th[n]:
-            own_modules = [_module_of(d) for d in closure[n] if not _is_boot(d)]
-            module_data_dirs = compile_data_dirs(data_dirs, mod_packages.data_dirs, own_modules, bool(module_tools))
+            module_data_dirs = compile_data_dirs(data_dirs, mod_packages.data_dirs, loadable, bool(module_tools))
 
         # The flags specific to this module: its source and output files.
         # They go after the flags that all the target's modules share.
         stubdir = actions.declare_output(prefix + "stubs/" + n, dir = True)
         module_flags = cmd_args("-c", src_of[n], "-o", out[o_of[n]], "-ohi", out[hi_of[n]], "-stubdir", stubdir.as_output())
         mkdirs = [stubdir.as_output()]
-        if closure[n]:
+        if closure_files:
             module_flags.add(tag.tag_artifacts(cmd_args(hidden = closure_files)))
         if program_nodes[n]:
             # If the compile runs programs, such as a preprocessor that
@@ -603,10 +510,6 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             # a module that depends on the target's set of modules. So we
             # need to compile again whenever that set changes.
             module_flags.add(cmd_args(hidden = module_list))
-        # The interfaces that the module may read from dependencies compiled
-        # per-module. A Template Haskell module also gets the interfaces of the
-        # dependencies whose final dbs it compiles against, through those dbs.
-        module_flags.add(tag.tag_artifacts(cmd_args(hidden = upstream_closure_sets[n].project_as_args("interfaces"))))
         if n in cpp_nodes:
             # Every compile already has the target's cpp_includes as phantom inputs
             # (see below). But we can't tell if they're _actually_ used, since GHC doesn't  
@@ -657,20 +560,16 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             "--source",
             src_of[n],
             "--outdir",
-            _dir_of(out[hi_of[n]], n, hisuf),
+            _dir_of(out[o_of[n]], n, osuf),
             "--hisuf",
             hisuf,
             "--boot" if _is_boot(n) else [],
-            # The modules in the closure (not just boot files), whose objects
-            # a splice may load (see Note [Template Haskell modules]).
-            ["--loadable=" + d for d in closure[n] if not _is_boot(d)] if runs_th[n] else [],
-            # GHC finds the interfaces of the target's modules in the target's
-            # interface view (see _declare_interface_view). The view changes
-            # whenever the target's set of modules does, but that alone is no
-            # reason to compile again. So the view is a phantom input (see
-            # Note [Phantom inputs]).
+            ["--loadable=" + d for d in loadable],
+            # Keep the worker's search path empty even if an old build
+            # left interfaces next to the objects.
             "--hidir",
-            tag.tag_artifacts(cmd_args(interface_view)),
+            cmd_args(_dir_of(out[o_of[n]], n, osuf), format = "{}/interfaces"),
+            tag.tag_artifacts(cmd_args(interface_map, format = "@{}", hidden = interfaces)),
             # Where each dependency's interfaces are (see unit_hidirs_arg).
             unit_hidirs_arg(mod_packages),
             tag.tag_artifacts(cmd_args(src_tree, format = "--srcroot={}")) if src_tree != None else [],
@@ -879,23 +778,24 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 
     exposed_package_args = get_exposed_package_args(ctx, link_style, False, enable_profiling)
 
-    # The dependencies compiled per-module that some dependency built with
-    # --make depends on, found through the --make libraries' `below` sets
-    # (see Note [Compiling against dependencies module by module]).
+    # We need complete interface trees for libraries below a --make
+    # dependency. For the others we can follow the imports module by module.
+    # See Note [Compiling against dependencies module by module].
     below = ctx.actions.tset(HaskellLibraryInfoTSet, children = [lib.below for lib in dep_libs if lib.below != None])
-    below_make = set([lib.name for lib in below.traverse() if lib.modules != None])
+    below_make = set([lib.name for lib in below.traverse()])
+    dep_closures = {lib.name: lib.closures for lib in dep_libs if lib.closures != None and lib.name not in below_make}
 
     # A module with explicit level imports calls this from the dynamic
     # output, with the packages that its splice imports need.
     def packages(name, final, runs_th = True):
-        dbs = _package_dbs(dep_libs, final, below_make, tag, runs_th)
+        dbs = _package_dbs(dep_libs, final, dep_closures, tag, runs_th)
         return struct(
             # Names the set of flags, for the file that a compile reads them
             # from (see package_args in _register_modules_impl).
             name = name,
             args = cmd_args(exposed_package_args, dbs.packagedb_args),
             local_import_dirs = dbs.local_import_dirs,
-            early_names = dbs.early_names,
+            early_dbs = dbs.early_dbs,
             final = final,
             # The data dirs that the Paths_<pkg> modules of the libraries in
             # `final` read (see Note [Data files of splices]).
@@ -919,7 +819,6 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # that we use the exact same set of libraries for both TH and non-TH modules, 
     # which reduces the chance that the worker needs to split the session.
     early_packages = packages("early", set([lib.name for lib in dep_libs if lib.is_prebuilt and lib.name in target_final]), runs_th = False)
-    module_libs = {lib.name: lib for lib in dep_libs if lib.modules != None}
     this_pkg = pkgname or haskell_library_unit_id(ctx.label)
 
     # Every module is compiled with -this-unit-id. A library's unit is the
@@ -970,7 +869,6 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 
     out_dir = per_module_out_dir(link_style, enable_profiling)
     module_outputs = _declare_module_outputs(ctx, out_dir, nodes, osuf, hisuf, dynamic_too, dyn_osuf, dyn_hisuf)
-    interface_view = _declare_interface_view(ctx, out_dir, compile_id, nodes, hisuf, dynamic_too, dyn_hisuf)
     o_of = module_outputs.o
     hi_of = module_outputs.hi
     abi_of = module_outputs.abi
@@ -996,9 +894,9 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # deps tool runs (see tools/ghc-api/PerModuleDeps.hs). For each node, it
     # finds the imports, both from this target and from dependencies,
     # whether the node may run Template Haskell, and what it imports at the
-    # splice level. It runs against the early dbs, so it doesn't wait for
-    # any dependency compiled per-module. (It does wait for dependencies
-    # built with --make, whose interfaces are inputs of their package dbs.)
+    # splice level. The deps tool uses early dbs wherever it can. It waits
+    # for the interfaces of dependencies built with --make and of the
+    # libraries they depend on.
     # The tool is given each node with its source, and the GHC flags without
     # the compiler itself, because it runs GHC's analysis in-process.
     deps = ctx.actions.declare_output(prefix + "deps.json")
@@ -1031,25 +929,10 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
         identifier = compile_id,
     )
 
-    # The output directory of each dependency compiled per-module, where the
-    # compile tool looks up its interfaces. It is worked out from the
-    # interface of the dependency's first module. Every such dependency has
-    # at least one module, since a target without any goes through compile()
-    # instead (see compiles_per_module).
-    def out_dir_of(lib):
-        m, files = list(lib.modules.items())[0]
-        return _dir_of(files.hi, m, hisuf)
-
-    module_lib_dirs = {name: out_dir_of(lib) for name, lib in module_libs.items()}
-
     # The names of the prebuilt dependencies by unit id. The deps tool names
     # the packages that splice imports come through by unit id.
     prebuilt_names = {lib.id: lib.name for lib in dep_libs if lib.is_prebuilt}
 
-    modules = {
-        n: HaskellModuleFiles(hi = hi_of[n], abi = abi_of[n], dyn_hi = dyn_hi_of[n] if dynamic_too else None)
-        for n, _ in nodes
-    }
     # The results of the advice checks (see Note [Advice]).
     advice = {name: ctx.actions.declare_output(prefix + "advice/" + name + ".json") for name in ADVICE_CHECKS}
     all_outputs = [objects, hi, stubs] + advice.values()
@@ -1064,9 +947,6 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             compile_script = haskell_toolchain.per_module_compile or ctx.attrs._per_module_compile[RunInfo],
             nodes = nodes,
             src_of = src_of,
-            modules = modules,
-            module_libs = module_libs,
-            module_lib_dirs = module_lib_dirs,
             prebuilt_names = prebuilt_names,
             splice_infos = splice_infos,
             packages = packages,
@@ -1092,7 +972,6 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             tag = tag,
             hie = hie,
             src_tree = src_tree,
-            interface_view = interface_view,
             extra_srcs = extra_srcs,
             base_cmd = base_cmd,
             cpp_includes = cpp_includes,
@@ -1104,11 +983,11 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
         ),
         deps = deps,
         libdir = libdir,
-        dep_closures = {lib.name: lib.closures for lib in module_libs.values()},
+        dep_closures = dep_closures,
         artifacts = all_outputs,
         outputs = [a.as_output() for a in all_outputs],
     ))
-    return CompileResultInfo(objects = objects, hi = hi, stubs = stubs, hie = hie, diagnostics = diag_of.values(), modules = modules, closures = closures, import_dir = out_dir, advice = advice, dynamic_objects = dynamic_objects)
+    return CompileResultInfo(objects = objects, hi = hi, stubs = stubs, hie = hie, diagnostics = diag_of.values(), closures = closures, advice = advice, dynamic_objects = dynamic_objects)
 
 # Note [Advice]
 #
@@ -1167,30 +1046,23 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #   checks that the two agree.
 # - Module graph: the target's nodes and their imports, from GHC's own
 #   dependency analysis of all of its sources, in one action (the deps tool,
-#   tools/ghc-api/PerModuleDeps.hs). This action needs only the
-#   sources and the package dbs, not any compiled dependency, and runs again
-#   whenever a source changes. A dynamic_output reads the graph and
+#   tools/ghc-api/PerModuleDeps.hs). This action runs again whenever
+#   a source changes. A dynamic_output reads the graph and
 #   registers the nodes' actions.
 # - Closure: everything a module imports, directly or indirectly, from the
 #   targets compiled per-module. A compile needs the interfaces of its whole
 #   closure, since GHC reads them for instances and type families. A
 #   Template Haskell module also needs the objects of its closure.
-#   Dependencies that are prebuilt or built with `ghc --make` aren't part of
-#   closures: a compile gets their modules whole, through their normal
-#   package dbs.
-# - Output directory: where all of a target's modules write their objects
-#   and interfaces, at fixed paths made from their module names. A target
-#   has one for each way it is compiled (static, shared, profiled; see
-#   per_module_out_dir). The objects and hi directories that the rest of the
-#   rules use are built from the modules' files with symlinked_dir. See
-#   Note [The output directory].
-# - Early and final package db: a dependency compiled per-module is
-#   registered twice. Its "early" db names no library, and its interfaces
-#   appear one by one as its modules compile. Its "final" db is the normal
-#   one, registered once its library is linked. See Note [Compiling against
-#   dependencies module by module]. A dependency built with --make also has
-#   a "library-less" db, the final db without the library (see Note
-#   [Libraries of the early package dbs]).
+#   A compile gets complete interface directories for prebuilt libraries,
+#   libraries built with `ghc --make` and their dependencies. See Note
+#   [Compiling against dependencies module by module].
+# - The object files share a fixed output directory for each way the
+#   target is compiled. Interfaces have content-based paths. See
+#   Note [Content-based paths for module outputs].
+# - A per-module dependency's early package db is available before any
+#   module compiles. Its library-less db names the complete interface
+#   tree. Its final db also names its library. See Note [Compiling against
+#   dependencies module by module].
 # - Template Haskell module: one that runs a splice, or evaluates an ANN
 #   pragma (GHC uses its interpreter for those too). It runs its
 #   dependencies' code at compile time, so it needs their libraries, not
@@ -1201,8 +1073,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #
 # The other Notes, in reading order
 #
-# - Note [The output directory]: where the modules' outputs go, and how GHC
-#   finds them.
+# - Note [Content-based paths for module outputs]: how GHC finds a
+#   module's files when each has its own path.
 # - Note [Compiling against dependencies module by module]: how a module
 #   can compile before its dependencies are finished.
 # - Note [Early cut-off by dep files]: which modules compile again after an
@@ -1215,68 +1087,55 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # - Note [The persistent worker]: compiling the modules in long-running
 #   GHC sessions rather than one `ghc -c` per module.
 
-# Note [The output directory]
+# Note [Content-based paths for module outputs]
 #
-# 1. The problem
+# 1. Why each file gets its own path
 #
-# GHC finds a module's interface only by searching directories for it by
-# name: a module of the target being compiled under its -hidir, and a
-# module of another unit under one of the import-dirs that the unit's
-# package db names. A compile needs the interfaces of its whole closure, so
-# all of them have to be where GHC will look for them. But with per-module 
-# compilationl, each module's compile is an action of its own, with its own 
-# outputs.
+# Suppose B imports A. Editing a comment in A changes the source hash
+# in A.hi, but leaves A's ABI alone. With a content-based path for each
+# file, buck2 can keep both versions of A.hi on disk and reuse A.abi at
+# exactly the same path. If we gave the whole directory a single
+# content-based path, even the path to A.abi would change.
 #
-# There are three ways to arrange the directories for GHC:
+# GHC normally looks for A.hi by name in an import directory. Why not
+# give it a tree of links to all the interfaces in A's target? If A and
+# B belong to the same target, building the tree would require B.hi
+# before we could compile B. If they belong to different targets, B
+# would have to wait for every module in A's target to compile.
 #
-# - Give each compile a directory of links to exactly the interfaces of its
-#   closure. We tried this, and the directories took longer to materialise
-#   than the compiles themselves: there is one per module, and each is as
-#   big as the module's closure.
-# - Give each module an output directory of its own, and each compile one
-#   -hidir per module of its closure. GHC searches every directory for every
-#   lookup, which is slow with hundreds of them.
-# - Tell GHC where each interface is, as the Swift, Clang and Go compilers
-#   let a build system do. GHC has no such option (see
-#   https://gitlab.haskell.org/ghc/ghc/-/issues/28226).
+# 2. How a compile finds its inputs
 #
-# 2. The solution
+# Each compile gets a response file that maps the nodes in its closure
+# to the paths of their interfaces and ABI files. The unit id
+# distinguishes modules with the same name in different packages.
+# A.hi-boot has its own entry because its hash differs from A.hi's.
+# Package databases still determine which unit provides an import and
+# whether the module is visible.
 #
-# All of a target's modules write their outputs to one directory, the
-# output directory (see per_module_out_dir), each at the path that GHC
-# expects from the module's name. The directory itself is not an
-# artifact! Each compile declares its own files as its outputs, and takes 
-# the files of its closure as its inputs. GHC is only given the directory's 
-# path. A dependent target finds the directory the same way, through the 
-# target's early package db (see Note [Compiling against dependencies module by module]).
+# The worker puts the interface paths in a private GHC finder cache
+# (see Note [What the worker can share]). Searching a shared directory
+# could pick up an old A.hi left behind when A moved to another target.
+# Building a fresh tree of links for each compile avoids that risk, but
+# in a chain of imports each tree repeats all the links in the last one.
 #
-# This works because buck2 puts each of an action's inputs at its path
-# before the action runs. So when a module compiles, the interfaces it may
-# read are in the directory where GHC looks for them. An action's key
-# comes from its inputs and its command line, and a cache stores and
-# restores each compile's own files, not the output directory itself, so 
-# caching works as usual.
+# The ghc program has no flag for this map (GHC #28226). When the compile
+# runs outside the worker, PerModuleCompile builds a private tree of links
+# for the home unit and each early package db. The early db names its
+# import directory relative to its parent, so a link to the db under the
+# private tree makes GHC find the links to that unit's interfaces.
 #
-# Since the output directory is shared, every compile of the target reads and 
-# writes the directory at the same time. That is safe because a compile reads 
-# only files that are its inputs, which buck2 has finished writing before 
-# it starts, and writes only its own files.
+# 3. Why a change to the map needn't recompile B
 #
-# 3. What can go wrong
+# The comment edit changes the path to A.hi in B's map. If the map were
+# a plain input, that alone would recompile B. So the map is a phantom
+# input (see Note [Phantom inputs]). When GHC records a use of A, the
+# worker and the compile tool use the map to find A.abi. B's dep file
+# names A.abi, whose path and contents are unchanged. See Note [Early
+# cut-off by dep files].
 #
-# GHC can in principle see whatever else is in the directory. With remote execution,
-# that is nothing: the directory holds only the action's inputs. Locally,
-# it holds every file ever written there, including those of modules that
-# have since been deleted from the target or moved to another, because
-# buck2 cleans up only the outputs of actions that still exist. A dependent
-# target can't find such a module, since its package db lists the modules
-# that exist. But the target's own compiles find their imports by searching
-# the directory, so they search the interface view instead, which links to
-# the current modules' interfaces only (see _declare_interface_view).
-#
-# The prelude's OCaml rules have the same problem, since OCaml's compiler
-# also searches directories, and solve it in the same way, though without a
-# view.
+# The objects stay at fixed paths. GHC's linker looks for a dynamic
+# object beside the ordinary object when it runs a splice. See Note
+# [Template Haskell modules], section 6.
 
 # Note [Compiling against dependencies module by module]
 #
@@ -1293,13 +1152,11 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #
 # 2. The solution
 #
-# A dependency compiled per-module also has an "early" package db (see the
-# `early_db` field of HaskellLibraryInfo). It is registered before
-# anything is compiled, names no library, and has D's output directory as
-# its import directory, which fills up as D's modules compile. X compiles
-# against D's early db, and depends on just the interface files it needs.
-# (D's final db, registered once its library is linked, is the normal one
-# that `ghc --make` would use.)
+# D's early package db lists its modules before any of them compile.
+# X uses it to resolve imports and gets the paths of the interfaces it
+# needs in its interface map. A consumer built with --make needs all the
+# interfaces at once. It uses D's library-less db, which points to the
+# assembled interface tree and can be built before D's library is linked.
 #
 # Two things tell us which interface files X needs:
 #
@@ -1318,14 +1175,11 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # interfaces refer to things defined in Y. But M has no closure sets, so
 # nothing tells a module that imports M that it needs Y's interface.
 #
-# To cover this, each library built with --make records the libraries it
-# depends on, in the `below` field of HaskellLibraryInfo. A per-module
-# compile collects these, picks out the libraries compiled per-module
-# (below_make), and gives every one of its modules their whole interface
-# directories as tagged inputs. That doesn't make anything wait longer than
-# it already does. Every module of the target already waits for M's
-# interfaces, and M, being built with --make, can't be compiled until all of
-# D has been.
+# Each library built with --make records its dependencies in the `below`
+# field of HaskellLibraryInfo. For those dependencies we use the same
+# library-less dbs and complete interface trees that --make uses. This
+# costs no parallelism. X already waits for M's interfaces, and compiling
+# M requires all of D's interfaces.
 #
 # 3. Home and external interfaces
 #
@@ -1378,9 +1232,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # also what GHC's own recompilation check reads:
 #
 # - For each imported module, its .abi file, which holds just the
-#   interface's ABI hash. Each action writes one next to its interface, from
-#   the interface itself (DepFile in tools/ghc-api, which the compile tool
-#   and the persistent worker share).
+#   interface's ABI hash. The compile tool and the persistent worker both
+#   use DepFile in tools/ghc-api to write this hash to a separate file.
 # - The objects of the target's own modules that a splice loaded, which GHC
 #   records as dependent files. (The dependencies' libraries are plain
 #   inputs instead, as Note [Template Haskell modules] explains.)
@@ -1637,9 +1490,8 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #
 # Every package db that a compile gets either names no library, or names
 # one that the compile depends on. For each local dependency, a compile
-# gets either a db that names no library (the early db of one compiled
-# per-module, or the library-less db of one built with --make), or its
-# final db, which names the library and brings it as an input of the
+# gets either an early or library-less db, which names no library, or
+# the final db, which names the library and brings it as an input of the
 # compile. A prebuilt dependency has a db that names no library too, the
 # same conf without the fields that name its libraries:
 #
@@ -1782,12 +1634,12 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #
 # 5. The import path
 #
-# A session finds the modules that a compile imports by looking up their
-# names on an import path. The import path is a tree that holds just the
-# target's sources. The project's source directories won't do, because they
-# can hold modules of other targets too, such as a sublibrary's, and the
-# session could find one of those instead of the target's own module of the
-# same name.
+# GHC uses the import path to analyse the target's sources when the
+# session starts. The project's source directories can hold modules of
+# other targets too. A sublibrary, for example, could have a module of
+# the same name. To keep GHC from finding the wrong one, the import path
+# is a tree of just the target's sources. Each compile gets its own
+# interface map (see Note [Content-based paths for module outputs]).
 #
 # 6. Memory and concurrency
 #
@@ -1801,21 +1653,38 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 
 # Note [What the worker can share]
 #
-# - The worker keeps a session for each target and set of session flags.
-#   A target can need several sessions because a splice needs extra
-#   package flags. The worker counts completed modules across those
-#   sessions so it can drop them all when the target finishes. The
-#   request's --target pairs the target label with the compile identifier
-#   (for example, static or shared). Otherwise a static compile of A would
-#   count towards a separate shared build of A. Two compiles can use the
-#   same object search directory (-odir) and write different files (-o).
+# 1. File locations belong to one request
 #
-# - One-shot sessions can share interfaces even across targets when
-#   GHC reads them with the same flags. Two build configurations can
-#   give A the same unit id and module name but different interfaces.
-#   The toolchain makes a separate WorkerInfo for each configuration,
-#   so those interfaces never meet in the same process. See Note
-#   [The flags an interface is read with] in tools/worker/src/Session.hs.
+# Suppose the worker compiles A and then B, which imports A. We want B
+# to reuse what GHC already knows about A. But the path where GHC wrote
+# A.hi during A's compile was temporary. Only after that compile finished
+# could buck2 hash A.hi and give B its path.
+#
+# Each request gets its own finder cache. Two compiles can run at the
+# same time with different inputs, so one must never pick up a file
+# location from the other.
+#
+# 2. Which requests share a session
+#
+# The worker keeps a session for each target and set of session flags.
+# A target can need several sessions because a splice needs extra
+# package flags. The worker counts completed modules across those
+# sessions so it can drop them all when the target finishes.
+#
+# The request's --target pairs the target label with the compile
+# identifier (for example, static or shared). Otherwise a static compile
+# of A would count towards a separate shared build of A. The object
+# search directory (-odir) can't identify a target because two compiles
+# can search the same directory and write different files (-o).
+#
+# 3. Which sessions share interfaces
+#
+# One-shot sessions can share interfaces across targets when GHC reads
+# them with the same flags. Two build configurations can give A the same
+# unit id and module name but different interfaces. The toolchain makes
+# a separate WorkerInfo for each configuration, so those interfaces never
+# meet in the same process. See Note [The flags an interface is read with]
+# in tools/worker/src/Session.hs.
 
 # Note [Data files of splices]
 #
@@ -1864,12 +1733,11 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # 1. The problem
 #
 # A module's compile gets the package db of every library that its target
-# depends on, directly or not. For a library compiled per-module, that is
-# its early db, which lists the library's modules, so adding a module to the
-# library changes it. Take //app, which depends on //mid, which depends on
-# //base-lib. If every db were a plain input, adding a module to //mid or
-# //base-lib would compile again every module of //app, even those whose
-# imports don't lead there.
+# depends on, directly or not. Each db lists the library's modules, so
+# adding a module to the library changes its db. Take //app, which depends
+# on //mid, which depends on //base-lib. If every db were a plain input,
+# adding a module to //mid or //base-lib would recompile every module of
+# //app, even those whose imports don't lead there.
 #
 # 2. Why no db needs to be a plain input
 #

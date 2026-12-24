@@ -1,8 +1,10 @@
 -- | The request that the rules send to compile each module, and the flags
 -- of the GHC session that compiles it.
-module Request (Request (..), parseRequest, commandSessionArgs, moduleArg, outputDirFlags, sessionFlags, sessionFlagsWith, withRequestEnv, withoutRts) where
+module Request (Request (..), InterfacePaths (..), parseRequest, commandSessionArgs, moduleArg, outputDirFlags, sessionFlags, sessionFlagsWith, withRequestEnv, withoutRts) where
 
 import Data.List (isPrefixOf, stripPrefix)
+import qualified Data.Map.Strict as M
+import Data.Maybe (fromMaybe)
 
 import Contract (contract)
 
@@ -11,17 +13,21 @@ import Contract (contract)
 -- compile_per_module.bzl):
 --
 -- > --request --contract V --target TARGET --libdir LIBDIR --depfile DEP --abi ABI
--- >   --module Foo/Bar --source Foo/Bar.hs --outdir OUT --hisuf SUF [--boot]
+-- >   --diagnostics FILE --module Foo/Bar --source Foo/Bar.hs
+-- >   --outdir OUT --hisuf SUF [--boot]
 -- >   --hidir DIR [--unit-hidir=UNIT=DIR]... [--srcroot=SRCS]... [--mkdir=DIR]...
+-- >   [--interface UNIT NODE HI ABI DYN_HI]... [--early-db UNIT DB]...
 -- >   [--data-dir=VAR=DIR]... [--loadable=MODULE]...
 -- >   -- ghc SESSION_FLAGS... -- -c Foo/Bar.hs -o ... -ohi ...
 --
--- The flags come in two parts: the session flags, which are the same for
--- every module of the target, and the module's own. The worker compiles the
--- module in the session, and takes only the outputs from the module's flags:
--- @-o@, @-ohi@, @-dyno@, @-dynohi@, @-hiedir@ and @-stubdir@. When buck2
--- doesn't use the worker, the compile tool (PerModuleCompile) takes the same
--- request.
+-- UNIT is the unit id, including for home modules. A boot file's NODE
+-- ends in "-boot". DYN_HI is "-" when there is no separate dynamic interface.
+--
+-- Modules of the same target share a worker session when their session
+-- flags agree. A module that runs a splice may need different package
+-- flags. The worker uses only the output flags from the module's own
+-- arguments (@-o@, @-ohi@, @-dyno@, @-dynohi@, @-hiedir@ and @-stubdir@).
+-- The compile tool (PerModuleCompile) passes both sets of flags to GHC.
 --
 -- LIBDIR is the libdir of the GHC that compiles the module. The worker and
 -- the compile tool run GHC's code in-process, and that code reads GHC's
@@ -34,24 +40,36 @@ data Request = Request
   , reqDiagnostics :: FilePath -- where to write the compile's messages, such as warnings
   , reqModPath :: String -- Foo/Bar
   , reqSource :: FilePath
-  , reqOutDir :: FilePath -- where every module's outputs are
+  , reqOutDir :: FilePath -- where the target's objects are
   , reqHisuf :: String
-  , reqHidir :: FilePath -- where the session finds the interfaces of the target's modules
+  , reqHidir :: FilePath -- where the worker searches for home modules missing from the map
   , reqUnitHidirs :: [(String, FilePath)] -- the dependencies' interface (and .abi) dirs, by unit id
+  , reqHomeUnit :: String
+  , reqInterfaces :: M.Map (String, String) InterfacePaths
+  , reqEarlyDbs :: M.Map String FilePath
   , reqSrcRoots :: [FilePath] -- trees of the target's sources, which go on the session's import path
   , reqMkdirs :: [FilePath] -- output directories to create first
   , reqDataDirs :: [(String, FilePath)] -- the variables for the module's splices, with the data dirs they name (see Note [Data files of splices] in compile_per_module.bzl)
   , reqBoot :: Bool -- whether the module is a boot file
   , reqLoadable :: [String] -- for a module that runs Template Haskell, the target's modules whose objects the compile has, so that its splices may load them (see Note [Template Haskell modules] in compile_per_module.bzl)
   , reqCompiler :: String
-  , reqSessionArgs :: [String] -- the session flags, which are the same for every module of the target
+  , reqSessionArgs :: [String] -- the flags shared by the modules in this session
   , reqModuleArgs :: [String] -- the module flags: `ghc -c`'s source and output files, -hiedir and -stubdir
+  }
+
+data InterfacePaths = InterfacePaths
+  { interfacePath :: FilePath
+  , abiPath :: FilePath
+  , dynamicInterfacePath :: Maybe FilePath
   }
 
 -- | The value that the request's module flags give `flag`, such as the
 -- interface file that @-ohi@ names.
 moduleArg :: String -> Request -> Maybe FilePath
-moduleArg flag r = case dropWhile (/= flag) (reqModuleArgs r) of
+moduleArg flag r = flagArg flag (reqModuleArgs r)
+
+flagArg :: String -> [String] -> Maybe String
+flagArg flag args = case dropWhile (/= flag) args of
   _ : v : _ -> Just v
   _ -> Nothing
 
@@ -75,6 +93,10 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
     go r ("--outdir" : v : rest) = go r{reqOutDir = v} rest
     go r ("--hidir" : v : rest) = go r{reqHidir = v} rest
     go r ("--hisuf" : v : rest) = go r{reqHisuf = v} rest
+    go r ("--early-db" : unit : db : rest) = go r{reqEarlyDbs = M.insert unit db (reqEarlyDbs r)} rest
+    go r ("--interface" : unit : node : hi : abi : dyn : rest) =
+      let paths = InterfacePaths hi abi (if dyn == "-" then Nothing else Just dyn)
+       in go r{reqInterfaces = M.insert (unit, node) paths (reqInterfaces r)} rest
     go r ("--boot" : rest) = go r{reqBoot = True} rest
     go r ("--" : compiler : rest)
       | null (reqTarget r) = Left "the request names no target (--target)"
@@ -87,6 +109,7 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
                 r
                   { reqCompiler = compiler
                   , reqSessionArgs = session
+                  , reqHomeUnit = fromMaybe "main" (flagArg "-this-unit-id" session)
                   , reqModuleArgs = drop 1 moduleArgs
                   , reqUnitHidirs = reverse (reqUnitHidirs r)
                   , reqSrcRoots = reverse (reqSrcRoots r)
@@ -117,6 +140,9 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
         , reqHisuf = ""
         , reqHidir = ""
         , reqUnitHidirs = []
+        , reqHomeUnit = ""
+        , reqInterfaces = M.empty
+        , reqEarlyDbs = M.empty
         , reqSrcRoots = []
         , reqMkdirs = []
         , reqDataDirs = []

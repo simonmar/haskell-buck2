@@ -50,7 +50,7 @@ import GHC.Unit.Module.Location (addBootSuffixLocn, addBootSuffixLocnOut)
 import GHC.Unit.Env (HomeUnitEnv (..), UnitEnv (..), ue_currentUnit, ue_findHomeUnitEnv, ue_updateHomeUnitEnv)
 import GHC.Unit.External (ExternalUnitCache, initExternalUnitCache)
 import GHC.Unit.State (UnitDatabase, UnitState)
-import GHC.Unit.Types (GenWithIsBoot (..), UnitId)
+import GHC.Unit.Types (GenWithIsBoot (..), Definite (..), GenUnit (RealUnit), UnitId, stringToUnitId)
 import GHC.Utils.Logger (LogFlags (..))
 import GHC.Utils.Outputable (empty, renderWithContext, ($+$))
 import GHC.Utils.Panic (throwGhcExceptionIO)
@@ -153,18 +153,13 @@ newSession libdir files names shared mode r = do
       targets <- mapM (\f -> guessTarget f (Just (homeUnitId (hsc_home_unit hsc))) Nothing) srcs
       setTargets targets
       analyseTargets) session)
-    -- The analysis looked up the modules imported from dependencies, and
-    -- most of their interfaces don't exist yet, since the interfaces in a
-    -- dependency's early package db are written one by one as its modules
-    -- compile. GHC's finder caches failed lookups as well as successful
-    -- ones, so the compiles start with an empty finder cache, sharing only
-    -- the file hashes.
-    fc <- initFinderCache
+    -- Discard the locations cached during dependency analysis. Each
+    -- compile gets its own finder cache and shares only the file hashes.
     hsc0 <- readIORef ref
     let modules = Set.fromList [(ms_mod_name ms, isBootSummary ms) | ms <- mgModSummaries (hsc_mod_graph hsc0)]
     hsc <- if oneShot then oneShotEnv shared r hsc0 else pure hsc0
     external <- if oneShot then pure (shExternal shared) else newMVar M.empty
-    let env = hsc{hsc_FC = withFileHashes files fc, hsc_hooks = stableForeignSources tmp (hsc_hooks hsc)}
+    let env = hsc{hsc_FC = files, hsc_hooks = stableForeignSources tmp (hsc_hooks hsc)}
     GhcSession env <$> newMVar (Homes M.empty M.empty) <*> pure tmp <*> pure (if analysed then Just modules else Nothing) <*> pure oneShot <*> pure external <*> interpreterLock (hsc_dflags hsc)
   where
     sources dir = do
@@ -356,6 +351,26 @@ stableForeignSources root hooks = hooks{runPhaseHook = Just (PhaseHook compilePh
             run (T_Cc lang pipe (hscSetFlags flags{includePaths = paths'} env) loc alias)
     compilePhase phase = run phase
 
+-- Each request has a different set of inputs. A session-wide finder cache
+-- could return a location discovered by a concurrent compile.
+withInterfaces :: Request -> HscEnv -> IO HscEnv
+withInterfaces r env = do
+  cache <- initFinderCache
+  forM_ (M.toList (reqInterfaces r)) $ \((unit, node), files) -> do
+    let boot = "-boot" `isSuffixOf` node
+        withoutBoot file = if boot then take (length file - length "-boot") file else file
+        name = withoutBoot node
+        key = mkModule (RealUnit (Definite (stringToUnitId unit))) (mkModuleName name)
+        dyn = fromMaybe (interfacePath files) (dynamicInterfacePath files)
+        hi = if "dyn_hi" `isSuffixOf` reqHisuf r then dyn else interfacePath files
+    -- When we have only A.hi-boot, we give GHC its path without the
+    -- suffix. The file at that path needn't exist. GHC adds "-boot" when it
+    -- looks up the boot interface. If we also have A.hi, its path has
+    -- a different hash, so ifaceOf looks up A.hi-boot in the map directly.
+    unless (boot && M.member (unit, name) (reqInterfaces r)) $
+      cacheInterface cache (hsc_dflags env) key (withoutBoot hi) (withoutBoot dyn)
+  pure env{hsc_FC = withFileHashes (hsc_FC env) cache}
+
 -- | Compile the request's module, passing each diagnostic to the given
 -- action, and then write the module's .abi file and dep file. It returns the
 -- node that it compiled. If the session's interpreter needs a lock (see
@@ -366,7 +381,7 @@ compile s report r = maybe id (\l -> withMVar l . const) (gsInterpLock s) (compi
 compileHeld :: GhcSession -> (Diagnostic -> IO ()) -> Request -> IO Node
 compileHeld s report r = do
   mapM_ (createDirectoryIfMissing True) (reqMkdirs r)
-  let hsc0 = gsEnv s
+  hsc0 <- withInterfaces r (gsEnv s)
   ems <- summariseSource hsc0 (reqSource r)
   ms1 <- either (throwDriverErrors hsc0) pure ems
   -- Before GHC 9.12, summariseFile treats a boot file as an ordinary
@@ -492,11 +507,12 @@ homeView s r key hsc ms = modifyMVar (gsHomes s) $ \homes0 -> do
     found <- findImport hsc imp
     pure [fst (importName imp) | Found _ m <- [found], isHomeModule (hsc_home_unit hsc) m]
   let sources = sourceImports ms
-  -- The module's own boot interface is looked for where GHC finds the
-  -- target's interfaces, not in the output directory, which may still hold
-  -- the boot interface of a boot file that has since been removed.
-  ownBoot <- if reqBoot r then pure False else doesFileExist (reqHidir r </> reqModPath r <.> (reqHisuf r ++ "-boot"))
-  homes1 <- foldM (\h mn -> ifaceOf hsc h (mn, NotBoot)) homes0 imports
+      hasOwnBoot
+        | reqBoot r = pure False
+        | M.member (reqHomeUnit r, moduleNameString own ++ "-boot") (reqInterfaces r) = pure True
+        | otherwise = doesFileExist (reqHidir r </> reqModPath r <.> (reqHisuf r ++ "-boot"))
+  ownBoot <- hasOwnBoot
+  homes1 <- foldM (\h mn -> ifaceOf r hsc h (mn, NotBoot)) homes0 imports
   -- Work out which modules the compile sees as boot interfaces, as GHC
   -- does in rnImports. Each import's interface records the boot files
   -- below it (dep_boot_mods), and whether each is reached only through
@@ -521,7 +537,7 @@ homeView s r key hsc ms = modifyMVar (gsHomes s) $ \homes0 -> do
       walk (h, graph) (n : todo)
         | n `M.member` graph = walk (h, graph) todo
         | otherwise = do
-            h' <- ifaceOf hsc h n
+            h' <- ifaceOf r hsc h n
             let iface = fst (hIfaces h' M.! n)
             let deps =
                   [node (gwib_mod d) (gwib_isBoot d) | (u, d) <- map directDep (Set.toList (dep_direct_mods (mi_deps iface))), u == unit]
@@ -581,14 +597,18 @@ addScc key graph ownBoot withKnot (h, env, below) scc = do
 
 -- | Read the node's interface and object from disk into 'hIfaces', unless
 -- they are there already.
-ifaceOf :: HscEnv -> Homes -> Node -> IO Homes
-ifaceOf hsc h n
+ifaceOf :: Request -> HscEnv -> Homes -> Node -> IO Homes
+ifaceOf r hsc h n
   | n `M.member` hIfaces h = pure h
   | otherwise = do
       found <- findModuleByName hsc (fst n)
       case found of
         Found loc0 m -> do
-          let loc = if snd n == IsBoot then addBootSuffixLocn loc0 else loc0
+          let loc = case snd n of
+                NotBoot -> loc0
+                IsBoot -> case M.lookup (reqHomeUnit r, moduleNameString (fst n) ++ "-boot") (reqInterfaces r) of
+                  Just files -> setLocationFile HiFile (interfacePath files) loc0
+                  Nothing -> addBootSuffixLocn loc0
           iface <- readInterfaceIn hsc (ml_hi_file loc)
           obj <- if snd n == IsBoot then pure Nothing else findObjectLinkableMaybe m loc
           pure h{hIfaces = M.insert n (iface, emptyHomeModInfoLinkable{homeMod_object = obj}) (hIfaces h)}

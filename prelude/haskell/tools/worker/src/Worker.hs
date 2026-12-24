@@ -291,9 +291,9 @@ Terms
   without the worker, the compile tool
   (prelude/haskell/tools/ghc-api/PerModuleCompile.hs) takes the same
   request.
-- Session flags: the flags of a request that are the same for all the
-  modules of its target. A target that is built in several ways (static,
-  shared, profiled) has a different set of session flags for each way.
+- Session flags: the flags shared by the modules in one session. Even
+  within one build of a target, a module that runs a splice can need
+  different package flags from the other modules.
 - Session: a GHC session for one target and set of flags. It keeps the
   interfaces it has read. The worker makes a session when the first
   request with its flags arrives, and drops it when it is no longer needed.
