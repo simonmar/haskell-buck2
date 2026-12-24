@@ -33,7 +33,7 @@ main :: IO ()
 main = handle failed $ do
   -- The rules pass some of the request's arguments in response files (@file).
   r <- either (\err -> hPutStrLn stderr ("per_module_compile: " ++ err) >> exitWith (ExitFailure 2)) pure . parseRequest =<< expandResponse =<< getArgs
-  mapM_ (createDirectoryIfMissing True) (reqMkdirs r)
+  mapM_ (createDirectoryIfMissing True) (moduleArg "-stubdir" r)
   -- GHC's interpreter runs the module's splices in GHC's own process, with
   -- GHC's environment. So GHC gets the variables of the request's data dirs
   -- (see Note [Data files of splices] in compile_per_module.bzl).

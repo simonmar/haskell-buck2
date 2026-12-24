@@ -13,9 +13,9 @@ import Contract (contract)
 -- compile_per_module.bzl):
 --
 -- > --request --contract V --target TARGET --libdir LIBDIR --depfile DEP --abi ABI
--- >   --diagnostics FILE --module Foo/Bar --source Foo/Bar.hs
+-- >   --diagnostics FILE --module Foo/Bar
 -- >   --outdir OUT --hisuf SUF [--boot]
--- >   --hidir DIR [--unit-hidir=UNIT=DIR]... [--srcroot=SRCS]... [--mkdir=DIR]...
+-- >   --hidir DIR [--unit-hidir=UNIT=DIR]... [--srcroot=SRCS]...
 -- >   [--interface UNIT NODE HI ABI DYN_HI]... [--early-db UNIT DB]...
 -- >   [--data-dir=VAR=DIR]... [--loadable=MODULE]...
 -- >   -- ghc SESSION_FLAGS... -- -c Foo/Bar.hs -o ... -ohi ...
@@ -25,8 +25,9 @@ import Contract (contract)
 --
 -- Modules of the same target share a worker session when their session
 -- flags agree. A module that runs a splice may need different package
--- flags. The worker uses only the output flags from the module's own
--- arguments (@-o@, @-ohi@, @-dyno@, @-dynohi@, @-hiedir@ and @-stubdir@).
+-- flags. The worker takes the source after @-c@ and the output
+-- flags from the module's arguments (@-o@, @-ohi@, @-dyno@, @-dynohi@,
+-- @-hiedir@ and @-stubdir@).
 -- The compile tool (PerModuleCompile) passes both sets of flags to GHC.
 --
 -- LIBDIR is the libdir of the GHC that compiles the module. The worker and
@@ -48,7 +49,6 @@ data Request = Request
   , reqInterfaces :: M.Map (String, String) InterfacePaths
   , reqEarlyDbs :: M.Map String FilePath
   , reqSrcRoots :: [FilePath] -- trees of the target's sources, which go on the session's import path
-  , reqMkdirs :: [FilePath] -- output directories to create first
   , reqDataDirs :: [(String, FilePath)] -- the variables for the module's splices, with the data dirs they name (see Note [Data files of splices] in compile_per_module.bzl)
   , reqBoot :: Bool -- whether the module is a boot file
   , reqLoadable :: [String] -- for a module that runs Template Haskell, the target's modules whose objects the compile has, so that its splices may load them (see Note [Template Haskell modules] in compile_per_module.bzl)
@@ -89,7 +89,6 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
     go r ("--abi" : v : rest) = go r{reqAbi = v} rest
     go r ("--diagnostics" : v : rest) = go r{reqDiagnostics = v} rest
     go r ("--module" : v : rest) = go r{reqModPath = v} rest
-    go r ("--source" : v : rest) = go r{reqSource = v} rest
     go r ("--outdir" : v : rest) = go r{reqOutDir = v} rest
     go r ("--hidir" : v : rest) = go r{reqHidir = v} rest
     go r ("--hisuf" : v : rest) = go r{reqHisuf = v} rest
@@ -104,25 +103,26 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
       | null (reqDiagnostics r) = Left "the request names no diagnostics file (--diagnostics)"
       | null (reqHidir r) = Left "the request names no interface directory (--hidir)"
       | otherwise =
-          let (session, moduleArgs) = break (== "--") rest
-           in Right
+          case break (== "--") rest of
+            (session, "--" : moduleArgs@("-c" : source : _)) ->
+              Right
                 r
                   { reqCompiler = compiler
                   , reqSessionArgs = session
                   , reqHomeUnit = fromMaybe "main" (flagArg "-this-unit-id" session)
-                  , reqModuleArgs = drop 1 moduleArgs
+                  , reqModuleArgs = moduleArgs
+                  , reqSource = source
                   , reqUnitHidirs = reverse (reqUnitHidirs r)
                   , reqSrcRoots = reverse (reqSrcRoots r)
-                  , reqMkdirs = reverse (reqMkdirs r)
                   , reqLoadable = reverse (reqLoadable r)
                   , reqDataDirs = reverse (reqDataDirs r)
                   }
+            _ -> Left "expected -c followed by the source file in the module arguments"
     -- The repeated arguments are collected in reverse, and put in order
     -- above. There can be hundreds of them.
     go r (x : rest)
       | Just v <- stripPrefix "--unit-hidir=" x, (unit, '=' : d) <- break (== '=') v = go r{reqUnitHidirs = (unit, d) : reqUnitHidirs r} rest
       | Just v <- stripPrefix "--srcroot=" x = go r{reqSrcRoots = v : reqSrcRoots r} rest
-      | Just v <- stripPrefix "--mkdir=" x = go r{reqMkdirs = v : reqMkdirs r} rest
       | Just v <- stripPrefix "--loadable=" x = go r{reqLoadable = v : reqLoadable r} rest
       | Just v <- stripPrefix "--data-dir=" x, (var, '=' : d) <- break (== '=') v = go r{reqDataDirs = (var, d) : reqDataDirs r} rest
       | otherwise = Left ("unexpected request argument " ++ show x)
@@ -144,7 +144,6 @@ parseRequest args = case drop 1 (dropWhile (/= "--request") args) of
         , reqInterfaces = M.empty
         , reqEarlyDbs = M.empty
         , reqSrcRoots = []
-        , reqMkdirs = []
         , reqDataDirs = []
         , reqBoot = False
         , reqLoadable = []

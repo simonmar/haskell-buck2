@@ -380,7 +380,7 @@ compile s report r = maybe id (\l -> withMVar l . const) (gsInterpLock s) (compi
 
 compileHeld :: GhcSession -> (Diagnostic -> IO ()) -> Request -> IO Node
 compileHeld s report r = do
-  mapM_ (createDirectoryIfMissing True) (reqMkdirs r)
+  mapM_ (createDirectoryIfMissing True) (moduleArg "-stubdir" r)
   -- The finder derives object paths from -odir when we populate the
   -- cache. Each splice can have a different directory of object links.
   let env = gsEnv s

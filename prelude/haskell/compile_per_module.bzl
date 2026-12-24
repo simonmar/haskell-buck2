@@ -44,7 +44,7 @@ load(
     "@prelude//linking:link_info.bzl",
     "LinkStyle",
 )
-load("@prelude//utils:graph_utils.bzl", "depth_first_traversal")
+load("@prelude//utils:graph_utils.bzl", "depth_first_traversal", "post_order_traversal")
 
 # A module's closure set contains its interface files and those of all
 # the modules it imports, directly or indirectly, from targets compiled
@@ -76,12 +76,14 @@ PerModuleClosures = provider(fields = {"by_module": provider_field(dict)})
 #
 # The dbs are tagged inputs (see Note [Package dbs as tagged inputs]).
 #
-# The compile tool uses local_import_dirs for libraries with complete
-# interface directories. It gives each early db its own directory of links.
+# The worker and compile tool use --unit-hidir to find the files to
+# list in the dep file for libraries with complete interface directories.
+# For units in the interface map, --early-db tells the compile tool
+# which package db to redirect to a private directory of links.
 def _package_dbs(libs: list, final: set[str], dep_closures: dict, import_dirs_tag, runs_th: bool):
     packagedb_args = cmd_args()
     packagedb_set = set()
-    local_import_dirs = []
+    unit_hidirs = []
     early_dbs = {}
     for lib in libs:
         library_less = uses_library_less_db(lib, final)
@@ -94,9 +96,9 @@ def _package_dbs(libs: list, final: set[str], dep_closures: dict, import_dirs_ta
         # A prebuilt library's interfaces are listed in dep files too, by
         # its unit id, and by its name, since GHC before 9.10 names its
         # wired-in units (base, say) by name rather than by their ids.
-        local_import_dirs += [(lib.id, d) for d in import_dirs if lib.is_prebuilt or not d.is_source]
+        unit_hidirs += [(lib.id, d) for d in import_dirs if lib.is_prebuilt or not d.is_source]
         if lib.is_prebuilt and lib.name != lib.id:
-            local_import_dirs += [(lib.name, d) for d in import_dirs]
+            unit_hidirs += [(lib.name, d) for d in import_dirs]
         # The interfaces are tagged, so that a compile's dep file can list
         # the ones it read. The libraries that a Template Haskell module
         # loads never appear in the dep file (see Note [Template Haskell
@@ -115,7 +117,11 @@ def _package_dbs(libs: list, final: set[str], dep_closures: dict, import_dirs_ta
     # refer to.
     for db in packagedb_set:
         packagedb_args.add("-package-db", import_dirs_tag.tag_artifacts(db))
-    return struct(packagedb_args = packagedb_args, local_import_dirs = local_import_dirs, early_dbs = early_dbs)
+    unit_args = [
+        cmd_args(d, format = "--unit-hidir=" + unit + "={}", ignore_artifacts = True)
+        for unit, d in sorted(unit_hidirs, key = lambda u: u[0])
+    ] + [["--early-db", unit, db] for unit, db in early_dbs.items()]
+    return packagedb_args, unit_args
 
 # The suffix that marks a boot source or interface (.hs-boot or
 # .hi-boot). A boot file's node name (its key in srcs) is
@@ -173,32 +179,6 @@ def _read_deps(label, deps: dict, nodes: list):
             splice_imports[n] = [(pkg, mod) for pkg, mod in d["splice"]]
     return imports, upstream, th, splice_imports, programs, cpp
 
-# Sort the nodes into dependency order, so that each node comes after the
-# nodes it imports. It returns the sorted nodes, and the nodes that couldn't
-# be sorted because they are in an import cycle or import something that
-# is.
-#
-# This is Kahn's algorithm. Starlark has no while loop, so instead of a work
-# queue we iterate over `order` while appending to it, so it's linear in the
-# size of the graph.
-def _dependency_order(nodes: list, imports: dict) -> (list[str], list[str]):
-    importers = {n: [] for n, _ in nodes}
-    waiting = {}
-    for n, _ in nodes:
-        waiting[n] = len(imports[n])
-        for d in imports[n]:
-            importers[d].append(n)
-    order = [n for n, _ in nodes if waiting[n] == 0]
-    for i in range(len(nodes)):
-        if i >= len(order):
-            break
-        for m in importers[order[i]]:
-            waiting[m] -= 1
-            if waiting[m] == 0:
-                order.append(m)
-    done = set(order)
-    return order, [n for n, _ in nodes if n not in done]
-
 # The nodes of the target's module graph, as (node name, source) pairs. A
 # module's node name is the module's name, and a boot file's is
 # "<module>-boot". When srcs is a dict, a boot file's key is already
@@ -248,7 +228,7 @@ def _splice_objects(ctx: AnalysisContext, o_of: dict, dynamic_objects: dict, ena
 # of the rules reports the mismatch rather than misreading the request. When
 # either the request or the worker's outputs change, bump this and the
 # version in tools/ghc-api/Contract.hs.
-_WORKER_CONTRACT = "13"
+_WORKER_CONTRACT = "14"
 
 # The dynamic output of a per-module compile. It runs once the deps tool has
 # written the module graph. It registers a compile action for each node,
@@ -265,16 +245,11 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     early_packages = s.early_packages
     target_splice_packages = s.target_splice_packages
     dynamic_too = s.dynamic_too
-    o_of = s.o_of
-    hi_of = s.hi_of
-    abi_of = s.abi_of
-    dyn_o_of = s.dyn_o_of
+    module_outputs = s.module_outputs
     splice_objects = s.splice_objects
-    dyn_hi_of = s.dyn_hi_of
-    diag_of = s.diag_of
     objects = s.objects
     hi = s.hi
-    stubs = s.stubs
+    empty_dir = s.empty_dir
     prefix = s.prefix
     compile_id = s.compile_id
     osuf = s.osuf
@@ -291,9 +266,15 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
 
     graph = deps.read_json()
     imports, upstream, th_nodes, splice_imports, program_nodes, cpp_nodes = _read_deps(s.label, graph["nodes"], nodes)
-    order, left = _dependency_order(nodes, imports)
-    if left:
-        fail("{}: import cycle among {}".format(s.label, ", ".join(left)))
+
+    def explain_import(node, dep):
+        if dep == node + _BOOT:
+            return [node + " must match its boot interface"]
+        if _is_boot(dep):
+            return [node + " has a SOURCE import of " + _module_of(dep)]
+        return [node + " imports " + dep]
+
+    order = post_order_traversal(imports, edge_explainer = explain_import)
 
     dep_closure_sets = {name: dv.providers[PerModuleClosures].by_module for name, dv in dep_closures.items()}
     upstream_sets = {
@@ -302,7 +283,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     }
 
     def interface_args(n):
-        return ["--interface", s.this_pkg, n, hi_of[n], abi_of[n], dyn_hi_of.get(n, "-")]
+        return ["--interface", s.this_pkg, n, module_outputs.hi[n], module_outputs.abi[n], module_outputs.dyn_hi.get(n, "-")]
 
     # Within this unit a SOURCE import can use a boot interface.
     # Keeping the boot file separate lets us compile the importer
@@ -334,8 +315,6 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             for n in group:
                 external_closures[n] = group_closure
 
-    runs_th = {n: n in th_nodes for n, _ in nodes}
-
     # The environment of each set of build tools that some module may run,
     # made once for each set (see module_tools below).
     tools_envs = {}
@@ -361,7 +340,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         # The splice imports name units by id, and the splice sets name
         # libraries by name, which for a prebuilt library is another thing.
         libs = {s.prebuilt_names.get(lib, lib): m for lib, m in splice_imports[n] if lib != s.this_pkg}
-        imports_own = len([lib for lib, _ in splice_imports[n] if lib == s.this_pkg]) > 0
+        imports_own = any([lib == s.this_pkg for lib, _ in splice_imports[n]])
         # An import of a module that several dependencies re-export, or that
         # its own package exposes as well, comes through each of them, and
         # any one would do. But each of them has to be covered here. That is
@@ -373,9 +352,9 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         # brings in, has no closure of its own here. A module that imports
         # from one gets the target's whole set, as does a module that imports
         # one of the target's own modules.
-        if [l for l in libs if l not in splice_infos.listed] or imports_own:
+        if imports_own or any([lib not in splice_infos.listed for lib in libs]):
             return target_splice_packages
-        names = sorted([l for l in libs if l in splice_infos.listed])
+        names = sorted(libs)
         key = " ".join(names)
         if key not in narrowed_splice_packages:
             # The prebuilt libraries of the target's set stay in, as the
@@ -390,35 +369,23 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             narrowed_splice_packages[key] = packages("splice-" + str(len(narrowed_splice_packages)), final)
         return narrowed_splice_packages[key]
 
-    # The package flags of a compile, from a response file that is a phantom
-    # input, so that changes to them don't cause excessive recompiles.
-    # (see Note [Package dbs as tagged inputs], section 4). 
+    # Each set of packages needs two response files because the unit
+    # arguments go to the worker or compile tool and the package flags
+    # go to GHC. Both files are phantom inputs. See Note [Package dbs
+    # as tagged inputs], section 4.
     package_args_files = {}
 
     def package_args(p):
         if p.name not in package_args_files:
-            package_args_files[p.name], _ = actions.write(prefix + "package-args/" + p.name, p.args, allow_args = True)
-        return cmd_args(tag.tag_artifacts(cmd_args(package_args_files[p.name], format = "@{}")), hidden = p.args)
-
-    # Where each dependency's interfaces are, so that the compile tool can
-    # turn the usages GHC records into dep file entries, for a compile with
-    # the package flags `p`. They change with the target's dependencies too,
-    # so they are in a phantom input response file too.
-    unit_hidirs_files = {}
-
-    def unit_hidirs_arg(p):
-        if p.name not in unit_hidirs_files:
-            dirs = sorted(p.local_import_dirs, key = lambda u: u[0])
-            unit_hidirs_files[p.name], _ = actions.write(
-                prefix + "unit-hidirs/" + p.name,
-                [cmd_args(d, format = "--unit-hidir=" + unit + "={}", ignore_artifacts = True) for unit, d in dirs] +
-                [["--early-db", unit, db] for unit, db in p.early_dbs.items()],
-                allow_args = True,
+            flags, _ = actions.write(prefix + "package-args/" + p.name, p.args, allow_args = True)
+            units, _ = actions.write(prefix + "unit-hidirs/" + p.name, p.unit_args, allow_args = True)
+            package_args_files[p.name] = (
+                cmd_args(tag.tag_artifacts(cmd_args(flags, format = "@{}")), hidden = p.args),
+                tag.tag_artifacts(cmd_args(units, format = "@{}")),
             )
-        return tag.tag_artifacts(cmd_args(unit_hidirs_files[p.name], format = "@{}"))
+        return package_args_files[p.name]
 
     module_list = actions.write(prefix + "modules", [n for n, _ in nodes])
-    empty_dir = actions.symlinked_dir(prefix + "empty", {})
 
     # Register the compiles in dependency order. An action's inputs, and the
     # artifacts that a symlinked_dir links to, must be outputs of actions
@@ -429,7 +396,9 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     # run, for the haskell_modules_outside_worker check.
     outside_worker = {}
     for n in order:
-        mod_packages = splice_packages(n) if runs_th[n] else early_packages
+        runs_th = n in th_nodes
+        mod_packages = splice_packages(n) if runs_th else early_packages
+        package_flags, unit_args = package_args(mod_packages)
 
         # The map is a phantom input. See Note [Content-based paths for
         # module outputs], section 3.
@@ -438,7 +407,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
 
         # Only splices need a list of the local modules whose objects
         # they can load. A boot file has no code to load.
-        loadable = [d for d in depth_first_traversal(imports, imports[n]) if not _is_boot(d)] if runs_th[n] else []
+        loadable = [d for d in depth_first_traversal(imports, imports[n]) if not _is_boot(d)] if runs_th else []
 
         # GHC looks for the ordinary object first, even when it will load
         # the dynamic object beside it. See Note [Template Haskell modules],
@@ -447,8 +416,8 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         for d in loadable:
             if d not in splice_objects:
                 continue
-            links[_node_file(d, osuf)] = o_of[d]
-            if splice_objects[d] != o_of[d]:
+            links[_node_file(d, osuf)] = module_outputs.o[d]
+            if splice_objects[d] != module_outputs.o[d]:
                 links[_node_file(d, "dyn_o")] = splice_objects[d]
         object_dir = actions.symlinked_dir(prefix + "splice-objects/" + n, links) if links else empty_dir
         # These are the build tools that the module's compile may run. Only
@@ -459,18 +428,17 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         # module compiles in the worker only if it has no tools, because the
         # worker can't put a compile's tools on PATH (see Note [The
         # persistent worker]).
-        module_tools = list(tools) if runs_th[n] else [p for p in program_nodes[n] if p in tools]
+        module_tools = list(tools) if runs_th else [p for p in program_nodes[n] if p in tools]
         # A preprocessor can read its own data files even when the module
         # has no splices. See Note [Data files of splices].
         module_data_dirs = {}
-        if module_tools or runs_th[n]:
+        if module_tools or runs_th:
             module_data_dirs = compile_data_dirs(data_dirs, mod_packages.data_dirs, loadable, bool(module_tools))
 
         # The flags specific to this module: its source and output files.
         # They go after the flags that all the target's modules share.
         stubdir = actions.declare_output(prefix + "stubs/" + n, dir = True)
-        module_flags = cmd_args("-c", src_of[n], "-o", out[o_of[n]], "-ohi", out[hi_of[n]], "-stubdir", stubdir.as_output())
-        mkdirs = [stubdir.as_output()]
+        module_flags = cmd_args("-c", src_of[n], "-o", out[module_outputs.o[n]], "-ohi", out[module_outputs.hi[n]], "-stubdir", stubdir.as_output())
         if program_nodes[n]:
             # A preprocessor can list a directory to discover modules.
             # Adding a module can change the code it generates even if
@@ -493,10 +461,10 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         # TH then they can be tagged dependencies instead.
         if extra_srcs and module_tools:
             module_flags.add(cmd_args(hidden = extra_srcs))
-        elif extra_srcs and runs_th[n]:
+        elif extra_srcs and runs_th:
             module_flags.add(tag.tag_artifacts(cmd_args(hidden = extra_srcs)))
         if dynamic_too:
-            module_flags.add("-dyno", out[dyn_o_of[n]], "-dynohi", out[dyn_hi_of[n]])
+            module_flags.add("-dyno", out[module_outputs.dyn_o[n]], "-dynohi", out[module_outputs.dyn_hi[n]])
         if hie != None:
             path = _node_file(n, "hie")
             hie_map[path] = actions.declare_output(prefix + "hie/" + n + "/" + path)
@@ -518,13 +486,11 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             "--depfile",
             tag.tag_artifacts(depfile.as_output()),
             "--abi",
-            out[abi_of[n]],
+            out[module_outputs.abi[n]],
             "--diagnostics",
-            out[diag_of[n]],
+            out[module_outputs.diagnostics[n]],
             "--module",
             _module_of(n).replace(".", "/"),
-            "--source",
-            src_of[n],
             "--outdir",
             tag.tag_artifacts(object_dir),
             "--hisuf",
@@ -534,10 +500,8 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             "--hidir",
             empty_dir,
             tag.tag_artifacts(cmd_args(interface_map, format = "@{}", hidden = interfaces)),
-            # Where each dependency's interfaces are (see unit_hidirs_arg).
-            unit_hidirs_arg(mod_packages),
+            unit_args,
             tag.tag_artifacts(cmd_args(src_tree, format = "--srcroot={}")) if src_tree != None else [],
-            cmd_args(mkdirs, format = "--mkdir={}"),
             # See Note [Data files of splices].
             [cmd_args(d, format = "--data-dir=" + var + "={}") for var, d in module_data_dirs.items()],
             # See Note [Template Haskell modules], section 4.
@@ -549,7 +513,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             # cause session splitting. So we include them as phantom inputs 
             # (see Note [Phantom inputs]).
             tag.tag_artifacts(s.cpp_includes),
-            package_args(mod_packages),
+            package_flags,
             "--",
             module_flags,
         )
@@ -577,27 +541,21 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     obj_map = {}
     hi_map = {}
     for n, _ in nodes:
-        obj_map[_node_file(n, osuf)] = o_of[n]
-        hi_map[_node_file(n, hisuf)] = hi_of[n]
-        hi_map[_node_file(n, "abi")] = abi_of[n]
+        obj_map[_node_file(n, osuf)] = module_outputs.o[n]
+        hi_map[_node_file(n, hisuf)] = module_outputs.hi[n]
+        hi_map[_node_file(n, "abi")] = module_outputs.abi[n]
         if dynamic_too:
-            obj_map[_node_file(n, s.dyn_osuf)] = dyn_o_of[n]
-            hi_map[_node_file(n, s.dyn_hisuf)] = dyn_hi_of[n]
+            obj_map[_node_file(n, s.dyn_osuf)] = module_outputs.dyn_o[n]
+            hi_map[_node_file(n, s.dyn_hisuf)] = module_outputs.dyn_hi[n]
     actions.symlinked_dir(out[objects], obj_map)
     actions.symlinked_dir(out[hi], hi_map)
     if hie != None:
         actions.symlinked_dir(out[hie], hie_map)
-    # The target's stubs directory is left empty. Each module writes its
-    # stub headers (the _stub.h files of its foreign exports) to a directory
-    # of its own instead. Nothing looks inside a target's stubs directory:
-    # with --make too, it is only ever an input of other actions, so an
-    # empty one is enough.
-    actions.symlinked_dir(out[stubs], {})
 
-    actions.write(out[s.advice["haskell_unused_build_tools"]], json.encode(_unused_build_tools(tools, runs_th, program_nodes)))
+    actions.write(out[s.advice["haskell_unused_build_tools"]], json.encode(_unused_build_tools(tools, th_nodes, program_nodes)))
     actions.write(out[s.advice["haskell_template_haskell_from_flags"]], json.encode(_template_haskell_from_flags(th_nodes)))
     actions.write(out[s.advice["haskell_ann_pragmas"]], json.encode(_ann_pragmas(th_nodes)))
-    actions.write(out[s.advice["haskell_modules_outside_worker"]], json.encode(_modules_outside_worker(outside_worker, runs_th)))
+    actions.write(out[s.advice["haskell_modules_outside_worker"]], json.encode(_modules_outside_worker(outside_worker, th_nodes)))
 
     return [PerModuleClosures(by_module = external_closures)]
 
@@ -645,12 +603,12 @@ def _ann_pragmas(th: dict) -> dict:
     )
 
 # Identify modules that are forced to compile outside the worker.
-def _modules_outside_worker(outside: dict, runs_th: dict) -> dict:
+def _modules_outside_worker(outside: dict, th_nodes: dict) -> dict:
     findings = [
         {
             "module": _module_of(n),
             "tools": sorted(why.tools),
-            "template_haskell": runs_th[n],
+            "template_haskell": n in th_nodes,
             "data_dirs": why.data_dirs,
         }
         for n, why in sorted(outside.items())
@@ -673,9 +631,9 @@ def _modules_outside_worker(outside: dict, runs_th: dict) -> dict:
 _PREPROCESSORS = ["alex", "happy", "hsc2hs"]
 
 # Identify build tools which aren't used in compiling any module, as far as we can tell.
-def _unused_build_tools(tools: dict, runs_th: dict, program_nodes: dict) -> dict:
+def _unused_build_tools(tools: dict, th_nodes: dict, program_nodes: dict) -> dict:
     run = set([p for programs in program_nodes.values() for p in programs])
-    splices = any(runs_th.values())
+    splices = bool(th_nodes)
     findings = [
         {"tool": t, "splices": splices}
         for t in sorted(tools)
@@ -752,14 +710,11 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # A module with explicit level imports calls this from the dynamic
     # output, with the packages that its splice imports need.
     def packages(name, final, runs_th = True):
-        dbs = _package_dbs(dep_libs, final, dep_closures, tag, runs_th)
+        db_args, unit_args = _package_dbs(dep_libs, final, dep_closures, tag, runs_th)
         return struct(
-            # Names the set of flags, for the file that a compile reads them
-            # from (see package_args in _register_modules_impl).
             name = name,
-            args = cmd_args(exposed_package_args, dbs.packagedb_args),
-            local_import_dirs = dbs.local_import_dirs,
-            early_dbs = dbs.early_dbs,
+            args = cmd_args(exposed_package_args, db_args),
+            unit_args = unit_args,
             final = final,
             # The data dirs that the Paths_<pkg> modules of the libraries in
             # `final` read (see Note [Data files of splices]).
@@ -832,19 +787,16 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
         )
 
     module_outputs = _declare_module_outputs(ctx, prefix + "out", nodes, osuf, hisuf, dynamic_too, dyn_osuf, dyn_hisuf)
-    o_of = module_outputs.o
-    hi_of = module_outputs.hi
-    abi_of = module_outputs.abi
-    dyn_o_of = module_outputs.dyn_o
-    dyn_hi_of = module_outputs.dyn_hi
-    diag_of = module_outputs.diagnostics
     # A profiled compile's dynamic objects are profiled code, which GHC's
     # internal interpreter can't load.
-    dynamic_objects = {} if enable_profiling else o_of if link_style == LinkStyle("shared") else dyn_o_of
-    splice_objects = _splice_objects(ctx, o_of, dynamic_objects, enable_profiling, dynamic_from)
+    dynamic_objects = {} if enable_profiling else module_outputs.o if link_style == LinkStyle("shared") else module_outputs.dyn_o
+    splice_objects = _splice_objects(ctx, module_outputs.o, dynamic_objects, enable_profiling, dynamic_from)
     objects = ctx.actions.declare_output("objects-" + variant, dir = True)
     hi = ctx.actions.declare_output("hi-" + variant, dir = True)
-    stubs = ctx.actions.declare_output("stubs-" + variant, dir = True)
+    # Each module writes its stub headers to its own directory. Nothing
+    # reads the target's stubs directory, so we can also use it wherever
+    # GHC needs an empty search path.
+    empty_dir = ctx.actions.symlinked_dir("stubs-" + variant, {})
     hie = declare_hie_dir(ctx, variant)
 
     # The libdir of the GHC that compiles the target. The tools need it to
@@ -898,10 +850,17 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 
     # The results of the advice checks (see Note [Advice]).
     advice = {name: ctx.actions.declare_output(prefix + "advice/" + name + ".json") for name in ADVICE_CHECKS}
-    all_outputs = [objects, hi, stubs] + advice.values()
+    all_outputs = [objects, hi] + advice.values()
     if hie != None:
         all_outputs.append(hie)
-    for files in [o_of, hi_of, abi_of, dyn_o_of, dyn_hi_of, diag_of]:
+    for files in [
+        module_outputs.o,
+        module_outputs.hi,
+        module_outputs.abi,
+        module_outputs.dyn_o,
+        module_outputs.dyn_hi,
+        module_outputs.diagnostics,
+    ]:
         all_outputs += files.values()
     closures = ctx.actions.dynamic_output_new(_register_modules(
         s = struct(
@@ -916,16 +875,11 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             early_packages = early_packages,
             target_splice_packages = target_splice_packages,
             dynamic_too = dynamic_too,
-            o_of = o_of,
-            hi_of = hi_of,
-            abi_of = abi_of,
-            dyn_o_of = dyn_o_of,
+            module_outputs = module_outputs,
             splice_objects = splice_objects,
-            dyn_hi_of = dyn_hi_of,
-            diag_of = diag_of,
             objects = objects,
             hi = hi,
-            stubs = stubs,
+            empty_dir = empty_dir,
             prefix = prefix,
             compile_id = compile_id,
             osuf = osuf,
@@ -950,7 +904,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
         artifacts = all_outputs,
         outputs = [a.as_output() for a in all_outputs],
     ))
-    return CompileResultInfo(objects = objects, hi = hi, stubs = stubs, hie = hie, diagnostics = diag_of.values(), closures = closures, advice = advice, dynamic_objects = dynamic_objects)
+    return CompileResultInfo(objects = objects, hi = hi, stubs = empty_dir, hie = hie, diagnostics = module_outputs.diagnostics.values(), closures = closures, advice = advice, dynamic_objects = dynamic_objects)
 
 # Note [Advice]
 #
@@ -1549,16 +1503,16 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # A module's action sends the same request whether or not there is a
 # worker. The request goes either to the worker, or to the compile tool,
 # which runs it as one `ghc -c`. The request identifies the target and
-# the way it is built. It also gives the module's source, GHC's libdir
-# and two sets of flags.
+# the way it is built. It also gives GHC's libdir and two sets of flags.
 #
 # - The session flags are the same for all of the target's modules that run
 #   no Template Haskell. Its Template Haskell modules have session flags of
 #   their own, because their package dbs differ (see Note [Libraries of the
 #   early package dbs]). For each target and way, the worker keeps a
 #   session for each distinct set of session flags.
-# - The module flags are the module's own. The worker uses only the output
-#   flags among them: -o, -ohi, -dyno, -dynohi, -hiedir and -stubdir.
+# - The module flags start with -c and the source file. The worker reads
+#   the source and the output paths from these flags. Both the worker and
+#   the compile tool create the directory named by -stubdir.
 #
 # The request names its version (_WORKER_CONTRACT), so that a worker built
 # for another version of the rules refuses it.
@@ -1759,10 +1713,10 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 # (-package-db, -package-id) change when a dependency is added or removed,
 # anywhere below the target. If they were on a compile's command line, every
 # module of every target above that dependency would compile again. So they
-# are in a response file, which is a phantom input like the dbs (see
-# package_args in _register_modules_impl). So are the interface directories
-# that the compile tool looks up the dependencies' interfaces in, which also
-# change with the dependencies (see unit_hidirs_arg).
+# are in a response file. The interface directories and early dbs passed
+# to the worker and compile tool change for the same reason. We put them
+# in a second response file. Both files are phantom inputs like the dbs
+# (see package_args in _register_modules_impl).
 #
 # That is sound for the same reasons as section 2: the flags only say
 # which dbs and directories to look in.
