@@ -268,10 +268,10 @@ argv :: FilePath -> String -> FilePath -> Req -> [String]
 argv pkg ghc libdir r =
   [ "--request", "--contract", reqContract r, "--libdir", fromMaybe libdir (libdirOf r)
   , "--target", pkg ++ ":" ++ variant r
-  , "--depfile", pkg </> "dep" </> node r <.> "dep", "--abi", abi, "--diagnostics", pkg </> "diag" </> node r <.> "diag", "--module", modPath r, "--source", src
+  , "--depfile", pkg </> "dep" </> node r <.> "dep", "--abi", abi, "--diagnostics", pkg </> "diag" </> node r <.> "diag", "--module", modPath r
   , "--outdir", fromMaybe out (objectDir r), "--hidir", out, "--hisuf", "hi"
   ] ++ ["--boot" | boot r] ++ ["--loadable=" ++ m | m <- loadable r]
-  ++ ["--srcroot=" ++ pkg </> "src", "--mkdir=" ++ pkg </> "stubs" </> node r]
+  ++ ["--srcroot=" ++ pkg </> "src"]
   ++ ["--", fromMaybe ghc (compiler r), "-hide-all-packages", "-package", "base", "-package-db", pkg </> "db", "-package", "p", "-fforce-recomp"] ++ determinism ++ extraFlags r
   ++ ["--", "-c", src, "-o", o, "-ohi", hi, "-stubdir", pkg </> "stubs" </> node r, "-i" ++ out]
   where
