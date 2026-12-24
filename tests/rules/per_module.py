@@ -113,6 +113,15 @@ def check_build_tool_change(st):
     build("//build-tools:own")
     expect_set("modules compiled after a change to bt-own", compiled_modules(what_ran()), {"own:BT.Own", "own:BT.OwnSplice"})
 
+    # BT.Own's preprocessor can discover new modules. BT.OwnSplice
+    # uses the same tool directory but has no preprocessor.
+    def add_plain_module():
+        replace("build-tools/BUCK.fixture", '"BT/OwnSplice.hs",', '"BT/OwnSplice.hs", "BT.Unused": "BT/Unused.hs",')
+        build("//build-tools:own")
+        expect_set("compiles after adding BT.Unused", compiled_modules(what_ran()), {"own:BT.Own", "own:BT.Unused"})
+
+    restoring("build-tools/BUCK.fixture", add_plain_module)
+
 
 def advice(check, *targets):
     """The findings of an advice check for each target (see Note [Advice] in
@@ -651,6 +660,14 @@ def check_explicit_level_imports(st):
     ran = what_ran()
     dbs = {m: find_compile(ran, "eli-prebuilt", m)["db_list"] for m in ["EP.Fp", "EP.Th", "EP.Plain"]}
     expect("EP.Fp, EP.Th and EP.Plain have the same package dbs (got: {})".format(dbs), dbs["EP.Fp"] == dbs["EP.Th"] == dbs["EP.Plain"])
+
+    def remove_last_module():
+        replace("eli/BUCK.fixture", '"E.Mk": "E/Mk.hs",', "")
+        build("//eli:eli")
+        expect_set("compiles after removing E.Mk", compiled_modules(what_ran()), set())
+
+    build("//eli:eli")
+    restoring("eli/BUCK.fixture", remove_last_module)
 
 
 def check_own_boot(st):
