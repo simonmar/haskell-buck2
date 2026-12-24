@@ -125,7 +125,7 @@ def _resolve_src(name, src, deps, hsc_flags, hsc_cxx, common):
 
 def _with_boot_impl(ctx: AnalysisContext) -> list[Provider]:
     boot_path = paths.split_extension(ctx.attrs.path)[0] + paths.split_extension(ctx.attrs.boot.short_path)[1]
-    srcs = ctx.actions.symlinked_dir("srcs", {ctx.attrs.path: ctx.attrs.src, boot_path: ctx.attrs.boot}, has_content_based_path = False)
+    srcs = ctx.actions.symlinked_dir("srcs", {ctx.attrs.path: ctx.attrs.src, boot_path: ctx.attrs.boot})
     return [DefaultInfo(sub_targets = {
         "boot": [DefaultInfo(default_output = srcs.project(boot_path))],
         "src": [DefaultInfo(default_output = srcs.project(ctx.attrs.path))],
