@@ -700,9 +700,9 @@ def check_boot_cycle_inline(st):
     Loop.Via's interface. Loop.B is slow to compile (see the fixture), so
     Loop.User compiles first, while only Loop.B's boot interface exists.
     `ghc -c` uses the boot interface then, and the worker has to do the
-    same."""
-    p = build("//boot-cycle-inline:boot-cycle-inline", keep_going=True)
-    expect("//boot-cycle-inline:boot-cycle-inline builds (got:\n{})".format(tail(p.stderr, 15)), p.returncode == 0)
+    same. When Loop.Via compiles in another package, GHC needs Loop.B's
+    full interface instead."""
+    build("//boot-cycle-inline:boot-cycle-inline", "//boot-cycle-inline:client[interfaces]")
 
 
 def rebuild(st):

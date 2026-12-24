@@ -33,3 +33,15 @@ haskell_library(
     splice_depends = ["@third-party-haskell//:base", "@third-party-haskell//:template-haskell"],
     compile_granularity = "module",
 )
+
+# Compile Loop.Via again in a different package. When GHC inlines
+# Loop.A.inlined here, it needs Loop.B's full interface even though
+# Loop.A imports Loop.B through its boot file.
+haskell_library(
+    name = "client",
+    srcs = {"Loop.Via": "Loop/Via.hs"},
+    compiler_flags = ["-O"],
+    packages = ["base"],
+    deps = [":boot-cycle-inline"],
+    compile_granularity = "module",
+)
