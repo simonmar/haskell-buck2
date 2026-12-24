@@ -348,13 +348,23 @@ def ghc_flags(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: boo
 
     return compile_cmd, compile_args
 
+# Use a fixed path when an action with no_outputs_cleanup collects files
+# in one output directory. If ghc --make changes just one object, buck2
+# would otherwise copy the whole directory to a new content-based path.
+# Switching configurations can also make buck2 copy the files back before
+# the next run. A fresh timestamp on a restored interface can make GHC
+# recompile an unchanged module.
+#
+# A directory of symlinks can keep its content-based path because buck2
+# only needs to recreate the links.
+def declare_incremental_dir(ctx: AnalysisContext, name: str) -> Artifact:
+    return ctx.actions.declare_output(name, dir = True, has_content_based_path = False)
+
 # GHC can write different .hie files for identical inputs (GHC #28354).
 # Keep them out of the import directory so they don't change the inputs to
 # package registration.
-def declare_hie_dir(ctx: AnalysisContext, variant: str) -> Artifact | None:
-    if has_compiler_flag(ctx, "-fwrite-ide-info"):
-        return ctx.actions.declare_output("hie-" + variant, dir = True, has_content_based_path = False)
-    return None
+def writes_hie_files(ctx: AnalysisContext) -> bool:
+    return has_compiler_flag(ctx, "-fwrite-ide-info")
 
 def compile_args(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname = None, dynamic_too: bool = False, final: [set[str], None] = None) -> CompileArgsInfo:
     compile_cmd, compile_args = ghc_flags(ctx, link_style, enable_profiling, pkgname, dynamic_too)
@@ -531,13 +541,11 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
     splices = target_splice_env(ctx, link_style, enable_profiling)
     args = compile_args(ctx, link_style, enable_profiling, pkgname, dynamic_too = dynamic_too, final = splices.final)
     identifier = compile_identifier(args.variant, dynamic_too)
-    # The outputs are at fixed paths, where the next run finds them to reuse
-    # (see run_ghc).
     result = CompileResultInfo(
-        objects = ctx.actions.declare_output("objects-" + args.variant, dir = True, has_content_based_path = False),
-        hi = ctx.actions.declare_output("hi-make-" + args.variant, dir = True, has_content_based_path = False),
-        stubs = ctx.actions.declare_output("stubs-" + args.variant, dir = True, has_content_based_path = False),
-        hie = declare_hie_dir(ctx, args.variant),
+        objects = declare_incremental_dir(ctx, "objects-" + args.variant),
+        hi = declare_incremental_dir(ctx, "hi-make-" + args.variant),
+        stubs = declare_incremental_dir(ctx, "stubs-" + args.variant),
+        hie = declare_incremental_dir(ctx, "hie-" + args.variant) if writes_hie_files(ctx) else None,
     )
 
     if not has_modules(ctx):
@@ -572,9 +580,8 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
     # --make` can do its own recompilation checking and only rebuild the
     # modules whose sources or imported interfaces changed.
     #
-    # GHC >= 9.4 tracks file changes with hashes rather than
-    # timestamps, so this is safe even though Buck doesn't preserve
-    # timestamps on artifacts.
+    # GHC >= 9.4 checks source files by hash, so changes to their
+    # timestamps alone don't trigger recompilation.
     run_ghc(ctx, compile_cmd, splices, identifier, args.variant, steps, step_args, "haskell_compile")
 
     return result
