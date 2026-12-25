@@ -136,6 +136,7 @@ check that the compile fails.
 | `//th-internal-splice:own` | a binary whose splice runs a module of its own |
 | `//th-internal-splice:own-lib` | a binary whose splice runs a module of its own that uses `//lib:lib`, which `splice_depends` lists |
 | `//c-lib:c-static`, `//th-static-c:static-c-user`, `//th-static-c:th-static-c` | a C library linked only statically, a library that uses it, and a splice whose set has that library but no shared library |
+| `//ffi-rts:ffi-rts` | a library that uses a C library, linked only statically, that calls GHC's runtime system |
 | `//th-own-boot:boot-only`, `//th-own-boot:both` | splices that run code behind an hs-boot file of their own target: in `boot-only`, the splicing module reaches it only through the boot file, which per_module doesn't support; in `both`, it also imports it whole |
 | `//test-suite:uses-tool`, `//test-suite:reads-data`, `//test-suite:manual` | `haskell_test`s: one that runs its build tool (`//test-suite:tool`), one that reads a data file through `data_dirs`, and one that fails, labelled `manual` |
 | `//test-suite:uses-run-tool`, `//test-suite:runs-tool`, `//test-suite:build-tool-only` | `uses-run-tool` (a test) and `runs-tool` (an executable) have `//test-suite:tool` as a run tool only, and `build-tool-only` has it as a build tool only |
