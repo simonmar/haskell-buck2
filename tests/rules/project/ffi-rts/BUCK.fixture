@@ -1,0 +1,19 @@
+load("//buck2:haskell.bzl", "haskell_library")
+load("//compile:defs.bzl", "COMPILE_GRANULARITY")
+
+# A C library whose function calls GHC's runtime system. It is linked only
+# statically, so the REPL has to link it into a shared library, where the
+# runtime system's symbols are undefined.
+cxx_library(
+    name = "c-rts",
+    srcs = ["fr.c"],
+    preferred_linkage = "static",
+)
+
+haskell_library(
+    name = "ffi-rts",
+    srcs = {"FR.Lib": "FR/Lib.hs"},
+    packages = ["base"],
+    deps = [":c-rts"],
+    compile_granularity = COMPILE_GRANULARITY,
+)
