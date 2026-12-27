@@ -232,6 +232,61 @@ def check_own_rts(st):
     expect_set("package flags of //main:main's link", set(_link_package_flags("//main:main")), set())
 
 
+def check_bootstrap_toolchain(st):
+    """Ordinary targets use the full toolchain. Its tools and the prebuilt
+    packages they can depend on use just the bootstrap toolchain."""
+    def toolchains(target):
+        query = "filter('^toolchains//:haskell', deps({}, 1))".format(target)
+        return set(buck2("uquery", query).stdout.splitlines()) - {target}
+
+    for target in ("//main:main", "//lib:lib"):
+        expect_set("toolchain of " + target, toolchains(target), {"toolchains//:haskell"})
+    for target in ("toolchains//:haskell-per-module-deps", "third-party-haskell//:base"):
+        expect_set("toolchain of " + target, toolchains(target), {"toolchains//:haskell-bootstrap"})
+    build("toolchains//:haskell-per-module-deps", "-c", "haskell.compile_granularity=module")
+
+
+def check_per_module_tool_overrides(st):
+    """A project can build all three tools with its own Haskell toolchain.
+    Buck uses the supplied binaries and omits the defaults."""
+    path = "buck2/toolchains/BUCK"
+
+    def check():
+        write(path, """load(":defaults.bzl", "default_haskell_toolchain", "default_toolchains")
+load(":haskell.bzl", "haskell_bootstrap_toolchain")
+load("@prelude//toolchains:haskell.bzl", "haskell_toolchain_with_tools")
+load("@third-party-haskell//:tools.bzl", "GHC", "GHC_DYNAMIC", "GHC_VERSION")
+
+default_toolchains()
+haskell_bootstrap_toolchain(
+    name = "custom-bootstrap",
+    compiler = GHC,
+    dynamic_ghc = GHC_DYNAMIC,
+    ghc_version = GHC_VERSION,
+)
+haskell_toolchain_with_tools(
+    name = "custom",
+    bootstrap = ":custom-bootstrap",
+    dynamic_ghc = GHC_DYNAMIC,
+    per_module_worker = "builtin",
+)
+default_haskell_toolchain(
+    name = "haskell",
+    per_module_deps = ":custom-per-module-deps",
+    per_module_compile = ":custom-per-module-compile",
+    per_module_worker = "builtin",
+    per_module_worker_program = ":custom-worker",
+)
+""")
+        tools = {"toolchains//:custom-" + name for name in ("per-module-deps", "per-module-compile", "worker")}
+        declared = buck2("uquery", "kind('haskell_binary', toolchains//: + prelude//haskell/tools:)").stdout
+        expect_set("declared GHC API tools", set(declared.splitlines()), tools)
+        deps = buck2("cquery", "kind('haskell_binary', deps(toolchains//:haskell))").stdout
+        expect_set("GHC API tools used by toolchains//:haskell", {line.split()[0] for line in deps.splitlines()}, tools)
+
+    restoring(path, check)
+
+
 # The names of the tools that the toolchains once ran from the daemon's PATH.
 _TOOLS = ["ghc", "ghc-pkg", "haddock", "hsc2hs"]
 _C_TOOLS = ["clang", "clang++", "c++", "g++"]
@@ -359,18 +414,19 @@ def check_cache(st):
                    {"{} {} {}".format(t, c, i or "") for t, c, i, _ in what_ran()}, set())
         out = buck2("log", "what-ran", "--format", "json").stdout
         entries = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
-        cached = {IDENTITY.match(e["identity"]).group(2, 3) for e in entries
+        cached = {IDENTITY.match(e["identity"]).group(1, 2, 3) for e in entries
                   if IDENTITY.match(e["identity"]) and e["reproducer"].get("executor", "").endswith("Cache")}
+        expect("the cache supplied the module graph tool",
+               any(t == "toolchains//:haskell-per-module-deps" and c == "haskell_link" for t, c, _ in cached))
         kinds = {
             "per-module compile": lambda c, i: compiles_module(c, i),
             "--make compile": lambda c, i: c == "haskell_compile" and not compiles_module(c, i),
             "module graph": lambda c, i: c == "haskell_deps",
-            "GHC API tool": lambda c, i: c.startswith("haskell_ghc_api_tool"),
             "package db": lambda c, i: c == "haskell_package",
             "link": lambda c, i: c == "haskell_link",
         }
         expect_set("kinds of action found in the cache",
-                   {k for k, is_kind in kinds.items() if any(is_kind(c, i) for c, i in cached)}, set(kinds))
+                   {k for k, is_kind in kinds.items() if any(is_kind(c, i) for _, c, i in cached)}, set(kinds))
 
         def splice_from_cached_module():
             buck2("clean")

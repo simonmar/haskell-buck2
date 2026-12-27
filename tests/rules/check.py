@@ -54,11 +54,13 @@ from cabal import check_cabal_include_dirs, check_cabal_targets, check_cabal_tes
 from harness import CheckFailed, Skipped, State
 from repl import check_repl_c, check_repl_closure, check_repl_environment, check_repl_hie_bios, check_repl_home_units, check_repl_run, check_repl_splices, check_repl_targets, check_repl_unit
 from other_rules import (
+    check_bootstrap_toolchain,
     check_data_files,
     check_fully_static,
     check_ghc_environment,
     check_haddock_build_tools,
     check_own_rts,
+    check_per_module_tool_overrides,
     check_profiled_shared_only,
     check_profiled_shared,
     check_static_dep_of_shared,
@@ -117,6 +119,7 @@ from per_module import (
     check_unlisted_th_dependency_fails_after_load,
     check_unrelated_modules,
     check_workers,
+    check_worker_settings,
     check_build_tool_change,
 )
 
@@ -208,6 +211,9 @@ CHECKS = [
     check_fully_static,
     check_toolchain_th,
     check_toolchain_index,
+    check_worker_settings,
+    check_bootstrap_toolchain,
+    check_per_module_tool_overrides,
     check_toolchain_paths,
     check_ghc_environment,
     check_cabal_targets,

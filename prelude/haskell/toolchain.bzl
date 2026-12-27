@@ -85,6 +85,15 @@ def per_module_worker_info(worker, compile_env: dict[str, str], rts_options: lis
         exe = in_compile_env(compile_env_script(compile_env), [], cmd, env, worker = True),
     )
 
+# The full toolchain provides HaskellTools alongside HaskellToolchainInfo.
+# The bootstrap toolchain omits HaskellTools so it can build the tools
+# without depending on them.
+HaskellTools = provider(fields = {
+    "per_module_deps": provider_field(RunInfo),
+    "per_module_compile": provider_field(RunInfo),
+    "per_module_worker": provider_field(WorkerInfo | None, default = None),
+})
+
 HaskellToolchainInfo = provider(
     # @unsorted-dict-items
     fields = {
@@ -105,20 +114,10 @@ HaskellToolchainInfo = provider(
         # A file that holds the libdir of `compiler`, as print_libdir writes
         # it. Targets that compile per-module need it.
         "libdir": provider_field(Artifact | None, default = None),
-        # The persistent worker (prelude/haskell/tools/worker) that compiles the
-        # modules of per-module targets, as a WorkerInfo made by
-        # per_module_worker_info. It is None if the toolchain has no worker.
-        # See Note [The persistent worker] in compile_per_module.bzl.
-        "per_module_shared_worker": provider_field(typing.Any, default = None),
         # How a target is compiled when it doesn't set compile_granularity:
         # "target" or "module" (see compiles_per_module in
         # compile_per_module.bzl).
         "compile_granularity": provider_field(str, default = "target"),
-        # The worker's settings: its RTS options, the most sessions it keeps,
-        # and its session mode.
-        "per_module_worker_rts_options": provider_field(list[str], default = []),
-        "per_module_worker_sessions": provider_field(int | None, default = None),
-        "per_module_worker_session_mode": provider_field(str | None, default = None),
         "linker": provider_field(typing.Any, default = None),
         "linker_flags": provider_field(typing.Any, default = None),
         "haddock": provider_field(typing.Any, default = None),
@@ -131,12 +130,5 @@ HaskellToolchainInfo = provider(
         "support_expose_package": provider_field(bool, default = False),
         "archive_contents": provider_field(typing.Any, default = None),
         "cache_links": provider_field(typing.Any, default = None),
-        # The tools of the per-module compiles (see compile_per_module in
-        # compile_per_module.bzl), as RunInfo. They must be linked with the
-        # GHC library of the same version as `compiler`. When they are None,
-        # the rules use the tools of prelude//haskell/tools, which are built
-        # with the toolchain's GHC (see haskell_ghc_api_tool()).
-        "per_module_deps": provider_field(typing.Any, default = None),
-        "per_module_compile": provider_field(typing.Any, default = None),
     },
 )

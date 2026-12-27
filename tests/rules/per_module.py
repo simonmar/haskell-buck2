@@ -9,6 +9,7 @@ import re
 import shutil
 
 from harness import (
+    Skipped,
     write,
     DEV_LIBRARY_COMPILE,
     DEV_STYLE,
@@ -49,6 +50,16 @@ def check_clean_build(st):
     build(*st.targets)
     st.entries = what_ran_entries()
     st.actions = what_ran(st.entries)
+    helpers = {"haskell-per-module-deps", "haskell-per-module-compile"}
+    if st.worker:
+        helpers.add("haskell-worker")
+        with open("third-party/haskell/tools.bzl") as f:
+            dynamic_ghc = "GHC_DYNAMIC = True" in f.read()
+        expect_set("the worker links dynamically if GHC does",
+                   {"-dynamic" in cmd for t, c, _, cmd in st.actions if t == "haskell-worker" and c == "haskell_link"},
+                   {dynamic_ghc})
+    expect_set("GHC API tools compiled with --make",
+               compiled(a for a in st.actions if a[0].startswith("haskell-")), helpers)
     expect_set("modules compiled from clean", compiled_modules(st.actions),
                {"lib:A.Base", "lib:A.Mid", "lib:A.Unused", "lib-user:B.M", "th-gen:TH.Gen", "th-local-splice:C.Splice", "th-local-splice:C.Plain", "th-local-splice:C.Ann", "th-make-dep:MK.Lit", "mkrun:MK.Run", "ffi-import:FFI.C", "p:Chain.P", "t:Chain.T",
                 "th-prebuilt-splice:D.Splice", "th-prebuilt-splice:D.Plain", "boot-cycle:Cyc.A", "boot-cycle:Cyc.B", "boot-cycle:Cyc.B-boot", "reexport:R.R", "reexport-user:U.M", "main:Main", "main:Main.Util", "show:Main",
@@ -100,6 +111,23 @@ def check_workers(st):
     in_worker = {"own:BT.OwnPlain"}
     expect_set("how //build-tools's module compiles ran", bt, {(m, "Worker" if m in in_worker else "Local") for m in bt_modules})
     expect("a new worker for a new buck2 command (started: {})".format(len(bt_inits)), len(bt_inits) == 1)
+
+
+def check_worker_settings(st):
+    """The worker command includes the RTS options and session settings from the buckconfig."""
+    if not st.worker:
+        raise Skipped("the worker is disabled")
+    build("//main:main",
+          "-c", "haskell.per_module_worker_sessions=2",
+          "-c", "haskell.per_module_worker_session_mode=make",
+          "-c", "haskell.per_module_worker_rts_options=-A16m -I3")
+    commands = [e["reproducer"]["details"]["command"] for e in what_ran_entries()
+                if e["reproducer"].get("executor") == "WorkerInit"]
+    expect("one worker with the configured settings", len(commands) == 1)
+    command = commands[0]
+    expect("the worker uses the configured RTS options", command[-4:] == ["+RTS", "-A16m", "-I3", "-RTS"])
+    expect("the worker uses the configured session settings",
+           "BUCK2_GHC_WORKER_SESSIONS=2" in command and "BUCK2_GHC_WORKER_SESSION_MODE=make" in command)
 
 
 def check_build_tool_change(st):

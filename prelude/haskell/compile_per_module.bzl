@@ -30,6 +30,7 @@ load(
 load(
     "@prelude//haskell:toolchain.bzl",
     "HaskellToolchainInfo",
+    "HaskellTools",
 )
 load(
     "@prelude//haskell:util.bzl",
@@ -814,20 +815,16 @@ def _unused_build_tools(tools: dict, runs_th: dict, program_nodes: dict) -> dict
 def _advice(findings: list, message: str, explanation: str) -> dict:
     return {"version": 1, "data": {"status": "success", "message": message if findings else "nothing to report", "explanation": explanation, "findings": findings}}
 
-# Whether the target is compiled per-module: its compile granularity is
-# "module", and it has at least one Haskell module. A target without any
-# modules always goes through compile(), which produces the empty outputs that
-# such a target needs.
 def compiles_per_module(ctx: AnalysisContext) -> bool:
-    return _compile_granularity(ctx) == "module" and has_modules(ctx)
-
-# The target's compile_granularity, or the toolchain's if the target doesn't
-# set it. A rule that has no compile_granularity attribute always compiles
-# the whole target with --make.
-def _compile_granularity(ctx: AnalysisContext) -> str:
     if not hasattr(ctx.attrs, "compile_granularity"):
-        return "target"
-    return ctx.attrs.compile_granularity or ctx.attrs._haskell_toolchain[HaskellToolchainInfo].compile_granularity
+        return False
+    toolchain = ctx.attrs._haskell_toolchain
+    # The bootstrap toolchain must build the tools themselves with --make.
+    if HaskellTools not in toolchain:
+        return False
+    granularity = ctx.attrs.compile_granularity or toolchain[HaskellToolchainInfo].compile_granularity
+    # A target without modules needs the empty outputs that compile() produces.
+    return granularity == "module" and has_modules(ctx)
 
 # Compile the target's sources with one action per module (see Note
 # [Per-module compilation]). It takes the same arguments as compile(), so
@@ -836,6 +833,7 @@ def _compile_granularity(ctx: AnalysisContext) -> str:
 # objects its splices load from dynamic_from (see _splice_objects).
 def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool, pkgname: str | None = None, dynamic_too: bool = False, dynamic_from: [CompileResultInfo, None] = None) -> CompileResultInfo:
     haskell_toolchain = ctx.attrs._haskell_toolchain[HaskellToolchainInfo]
+    haskell_tools = ctx.attrs._haskell_toolchain[HaskellTools]
     variant = variant_name(link_style, enable_profiling)
     osuf, hisuf = output_extensions(link_style, enable_profiling)
     # The suffixes of the outputs of -dynamic-too (see ghc_flags).
@@ -928,10 +926,6 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     extra_srcs = getattr(ctx.attrs, "extra_srcs", [])
     env = tools_env(ctx.actions, haskell_toolchain.compile_env, tools, prefix + "build-tool-depends")
 
-    # The toolchain's shared worker (see Note [The persistent worker]), or
-    # None if it has none.
-    worker_info = haskell_toolchain.per_module_shared_worker
-
     nodes = _nodes(ctx)
     src_of = {n: src for n, src in nodes}
 
@@ -942,7 +936,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # the tree is a phantom input (see Note [Phantom inputs]). A module's own
     # source is a plain input as well.
     src_tree = None
-    if worker_info != None:
+    if haskell_tools.per_module_worker != None:
         src_tree = ctx.actions.symlinked_dir(
             prefix + "srcs",
             # Each source keeps its own extension, because GHC reads a file
@@ -992,7 +986,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             script = env.script + 'tool="$1"; libdir=$(cat "$2"); shift 2; set -- "$tool" "--libdir=$libdir" "$@"; ',
             args = env.args,
         ), cmd_args(
-            haskell_toolchain.per_module_deps or ctx.attrs._per_module_deps[RunInfo],
+            haskell_tools.per_module_deps,
             libdir,
             deps.as_output(),
             [cmd_args(n, src, delimiter = "=") for n, src in nodes],
@@ -1044,7 +1038,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
         s = struct(
             label = ctx.label,
             this_pkg = this_pkg,
-            compile_script = haskell_toolchain.per_module_compile or ctx.attrs._per_module_compile[RunInfo],
+            compile_script = haskell_tools.per_module_compile,
             nodes = nodes,
             src_of = src_of,
             modules = modules,
@@ -1079,7 +1073,7 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
             extra_srcs = extra_srcs,
             base_cmd = base_cmd,
             cpp_includes = cpp_includes,
-            worker_info = worker_info,
+            worker_info = haskell_tools.per_module_worker,
             data_dirs = data_dirs,
             tools = tools,
             compile_env = haskell_toolchain.compile_env,

@@ -23,12 +23,12 @@ has to be built with the same GHC as the project. It uses GHC's API, which
 changes with each major release, so the code has some CPP and quirks for
 particular versions.
 
-The toolchain builds the worker itself, with the project's GHC, from the
-modules in `src` and `app` (some of which are links to modules of the rules'
-GHC-API tools, in `prelude/haskell/tools/ghc-api`). It uses only the packages
-that come with GHC, so building it is a single `ghc` command, which takes a
-few seconds, and an edit to its sources takes effect in the next build. To
-compile without the worker, with a `ghc -c` for each module, set
+Buck builds the worker as a `haskell_binary` with the project's GHC and
+the packages that come with it. The worker shares some modules with the
+other GHC API tools in `prelude/haskell/tools/ghc-api`. An edit to any of
+its sources takes effect in the next build.
+
+To compile without the worker, with a `ghc -c` for each module, set
 `per_module_worker` in the `[haskell]` section of the project's buckconfig
 (`.buckconfig.local`, for example):
 

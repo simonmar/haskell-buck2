@@ -119,7 +119,7 @@ _cmm_library = rule(
         "profiling": attrs.bool(default = False),
         "srcs": attrs.list(attrs.one_of(attrs.source(), attrs.tuple(attrs.source(), attrs.list(attrs.arg())))),
         "_cxx_toolchain": toolchains_common.cxx(),
-        "_haskell_toolchain": toolchains_common.haskell(),
+        "_haskell_toolchain": toolchains_common.haskell(bootstrap = True),
     },
 )
 
