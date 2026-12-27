@@ -45,6 +45,7 @@ load("@prelude//cxx:link_groups_types.bzl", "LINK_GROUP_MAP_ATTR")
 load(
     "@prelude//cxx:linker.bzl",
     "LINKERS",
+    "get_ignore_undefined_symbols_flags",
     "get_rpath_origin",
     "get_shared_library_flags",
 )
@@ -961,6 +962,13 @@ def _repl_static_c(ctx: AnalysisContext, unit_id: str) -> [Artifact, None]:
     if not internal and not static:
         return None
     infos = ([LinkInfo(linkables = [ObjectsLinkable(objects = internal, linker_type = linker_info.type)])] if internal else []) + dep_infos
+
+    # The objects can use symbols that aren't in this library, such as those
+    # of GHC's runtime system or of another Haskell package's C code. GHCi has
+    # those loaded already when it loads this library. macOS's linker rejects
+    # undefined symbols in a shared library unless it is told to leave them
+    # to the dynamic loader, whereas Linux's linkers accept them by default.
+    undefined_flags = get_ignore_undefined_symbols_flags(linker_info.type) if linker_info.type == LinkerType("darwin") else []
     libfile = "librepl-" + unit_id + "." + LINKERS[linker_info.type].default_shared_library_extension
     linked = cxx_link_shared_library(
         ctx = ctx,
@@ -969,7 +977,7 @@ def _repl_static_c(ctx: AnalysisContext, unit_id: str) -> [Artifact, None]:
         opts = link_options(
             # Nothing in the library refers to its archives, so they are
             # linked whole, or the linker would leave them out.
-            links = [LinkArgs(infos = [set_link_info_link_whole(i) for i in infos])],
+            links = [LinkArgs(flags = undefined_flags), LinkArgs(infos = [set_link_info_link_whole(i) for i in infos])],
             link_execution_preference = LinkExecutionPreference("any"),
             category_suffix = "haskell_repl",
             identifier = unit_id,

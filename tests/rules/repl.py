@@ -77,12 +77,15 @@ def repl_eval(target, expr):
 def check_repl_c(st):
     """GHCi runs code that calls C: //ffi-import:ffi-import's own C
     dependency, a shared library; //ffi-import:ffi-wrap's, which it reaches
-    through ffi-import's library; and //th-static-c:static-c-user's, a
-    static library, which the REPL links into a shared library of its own."""
+    through ffi-import's library; //th-static-c:static-c-user's, a static
+    library, which the REPL links into a shared library of its own; and
+    //ffi-rts:ffi-rts's, a static library that calls GHC's runtime system,
+    which the REPL's shared library doesn't contain."""
     for target, expr, value in [
         ("//ffi-import:ffi-import", "FFI.C.clValue", "7"),
         ("//ffi-import:ffi-wrap", "FFI.W.wValue", "7"),
         ("//th-static-c:static-c-user", "SC.Lib.csValue", "5"),
+        ("//ffi-rts:ffi-rts", "FR.Lib.frValue", "6"),
     ]:
         code, last, out = repl_eval(target, expr)
         expect("{}[repl] evaluates {} to {} (got:\n{})".format(target, expr, value, tail(out, 10)), code == 0 and last == value)
