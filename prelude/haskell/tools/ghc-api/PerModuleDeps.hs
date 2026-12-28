@@ -3,13 +3,17 @@
 -- dependency analysis of its sources (see compile_per_module in
 -- prelude/haskell/compile_per_module.bzl).
 --
--- > per_module_deps --libdir=DIR OUT NODE=SOURCE... -- GHC_FLAGS...
+-- > per_module_deps --libdir=DIR OUT [--batch MODULES] NODE=SOURCE... -- GHC_FLAGS...
 --
 -- Each NODE=SOURCE is one of the target's nodes, as the rules name it, and
 -- its source: a module, or a boot file as "Mod-boot". The GHC flags are the
 -- target's, without the compiler: the analysis is this program's own, with
 -- the GHC code that it is linked with, which is the same version as the GHC
 -- that compiles the target. DIR is that GHC's libdir (see Libdir).
+--
+-- With --batch, MODULES lists the whole target's module names, one per
+-- line. We use those names to resolve imports from other batches without
+-- reading their sources.
 --
 -- OUT is a JSON object. "nodes" describes the home graph used to compile
 -- this unit. When another unit imports a module from this one, it needs
@@ -39,7 +43,7 @@
 --   doesn't.
 module Main (main) where
 
-import Control.Monad (forM, unless)
+import Control.Monad (forM, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Char (isSpace, ord, toLower)
 import Data.Graph (flattenSCC, stronglyConnComp)
@@ -83,15 +87,18 @@ main :: IO ()
 main = do
   (libdir, args) <- takeLibdir "per_module_deps" =<< getArgs
   case break (== "--") args of
-    (out : nodes, _ : flags) | Just sources <- mapM node nodes -> writeFile out =<< analyse libdir sources (withoutRts flags)
-    _ -> hPutStrLn stderr "usage: per_module_deps --libdir=DIR OUT NODE=SOURCE... -- GHC_FLAGS..." >> exitWith (ExitFailure 2)
+    (out : "--batch" : file : nodes, _ : flags) | Just sources <- mapM node nodes -> do
+      modules <- lines <$> readFile file
+      writeFile out =<< analyse libdir modules sources (withoutRts flags)
+    (out : nodes, _ : flags) | Just sources <- mapM node nodes -> writeFile out =<< analyse libdir [] sources (withoutRts flags)
+    _ -> hPutStrLn stderr "usage: per_module_deps --libdir=DIR OUT [--batch MODULES] NODE=SOURCE... -- GHC_FLAGS..." >> exitWith (ExitFailure 2)
   where
     node arg = case break (== '=') arg of
       (n, '=' : src) -> Just (n, src)
       _ -> Nothing
 
-analyse :: FilePath -> [(String, FilePath)] -> [String] -> IO String
-analyse libdir sources flags = defaultErrorHandler defaultFatalMessager defaultFlushOut $ runGhc (Just libdir) $
+analyse :: FilePath -> [String] -> [(String, FilePath)] -> [String] -> IO String
+analyse libdir modules sources flags = defaultErrorHandler defaultFatalMessager defaultFlushOut $ runGhc (Just libdir) $
   handleSourceError (\e -> printException e >> liftIO (exitWith (ExitFailure 1))) $ do
     dflags0 <- getSessionDynFlags
     logger <- getLogger
@@ -107,17 +114,28 @@ analyse libdir sources flags = defaultErrorHandler defaultFatalMessager defaultF
     -- The boot files aren't targets: GHC finds them next to their modules,
     -- from the {-# SOURCE #-} imports.
     setTargets =<< mapM (\(_, src) -> guessTarget src (Just unit) Nothing) [s | s@(_, src) <- sources, not ("-boot" `isSuffixOf` src)]
-    summaries <- mgModSummaries <$> depanal [] False
+    -- Imports from other batches must not make GHC read those sources.
+    let batch = not (null modules)
+        targets = M.fromList sources
+        other = M.fromList [(mkModuleName name, name) | name <- modules, M.notMember name targets]
+    summaries <- mgModSummaries <$> depanal (M.keys other) False
     hsc <- getSession
     let byPath = M.fromList [(normalise src, n) | (n, src) <- sources]
-    named <- liftIO . forM summaries $ \ms -> case ml_hs_file (ms_location ms) >>= \src -> M.lookup (normalise src) byPath of
-      Just n -> pure (n, ms)
-      Nothing -> do
+    named <- liftIO . forM summaries $ \ms -> case ml_hs_file (ms_location ms) of
+      Just src | Just n <- M.lookup (normalise src) byPath -> do
+        -- Other batches rely on the names in srcs. An entry point such
+        -- as Server.hs can be an implicit Main that nobody imports.
+        let name = moduleNameString (ms_mod_name ms)
+        when (batch && name /= n && name /= "Main") $ do
+          hPutStrLn stderr ("per_module_deps: " ++ src ++ " declares module " ++ name ++ " but srcs names it " ++ n)
+          exitWith (ExitFailure 1)
+        pure (n, ms)
+      _ -> do
         hPutStrLn stderr ("per_module_deps: GHC's dependency analysis found " ++ moduleNameString (ms_mod_name ms) ++ " in " ++ maybe "no file" id (ml_hs_file (ms_location ms)) ++ ", which isn't one of the target's sources")
         exitWith (ExitFailure 1)
     let isBoot ms = isBootSummary ms == IsBoot
         -- The node of each home module, and of its boot file.
-        nodeOf = M.fromList [(ms_mod_name ms, n) | (n, ms) <- named, not (isBoot ms)]
+        nodeOf = M.union other $ M.fromList [(ms_mod_name ms, n) | (n, ms) <- named, not (isBoot ms)]
         bootOf = M.fromList [(ms_mod_name ms, n) | (n, ms) <- named, isBoot ms]
         -- An import that names another package (PackageImports) isn't of a
         -- home module, even if a home module has the same name.
