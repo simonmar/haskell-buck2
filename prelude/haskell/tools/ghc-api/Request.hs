@@ -23,7 +23,7 @@ import Contract (contract)
 -- > --request --contract V --target TARGET --libdir LIBDIR --depfile DEP --abi ABI
 -- >   --diagnostics FILE --module Foo/Bar
 -- >   --outdir OUT --hisuf SUF [--boot]
--- >   --hidir DIR [--unit-hidir=UNIT=DIR]... [--srcroot=SRCS]...
+-- >   --hidir DIR [--unit-hidir=UNIT=DIR]... [--srcroot=SRCS]... [--module-list=FILE]
 -- >   [--interface UNIT NODE HI ABI DYN_HI]... [--early-db UNIT DB]...
 -- >   [--data-dir=VAR=DIR]... [--loadable=MODULE]...
 -- >   -- ghc SESSION_FLAGS... -- -c Foo/Bar.hs -o ... -ohi ...
@@ -59,6 +59,7 @@ data Request = Request
   , reqInterfaces :: InterfaceMap
   , reqReload :: IO Request
   , reqEarlyDbs :: M.Map String FilePath
+  , reqModuleList :: Maybe FilePath -- the names of the modules in a one-shot target
   , reqSrcRoots :: [FilePath] -- trees of the target's sources, which go on the session's import path
   , reqDataDirs :: [(String, FilePath)] -- the variables for the module's splices, with the data dirs they name (see Note [Data files of splices] in compile_per_module.bzl)
   , reqBoot :: Bool -- whether the module is a boot file
@@ -191,6 +192,7 @@ parseRequest args interfaces reload = case drop 1 (dropWhile (/= "--request") ar
     -- above. There can be hundreds of them.
     go r (x : rest)
       | Just v <- stripPrefix "--unit-hidir=" x, (unit, '=' : d) <- break (== '=') v = go r{reqUnitHidirs = (unit, d) : reqUnitHidirs r} rest
+      | Just v <- stripPrefix "--module-list=" x = go r{reqModuleList = Just v} rest
       | Just v <- stripPrefix "--srcroot=" x = go r{reqSrcRoots = v : reqSrcRoots r} rest
       | Just v <- stripPrefix "--loadable=" x = go r{reqLoadable = v : reqLoadable r} rest
       | Just v <- stripPrefix "--data-dir=" x, (var, '=' : d) <- break (== '=') v = go r{reqDataDirs = (var, d) : reqDataDirs r} rest
@@ -213,6 +215,7 @@ parseRequest args interfaces reload = case drop 1 (dropWhile (/= "--request") ar
         , reqInterfaces = interfaces
         , reqReload = reload
         , reqEarlyDbs = M.empty
+        , reqModuleList = Nothing
         , reqSrcRoots = []
         , reqDataDirs = []
         , reqBoot = False

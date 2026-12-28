@@ -228,7 +228,7 @@ def _splice_objects(ctx: AnalysisContext, o_of: dict, dynamic_objects: dict, ena
 # of the rules reports the mismatch rather than misreading the request. When
 # either the request or the worker's outputs change, bump this and the
 # version in tools/ghc-api/Contract.hs.
-_WORKER_CONTRACT = "19"
+_WORKER_CONTRACT = "20"
 
 # The dynamic output of a per-module compile. It runs once the deps tool has
 # written the module graph. It registers a compile action for each node,
@@ -413,6 +413,13 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
         return package_args_files[p.name]
 
     module_list = actions.write(prefix + "modules", [n for n, _ in nodes])
+    worker_sources = []
+    # Both are phantom inputs. Each compile already has its own source
+    # and the interfaces of its imports.
+    if src_tree != None:
+        worker_sources = tag.tag_artifacts(cmd_args(src_tree, format = "--srcroot={}"))
+    elif worker_info != None:
+        worker_sources = tag.tag_artifacts(cmd_args(module_list, format = "--module-list={}"))
 
     # Register the compiles in dependency order. An action's inputs, and the
     # artifacts that a symlinked_dir links to, must be outputs of actions
@@ -528,7 +535,7 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
             empty_dir,
             tag.tag_artifacts(cmd_args(interface_map, format = "@{}", hidden = interfaces)),
             unit_args,
-            tag.tag_artifacts(cmd_args(src_tree, format = "--srcroot={}")) if src_tree != None else [],
+            worker_sources,
             # See Note [Data files of splices].
             [cmd_args(d, format = "--data-dir=" + var + "={}") for var, d in module_data_dirs.items()],
             # See Note [Template Haskell modules], section 4.
@@ -797,14 +804,12 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     nodes = _nodes(ctx)
     src_of = {n: src for n, src in nodes}
 
-    # With a worker, each module's session finds the target's modules in a
-    # tree that holds just the target's sources (see Note [The persistent
-    # worker]). The tree changes whenever any of the target's sources
-    # changes, and that alone is no reason to compile every module again. So
-    # the tree is a phantom input (see Note [Phantom inputs]). A module's own
-    # source is a plain input as well.
+    # Only --make sessions need to analyse the target's sources. For
+    # one-shot sessions we send just the module list so that buck2 needn't
+    # materialise the whole source tree for every compile.
     src_tree = None
-    if worker_info != None:
+    make_session = haskell_toolchain.per_module_worker_session_mode == "make" or any([_is_boot(n) for n, _ in nodes])
+    if worker_info != None and make_session:
         src_tree = ctx.actions.symlinked_dir(
             prefix + "srcs",
             # Each source keeps its own extension, because GHC reads a file
@@ -1591,8 +1596,10 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #
 # 5. The import path
 #
-# GHC uses the import path to analyse the target's sources when the
-# session starts. The project's source directories can hold modules of
+# A one-shot session needs only the module names to tell when the
+# target is finished. A --make session also needs the module graph.
+# GHC uses the import path to analyse the sources when that session
+# starts. The project's source directories can hold modules of
 # other targets too. A sublibrary, for example, could have a module of
 # the same name. To keep GHC from finding the wrong one, the import path
 # is a tree of just the target's sources. Each compile gets its own
