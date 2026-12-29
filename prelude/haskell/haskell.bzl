@@ -586,9 +586,15 @@ def _make_package(
         ]
     pkg_conf = ctx.actions.write("pkg-" + db_variant + ".conf", conf)
 
-    # While the list of hlis is unique, there may be multiple packages in the same db.
-    # Cutting down the GHC_PACKAGE_PATH significantly speeds up GHC.
-    db_deps = list(set([x.early_db if (early or library_less) and x.early_db != None else x.db for x in hlis + all_hlis]))
+    # ghc-pkg can check dependencies and re-exports using the unit IDs
+    # and module lists in the early dbs. A dependency's final db also
+    # records the content-based path of its library. Using that db here
+    # would repeat this registration whenever the library changes, even
+    # if its ABI stays the same.
+    #
+    # Several packages can share a db. List it only once to keep
+    # GHC_PACKAGE_PATH short.
+    db_deps = list(set([x.early_db or x.db for x in hlis + all_hlis]))
 
     # So that ghc-pkg can find the DBs for the dependencies. We might
     # be able to use flags for this instead, but this works.
