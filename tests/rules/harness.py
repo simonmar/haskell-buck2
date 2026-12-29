@@ -226,8 +226,8 @@ def index_files(target, *config, compile="per-module"):
 # A target's output directory: buck-out/v2/art/root/<configuration hash>/
 # <package>/__<name>__/ for an output at a fixed path, and buck-out/v2/art/
 # root/<package>/__<name>__/<content hash>/ for one whose path is made from
-# its contents.
-OWN = r"buck-out/v2/art/root/(?:[0-9a-f]{16}/)?(?:[^ ]*/)?__([^/]+)__/(?:[0-9a-f]{16}/)?"
+# its contents. aquery uses a placeholder for the content hash.
+OWN = r"buck-out/v2/art/root/(?:[0-9a-f]{16}/)?(?:[^ ]*/)?__([^/]+)__/(?:[0-9a-f]{16}/|aquery_placeholder/)?"
 
 
 SHORT_NAMES = [
