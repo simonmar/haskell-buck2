@@ -25,6 +25,20 @@ buck2 build my-package:my-program -m opt
 
 There are other build options that can be selected in a similar way, such as `-m prof` to enable profiling. See `constraints/BUCK` for details.
 
+# Faster shared linking on Linux
+
+If LLVM's `llvm-ifs` is on your PATH, you can enable it in `.buckconfig.local`.
+
+```ini
+[haskell]
+  llvm_ifs = llvm-ifs
+```
+
+Buck2 uses `llvm-ifs` to make a small ELF stub for each local Haskell shared
+library that another target links against. When an edit leaves the stub
+unchanged, dependent libraries and executables can skip relinking. Executables
+and Template Haskell splices still load the real libraries.
+
 # Checking without linking
 
 `buck2 build my-package:my-program[interfaces]` compiles a target without

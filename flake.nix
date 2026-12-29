@@ -14,7 +14,8 @@
       # What tests/rules/run.sh needs besides GHC. clang: the C compiler of
       # buck2's default C toolchain. bazel-remote: the remote cache of
       # check_cache (BAZEL_REMOTE).
-      testTools = pkgs: [ pkgs.buck2 pkgs.python3 pkgs.clang pkgs.bazel-remote pkgs.rsync ];
+      testTools = pkgs: [ pkgs.buck2 pkgs.python3 pkgs.clang pkgs.bazel-remote pkgs.rsync ]
+        ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux (pkgs.lib.getBin pkgs.llvmPackages.llvm);
     in
     {
       checks = forAllSystems (pkgs:

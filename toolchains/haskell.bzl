@@ -20,6 +20,7 @@ def _haskell_toolchain_impl(ctx):
             compiler = compiler,
             packager = _tool(ctx.attrs.packager),
             linker = compiler,
+            llvm_ifs = _tool(ctx.attrs.llvm_ifs) if host_info().os.is_linux else None,
             haddock = _tool(ctx.attrs.haddock),
             hsc2hs = _tool(ctx.attrs.hsc2hs),
             compiler_flags = ctx.attrs.compiler_flags,
@@ -69,6 +70,7 @@ haskell_toolchain = rule(
     attrs = {
         "compiler": _tool_attr("ghc"),
         "packager": _tool_attr("ghc-pkg"),
+        "llvm_ifs": _tool_attr(read_root_config("haskell", "llvm_ifs", "")),
         "haddock": _tool_attr("haddock"),
         "hsc2hs": _tool_attr("hsc2hs"),
         "compiler_flags": attrs.list(attrs.string(), default = []),

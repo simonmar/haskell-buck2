@@ -753,10 +753,26 @@ def _link_library(
             weight = linker_info.link_weight,
         )
 
+        # With --output-elf, llvm-ifs writes a stub that the linker can use
+        # in place of the shared library. The stub keeps the library's soname
+        # and dynamic symbols. When only the code changes, the stub stays
+        # the same and Buck2 can skip dependent links. Splices and executables
+        # load the real library through the package database and the runtime
+        # symlink tree.
+        link_lib = lib
+        if haskell_toolchain.llvm_ifs and linker_info.type == LinkerType("gnu"):
+            link_lib = ctx.actions.declare_output("link-interfaces/" + lib_short_path, has_content_based_path = True)
+            stub = cmd_args(haskell_toolchain.llvm_ifs, lib, cmd_args(link_lib.as_output(), format = "--output-elf={}"))
+            ctx.actions.run(
+                in_build_env(stub, haskell_toolchain.link_env),
+                category = "haskell_link_interface",
+                identifier = variant,
+            )
+
         solibs[_soname(ctx, libfile)] = LinkedObject(output = lib, unstripped_output = lib)
         link_infos = LinkInfos(default = LinkInfo(
             pre_flags = ctx.attrs.exported_linker_flags,
-            linkables = [SharedLibLinkable(lib = lib)],
+            linkables = [SharedLibLinkable(lib = link_lib)],
         ))
         libs = [lib]
 
@@ -1641,6 +1657,8 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     if link_style == LinkStyle("shared"):
         link.add("-dynamic")
 
+    # Ignore local GHC package environment files so that they cannot
+    # change which packages GHC links into the executable.
     link_args = cmd_args("-package-env=-")
 
     # By default GHC links the rts, ghc-internal and base packages of its
@@ -1651,9 +1669,10 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     # packages, including ghc-internal and base, are linked as the
     # dependencies' link infos say, so the link doesn't need their package
     # databases.
+    haskell_libs = dependency_libs(ctx, link_style, enable_profiling)
     rts = {
         lib.id: lib
-        for lib in dependency_libs(ctx, link_style, enable_profiling).traverse()
+        for lib in haskell_libs.traverse()
         if lib.is_rts
     }.values()
     if len(rts) > 1:
@@ -1863,12 +1882,7 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         )
     )
 
-    symlink_dir = None
     if link_style == LinkStyle("shared") or link_group_info != None:
-        # Built *before* the link action below (not after, as this used to
-        # be) so its real, build-time-valid path can be passed to the linker
-        # as `-rpath-link` right now - see the comment on that flag below for
-        # why this reordering is load-bearing, not cosmetic.
         sos_dir = "__{}__shared_libs_symlink_tree".format(ctx.attrs.name)
         symlink_dir = create_shlib_symlink_tree(
             actions = ctx.actions,
@@ -1877,63 +1891,47 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         )
         linker_type = get_cxx_toolchain_info(ctx).linker_info.type
         rpath_ref = get_rpath_origin(linker_type)
-        rpath_ldflag = "-Wl,{}/{}".format(rpath_ref, sos_dir)
+        rpath_ldflag = cmd_args(symlink_dir, relative_to = (output, 1), format = "-Wl," + rpath_ref + "/{}")
         is_gnu_linker = linker_type == LinkerType("gnu")
 
-        # `--disable-new-dtags`: without it, GNU ld's default emits the
-        # modern DT_RUNPATH tag for `-rpath`, which the dynamic loader only
-        # consults when resolving *this object's own* direct NEEDED entries
-        # - it is deliberately not inherited by anything loaded as a result
-        # of it. That's invisible for a single-hop native shared dependency
-        # (executable -> core.so -> rts.so: core.so's own link already
-        # embeds a direct reference to rts.so, so the executable's runpath
-        # is never even needed for that hop) but breaks a multi-hop chain
-        # like executable -> db.so -> rocksdb.so -> storage.so: none of
-        # db.so/rocksdb.so carry any rpath of their own (nothing in this
-        # migration's cxx_library()/haskell_library() link steps sets one),
-        # so once the executable's own DT_RUNPATH resolves db.so, nothing
-        # is left to tell the loader where storage.so lives when resolving
-        # *rocksdb.so's* NEEDED entries - "cannot open shared object file"
-        # at process startup despite the .so genuinely being right there in
-        # the symlink tree that got built. The legacy DT_RPATH tag doesn't
-        # have this limitation: the loader folds every RPATH it encounters
-        # into one global search list used for the *whole* transitive
-        # resolution, not just the object that carries it - exactly what a
-        # dependency chain of arbitrary depth needs, without requiring every
-        # library along the way to separately carry its own rpath.
-        # (GNU ld only: Mach-O has no such distinction.)
-        if is_gnu_linker:
-            link.add("-optl", "-Wl,--disable-new-dtags")
-        link.add("-optl", "-Wl,-rpath", "-optl", rpath_ldflag)
-
-        # `-rpath` (above) only takes effect once the *finished binary* runs
-        # - it's a token ($ORIGIN/...) baked into the ELF's DT_RUNPATH,
-        # meaningless to the linker invoked *right now* to produce that
-        # binary, since there's no running process yet for $ORIGIN to refer
-        # to. That's invisible for a single-hop shared dependency (e.g. this
-        # binary -> rts.so directly): buck2's normal cxx linking machinery
-        # already emits a direct, real `-L<dir> -l<name>` for anything in
-        # `nlis` above, which the build-time linker can resolve on its own.
-        # It breaks down for a *multi-hop* native shared-library chain (e.g.
-        # this binary -> db.so -> rocksdb.so -> storage.so, where storage
-        # is only ever a dependency-of-a-dependency, never listed directly
-        # in any Haskell target's own `deps`): the linker, while resolving
-        # rocksdb.so's own DT_NEEDED entry on storage.so to check whether it
-        # actually provides the symbols db.so's own code references, has no
-        # real, existing-right-now path to look in, and conservatively
-        # reports those symbols undefined rather than assuming they'd
-        # resolve at runtime. `-rpath-link` is the link-time-only counterpart
-        # to `-rpath`: same directory, but as a real path valid *now*, purely
-        # a search hint for the linker's own transitive-NEEDED resolution -
-        # it doesn't get embedded in the output at all. Passing both this and
-        # the $ORIGIN-relative `-rpath` fixes multi-hop native shared
-        # dependencies generally, without needing to know in advance whether
-        # any given target's dependency graph actually has one.
+        # GHC passes the argument after `-optl` to the C compiler driver.
+        # The `-Wl,` prefix tells the driver to pass it on to the linker.
         #
-        # (GNU ld only: Apple's ld doesn't resolve a dependency's own
-        # dependencies at link time.)
+        # -rpath tells the runtime loader where to find the shared libraries.
+        # A path relative to the executable ($ORIGIN on Linux) works from
+        # any working directory, including a test's own directory.
+        #
+        # Embedding the path only requires the name of the tree. Associate
+        # the tree with the executable so that builds and tests get the
+        # current libraries even when Buck2 skips the link.
+        link.add("-optl", "-Wl,-rpath", "-optl", cmd_args(rpath_ldflag, ignore_artifacts = True))
+        output = output.with_associated_artifacts([symlink_dir])
+
         if is_gnu_linker:
-            link.add("-optl", cmd_args("-Wl,-rpath-link,", symlink_dir, delimiter = ""))
+            # Suppose the executable needs db.so and db.so needs storage.so.
+            # The executable's DT_RUNPATH would help the loader find only
+            # db.so. Since db.so may have no search path of its own, use
+            # --disable-new-dtags to emit DT_RPATH, which the loader also
+            # searches for indirect dependencies like storage.so.
+            link.add("-optl", "-Wl,--disable-new-dtags")
+
+            # GNU ld also needs to find storage.so when it checks db.so's
+            # dependencies, even if only db.so appears on the command line.
+            # The runtime tree may not exist yet. With -rpath-link we can
+            # give ld a directory to search at link time without embedding
+            # its build path in the executable.
+            search_dir = symlink_dir
+            if haskell_toolchain.llvm_ifs and link_group_info == None:
+                # Without link groups, the command line already names each
+                # local Haskell library's stub. Searching the full tree would
+                # make the link depend on the implementations again.
+                local_libs = set(flatten([lib.libs for lib in haskell_libs.traverse() if not lib.is_prebuilt]))
+                search_dir = create_shlib_symlink_tree(
+                    actions = ctx.actions,
+                    out = sos_dir + "_link",
+                    shared_libs = [so for so in sos if so.lib.output not in local_libs],
+                )
+            link.add("-optl", cmd_args(search_dir, format = "-Wl,-rpath-link,{}"))
 
     # GHC links with the C toolchain's linker, so a link is as heavy as one of
     # its own.
@@ -1943,15 +1941,7 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         weight = get_cxx_toolchain_info(ctx).linker_info.link_weight,
     )
 
-    if symlink_dir != None:
-        run = cmd_args(output, hidden = symlink_dir)
-    else:
-        run = cmd_args(output)
-
-    # With data_dirs or run_tool_depends, `buck2 run` and tests go through
-    # the wrapper script. The original command, the data directories and the
-    # tools are hidden inputs, so that they (and the symlink_dir of shared
-    # libraries) are materialized too.
+    run = cmd_args(output)
     if ctx.attrs.data_dirs or ctx.attrs.run_tool_depends:
         run = cmd_args(
             _run_wrapper(ctx, output),
