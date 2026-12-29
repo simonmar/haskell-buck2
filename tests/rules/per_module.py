@@ -10,6 +10,7 @@ import shutil
 
 from harness import (
     write,
+    COMPILES,
     DEV_LIBRARY_COMPILE,
     DEV_STYLE,
     OPT_STATIC_DYNAMIC_TOO,
@@ -726,6 +727,9 @@ def check_interfaces_subtarget(st):
     """After an edit to A.Base's code that leaves its ABI alone,
     main[interfaces] compiles A.Base but links nothing; a build of main then
     links lib and main."""
+    # The REPL needs the final package databases of both lib and reexport.
+    repls = [configured("//reexport-user:reexport-user[repl]", c) for c in COMPILES]
+    build(*repls)
     replace("lib/A/Base.hs", "base = 1", "base = 0 + 1")
     build("//main:main[interfaces]")
     actions = what_ran()
@@ -735,6 +739,9 @@ def check_interfaces_subtarget(st):
     build("//main:main")
     links = {target_name(t) for t, c, _, _ in what_ran() if LINK.search(c)}
     expect("main and lib linked after main[interfaces] (linked: {})".format(sorted(links)), {"lib", "main"} <= links)
+    build(*repls)
+    registered = {target_name(t) for t, c, _, _ in what_ran() if c == "haskell_package"}
+    expect_set("packages registered after changing A.Base's implementation", registered, {"lib"})
 
 
 def check_cutoff_abi_base(st):
