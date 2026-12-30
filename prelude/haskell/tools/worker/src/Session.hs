@@ -183,25 +183,20 @@ isOneShot :: SessionMode -> Bool -> Bool
 isOneShot AutoSessions boots = not boots
 isOneShot MakeSessions _ = False
 
--- | Set the session's flags. If every package database that the flags name
--- has been read already, the session is given the shared copies, so that
--- GHC doesn't read them again. Otherwise GHC reads them, and the worker
--- keeps the copies for later sessions. See Note [One copy of each package
--- database].
+-- | Set the session's flags and share package databases across sessions.
+-- See Note [One copy of each package database].
 setFlags :: Shared -> Session -> DynFlags -> IO ()
 setFlags shared session@(Session ref) dflags = do
-  -- GHC only reads the package databases if the session has none yet, so
-  -- giving it the shared copies first makes GHC use those.
   pathEnv <- lookupEnv "GHC_PACKAGE_PATH"
-  let paths = dbPaths dflags
   known <- readMVar (shDbs shared)
-  let cached = if isJust pathEnv then Nothing else mapM (`M.lookup` known) paths
-  forM_ cached $ \c -> do
+  let paths = dbPaths dflags
+      cached = map (`M.lookup` known) paths
+  unless (isJust pathEnv) $ do
     hsc <- readIORef ref
-    ue <- useUnitDbs c (hsc_unit_env hsc)
+    ue <- useUnitDbs cached (hsc_unit_env hsc)
     writeIORef ref hsc{hsc_unit_env = ue}
   unGhc (setSessionDynFlags dflags >> pure ()) session
-  unless (isJust cached || isJust pathEnv) $ do
+  unless (isJust pathEnv || all isJust cached) $ do
     new <- unitDbsRead paths . hsc_unit_env =<< readIORef ref
     forM_ new $ \dbs ->
       modifyMVar_ (shDbs shared) (\m -> pure (M.union m (M.fromList (zip paths dbs))))
@@ -996,17 +991,18 @@ copies are the same.
 
 2. The solution
 
-The worker keeps every database it has read, keyed by path, for its whole
-life. It gives a new session the copies of the session's databases, and
-GHC then uses them instead of reading the databases (as it does when a
-session's flags are set again). If some of a session's databases haven't
-been read yet, GHC reads all of them, and the worker keeps what GHC read.
+The worker keeps the databases it has read, keyed by path, for its whole
+life. When a target adds one dependency to a large set that another target
+already uses, we want GHC to read just the new database. On GHC versions
+that look up each database by path, we put the shared copies into the
+new session's cache before setting its flags. Older GHCs can only reuse
+a complete list, so we let them read the whole list if any path is new.
 
-Keeping the databases for the worker's life is safe for the same reason as
-in Note [Hashing the libraries]: buck2 writes each database only once in a
-build. If a session would read the user's database, or the databases in
-GHC_PACKAGE_PATH, which the rules don't make, the worker leaves the
-session's databases to GHC.
+buck2 writes each database only once in a build, so the worker can keep
+it for the whole build. Two sessions starting together can both read a
+new database, but either copy will do for later sessions. The worker
+doesn't cache the user's database and leaves all database handling to
+GHC when GHC_PACKAGE_PATH is set.
 -}
 
 {- Note [One name cache for all the sessions]

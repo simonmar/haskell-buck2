@@ -294,8 +294,9 @@ All the sessions share:
   GHC computes these for every module with splices, and without a shared
   cache, compiles running at the same time would all miss the cache
   together (Note [Hashing the libraries]);
-- one copy of each package database, read only once (Note [One copy of
-  each package database]).
+- a cache of package databases, so that adding a dependency needn't
+  make GHC reread every other database (Note [One copy of each package
+  database]).
 
 These Notes are in `src/Session.hs`.
 
