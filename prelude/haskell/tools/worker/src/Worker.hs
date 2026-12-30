@@ -42,7 +42,7 @@ data Worker = Worker
   { wCompiler :: String -- the GHC that the requests name
   , wLibdir :: FilePath -- the libdir that the requests name
   , wSessions :: MVar (M.Map SessionKey Entry) -- the sessions, by their requests' session keys (see compileRequest)
-  , wMaxSessions :: Int -- how many sessions to keep, counting those in use and those idle (BUCK2_GHC_WORKER_SESSIONS)
+  , wSessionLimits :: SessionLimits
   , wCompiled :: MVar (M.Map String (Set.Set Node)) -- the modules compiled so far for each target
   , wVerbose :: Bool -- whether to log each compile and each session made or dropped (BUCK2_GHC_WORKER_VERBOSE)
   , wFiles :: FinderCache -- holds the file hashes that the sessions share (see Note [Hashing the libraries] in Session)
@@ -51,10 +51,19 @@ data Worker = Worker
   , wMode :: SessionMode -- how the sessions compile (BUCK2_GHC_WORKER_SESSION_MODE)
   }
 
+-- See Note [Dropping the idle sessions].
+data SessionLimits = CombinedLimit Int | SeparateLimits Int Int
+
+-- We can only classify a session once GHC has parsed its flags and the
+-- worker has checked for boot files. Until then the session is in use
+-- and cannot be dropped.
+data SessionGroup = Starting | Light | Heavy deriving (Eq)
+
 -- | A session in the worker's map, and how it is being used. The session
 -- may have been made, may still be being made, or may have failed.
 data Entry = Entry
   { eSession :: MVar (Either SomeException GhcSession) -- empty while the session is being made
+  , eGroup :: SessionGroup
   , eInFlight :: Int -- the number of requests using the session
   , eLastDone :: Double -- when the session's last compile finished
   , eFinished :: Bool -- whether all the modules of the session's target have been compiled
@@ -68,7 +77,12 @@ withWorker :: Request -> (Worker -> IO a) -> IO a
 withWorker first k = do
   sessions <- newMVar M.empty
   verbose <- isJust <$> lookupEnv "BUCK2_GHC_WORKER_VERBOSE"
-  maxSessions <- maybe getNumCapabilities pure . (>>= readMaybe) =<< lookupEnv "BUCK2_GHC_WORKER_SESSIONS"
+  setting <- lookupEnv "BUCK2_GHC_WORKER_SESSIONS"
+  limits <- case setting >>= readMaybe of
+    Just limit -> pure (CombinedLimit limit)
+    Nothing -> do
+      capabilities <- getNumCapabilities
+      pure (SeparateLimits (4 * capabilities) capabilities)
   compiled <- newMVar M.empty
   files <- sharedFileHashes
   shared <- newShared
@@ -86,23 +100,27 @@ withWorker first k = do
   -- sessions that compile are made on demand, by withSession.
   runGhc (Just (reqLibdir first)) $ do
     names <- hsc_NC <$> getSession
-    liftIO (k (Worker (reqCompiler first) (reqLibdir first) sessions maxSessions compiled verbose files names shared mode))
+    liftIO (k (Worker (reqCompiler first) (reqLibdir first) sessions limits compiled verbose files names shared mode))
 
 -- | Start the runtime's object linker (see Note [Starting the object linker
 -- once]). A non-zero argument makes the linker keep the CAFs of the code it
 -- loads, which is what GHC's interpreter asks for.
 foreign import ccall unsafe "initLinker_" initLinker :: CInt -> IO ()
 
--- | Remove sessions from the map. Every idle session of a finished target is
--- removed. Then, while there are still more sessions than 'wMaxSessions',
--- the least recently used of the other idle sessions is removed. It returns
--- the map that is left, and the removed sessions, which the caller must end.
+-- | Drop finished sessions first, then the least recently used idle
+-- sessions over each limit. The caller must end the removed sessions.
 -- See Note [Dropping the idle sessions].
 dropIdle :: Worker -> M.Map SessionKey Entry -> (M.Map SessionKey Entry, [Entry])
 dropIdle w m = (foldr M.delete m (map fst gone), map snd gone)
   where
-    (finished, idle) = partition (eFinished . snd) (sortOn (eLastDone . snd) (M.toList (M.filter ((== 0) . eInFlight) m)))
-    gone = finished ++ take (M.size m - length finished - wMaxSessions w) idle
+    entries = M.toList m
+    group kind = filter ((== kind) . eGroup . snd) entries
+    gone = case wSessionLimits w of
+      CombinedLimit limit -> evict limit entries
+      SeparateLimits light heavy -> evict light (group Light) ++ evict heavy (group Heavy)
+    evict limit sessions =
+      let (finished, idle) = partition (eFinished . snd) (filter ((== 0) . eInFlight . snd) sessions)
+       in finished ++ take (length sessions - length finished - limit) (sortOn (eLastDone . snd) idle)
 
 -- | Record that the session has compiled a module of its target. Once every
 -- module of the target has been compiled, mark all the target's sessions
@@ -172,7 +190,7 @@ withSession w key r k = mask $ \restore -> do
     Just e -> pure (M.insert key e{eInFlight = eInFlight e + 1} m, (eSession e, False))
     Nothing -> do
       v <- newEmptyMVar
-      pure (M.insert key (Entry v 1 0 False) m, (v, True))
+      pure (M.insert key (Entry v Starting 1 0 False) m, (v, True))
   -- `ours f` applies f to the entry that this request counted itself in, if
   -- that entry is still in the map. It may not be. If making the session
   -- failed, the request that was making it removed the entry, and another
@@ -199,9 +217,11 @@ withSession w key r k = mask $ \restore -> do
       -- requests see the failure. Then a waiting request that makes the
       -- session again, or the next request with this key, makes a new
       -- entry rather than finding the failed one.
-      case made of
-        Left _ -> uninterruptibleMask_ (modifyMVar_ (wSessions w) (pure . M.filter ((/= var) . eSession)))
-        Right _ -> pure ()
+      uninterruptibleMask_ $ modifyMVar_ (wSessions w) $ \sessions -> pure $ case made of
+        Left _ -> M.filter ((/= var) . eSession) sessions
+        Right session ->
+          let group = if gsOneShot session && not (usesExternalInterpreter session) then Light else Heavy
+           in ours (\e -> e{eGroup = group}) sessions
       putMVar var made
       when (wVerbose w) $ hPutStrLn stderr ("buck2-ghc-worker: a " ++ either (const "") (\s -> if gsOneShot s then "one-shot " else "--make ") made ++ "session for the flags of " ++ reqModPath r ++ " in " ++ show (round ((t1 - t0) * 1000) :: Int) ++ "ms")
       either (\e -> when (isAsync e) (throwIO e)) (const (pure ())) made
@@ -346,18 +366,20 @@ flag is already set, and the call does nothing.
 1. The problem
 
 A --make session keeps every interface it has read, which can be a few
-hundred MB for a large package. (A one-shot session keeps little of its
-own, since the interfaces it reads go into state that all the one-shot
-sessions share; see Note [One-shot sessions] in Session.) buck2 keeps the
+hundred MB for a large package. A one-shot session keeps little of its
+own, since the interfaces it reads go into shared state (see Note
+[One-shot sessions] in Session). But either kind of session can also
+keep an external interpreter process alive. buck2 keeps the
 worker until the end of the build, and one worker serves many targets (see
 Note [The persistent worker] in compile_per_module.bzl). If the worker kept
 every session, a clean build of a large project would use more memory than
 the machine has.
 
 So the worker has to drop sessions. But dropping a session that is still
-needed costs time. The next request with its flags makes the session again,
-which means analysing the target's sources and reading its imports from
-disk again. And a session is often idle while it is still needed. buck2
+needed costs time. The next request with its flags makes the session again.
+Even a one-shot session has to analyse the target's sources again. A
+--make session also has to read its imports from disk again. And a
+session is often idle while it is still needed. buck2
 starts each module as soon as its imports are compiled, so many targets are
 part-built at once. Each of them is waiting for a slow module, either one
 of its own or one of a dependency's, and there are more such targets than
@@ -365,21 +387,24 @@ compiles running at once (-j).
 
 2. The solution
 
-After each compile, the worker:
+After each compile, the worker drops the idle sessions of every finished
+target (see 3). By default it then applies two limits independently.
 
-  - drops the idle sessions of every finished target (see 3); and
-  - while it has more sessions, in use or idle, than its limit, drops the
-    least recently used idle session. The limit is BUCK2_GHC_WORKER_SESSIONS,
-    which the rules set from the buckconfig. If that isn't set, the limit
-    is the number of capabilities.
+  - For --make sessions and any session with an external interpreter,
+    the limit is the number of capabilities. This bounds the number of
+    private copies of interfaces and interpreter processes that we keep.
+  - For the other one-shot sessions, the limit is four times the number
+    of capabilities. This leaves room for more part-built targets without
+    letting them displace sessions that would have to reload interfaces.
 
-The limit bounds the memory, as cabal's -j does by bounding the number of
-ghc --make processes. Defaulting to the number of capabilities scales the
-limit with the machine, as buck2's default -j does. buck2's -j bounds the
-number of sessions in use, so a limit of at least -j leaves room for some
-idle sessions too. A limit below -j never stops a compile from running,
-since the worker only drops idle sessions, but it can make the worker drop
-a session as soon as its compile is done.
+The rules can set BUCK2_GHC_WORKER_SESSIONS from per_module_worker_sessions
+in the buckconfig. This replaces both limits with one limit across all
+sessions.
+
+Each limit counts sessions in use as well as idle ones. If a group is
+over its limit, the worker drops the least recently used idle sessions
+in that group. The limit never stops a compile from running, but it can
+make the worker drop a session as soon as its compile is done.
 
 3. Finished targets
 
@@ -412,8 +437,17 @@ where all 30 targets are part-built at once, at -j8, with limits
   16      93-95    22.2-24.7s   5.2 GB       91-93    32.9-40.3s   5.1-5.5 GB
   32      30       23.1-25.2s   5.2 GB       30       22.5-23.1s   5.2 GB
 
-So with one-shot sessions the limit matters little, and with --make
-sessions it trades memory for speed.
+On this workload the one-shot sessions are cheap to recreate. For
+--make sessions the limit trades memory for speed.
+
+The factor of four for one-shot sessions comes from a larger build.
+With 16 capabilities and buck2 -j4, about 70 of its 115 targets were
+part-built at once. We replayed five traces of the build with different
+limits for one-shot sessions. A limit of 48 gave 210-225 session creations
+in total. A limit of 64 gave 143-151, and a limit of 80 gave 128. Four
+sessions per capability therefore avoided most of the repeated work.
+There is still a cost to keeping more sessions because each retains its
+own module graph.
 
 5. The alternatives
 

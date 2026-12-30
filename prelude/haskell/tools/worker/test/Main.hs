@@ -29,7 +29,7 @@ import Data.Version (showVersion)
 import System.Exit (ExitCode (..), exitFailure)
 import System.Info (fullCompilerVersion)
 import System.FilePath ((<.>), (</>))
-import System.IO (IOMode (..), hGetLine, hPutStrLn, openFile, stderr)
+import System.IO (IOMode (..), hGetLine, hPutStrLn, openFile, stderr, withFile)
 import System.Posix.Process (getProcessID)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.Process
@@ -84,6 +84,8 @@ main = do
     ]
       ++ [ withTestWorker "one worker in session mode auto" "auto" worker ghc libdir $ \getW ->
              [testCase "compiles a target one-shot, and one with boot files with --make" $ getW >>= \w -> autoModes w ghc]
+         , withResource (newPackage ghc "limits") removePathForcibly $ \getDir ->
+             testCase "default session limits evict independently" $ getDir >>= sessionLimits worker ghc libdir
          , withTestWorker "a new worker's first splices, two at once" "auto" worker ghc libdir $ \getW ->
              [testCase "both compile" $ getW >>= \w -> firstSplices (sendOwn w) (twDir w)]
          , withTestWorker "two targets whose splices make the same libraries" "auto" worker ghc libdir $ \getW ->
@@ -566,6 +568,35 @@ autoModes w ghc = do
   let said l = assertBool ("the worker's log says " ++ show l ++ ": " ++ show logged) (any (l `isPrefixOf`) logged)
   said "buck2-ghc-worker: a one-shot session for the flags of T/E"
   said "buck2-ghc-worker: a --make session for the flags of T/C"
+
+-- With one capability, four ordinary one-shot sessions can coexist with
+-- one --make session. An external interpreter competes with the latter.
+-- Each target has more modules, so only the limits can cause evictions.
+sessionLimits :: FilePath -> String -> FilePath -> FilePath -> IO ()
+sessionLimits worker ghc libdir dir = do
+  let logFile = dir </> "worker.log"
+      settings = [("BUCK2_GHC_WORKER_SESSIONS", ""), ("BUCK2_GHC_WORKER_VERBOSE", "1"), ("BUCK2_GHC_WORKER_SESSION_MODE", "auto"), ("TMPDIR", dir </> "tmp")]
+  forM_ ["one", "two", "three", "four", "five", "cycle", "external"] $ \package -> makePackage ghc (dir </> package)
+  writeCycle (dir </> "cycle")
+  writeFile (dir </> "one/src/T/X.hs") "module T.X where\n"
+  withFile logFile WriteMode $ \handle ->
+    withWorkerProcess worker ["+RTS", "-N1", "-RTS"] dir settings (UseHandle handle) $ \socket -> do
+      let compile package request = do
+            let flags = if package == "external" then externalFlags package else ["-this-unit-id", package]
+            compiledIn (grpc socket . argv package ghc libdir) (dir </> package) request{extraFlags = flags}
+          start package = compile package (req "T.E" "T/E")
+      mapM_ start ["one", "two", "three", "four", "cycle", "external"]
+      compile "cycle" (req "T.C-boot" "T/C"){boot = True}
+      start "five"
+      compile "two" (req "T.D" "T/D")
+      compile "one" (req "T.X" "T/X")
+  logged <- lines <$> readFile logFile
+  let creations name = length (filter (isInfixOf ("session for the flags of " ++ name ++ " in ")) logged)
+  -- The external interpreter should evict the session for the cycle.
+  -- The fifth one-shot session should evict the first and spare the second.
+  creations "T/C" @?= 1
+  creations "T/D" @?= 0
+  creations "T/X" @?= 1
 
 -- | A new worker can run its first two splices at the same time, in two
 -- sessions. The process has a single object linker, and starting it from
