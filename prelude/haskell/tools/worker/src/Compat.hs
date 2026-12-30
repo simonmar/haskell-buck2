@@ -199,33 +199,31 @@ interpreterLock :: DynFlags -> IO (Maybe (MVar ()))
 interpreterLock dflags = if gopt Opt_ExternalInterpreter dflags then Just <$> newMVar () else pure Nothing
 #endif
 
--- | Give a new session's unit environment the package databases that the
--- worker has read already. When the session's flags are set, GHC then uses
--- these instead of reading the databases from disk (see Note [One copy of
--- each package database] in Session).
-useUnitDbs :: [UnitDatabase UnitId] -> UnitEnv -> IO UnitEnv
+-- | Give a new session the package databases that the worker can reuse.
+-- Each 'Nothing' stands for a database that GHC still needs to read.
+-- See Note [One copy of each package database] in Session.
+useUnitDbs :: [Maybe (UnitDatabase UnitId)] -> UnitEnv -> IO UnitEnv
 
 -- | The package databases at the given paths that GHC read when the
 -- session's flags were set, if it read all of them.
 unitDbsRead :: [FilePath] -> UnitEnv -> IO (Maybe [UnitDatabase UnitId])
 
 #if MIN_VERSION_ghc(10,1,0) || MIN_VERSION_ghc(9,14,2)
--- From GHC 10.1, a unit environment has a cache of the databases that GHC
--- has read, keyed by path (ue_uic). GHC looks there before it reads a
--- database. Each session has a cache of its own, so the worker adds the
--- databases to the session's cache, and looks there for the ones GHC read.
+-- GHC looks up each path separately in the session's cache (ue_uic), so
+-- we can supply the databases we have even when some paths are new.
 -- If GHC also read the user's database, it is in the cache too, but the
 -- worker doesn't keep it, because it isn't one of the paths.
-useUnitDbs dbs ue = ue <$ mapM_ (cacheExternalUnitDatabase (ue_uic ue)) dbs
+useUnitDbs dbs ue = ue <$ mapM_ (cacheExternalUnitDatabase (ue_uic ue)) [db | Just db <- dbs]
 unitDbsRead paths ue = do
   cached <- readExternalUnitDatabases (ue_uic ue)
   pure (mapM (\p -> lookupExternalUnitDatabases (unsafeEncodeUtf p) cached) paths)
 #else
--- Before GHC 10.1, the current unit's databases are kept in its home unit
--- environment, and GHC reads them only if there are none there yet. If GHC
--- also read the user's database, the databases it read don't match the
--- paths, and none of them are returned.
-useUnitDbs dbs ue = pure (ue_updateHomeUnitEnv (\hue -> hue{homeUnitEnv_unit_dbs = Just dbs}) (ue_currentUnit ue) ue)
+-- Older GHCs treat the list in the home unit environment as complete.
+-- Supplying a partial list would hide the missing packages. If GHC also
+-- read the user's database, the paths won't match and we return nothing.
+useUnitDbs dbs ue = pure $ case sequence dbs of
+  Nothing -> ue
+  Just complete -> ue_updateHomeUnitEnv (\hue -> hue{homeUnitEnv_unit_dbs = Just complete}) (ue_currentUnit ue) ue
 unitDbsRead paths ue = pure $ case ue_unit_dbs ue of
   Just dbs | map unitDatabasePath dbs == paths -> Just dbs
   _ -> Nothing
