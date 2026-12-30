@@ -11,7 +11,13 @@
 -- the GHC code that it is linked with, which is the same version as the GHC
 -- that compiles the target. DIR is that GHC's libdir (see Libdir).
 --
--- OUT is a JSON object with a member for each node. Each has:
+-- OUT is a JSON object. "nodes" describes the home graph used to compile
+-- this unit. When another unit imports a module from this one, it needs
+-- the external graph. "external_groups" lists that graph's strongly
+-- connected components in dependency order. If there are no boot files
+-- the graphs agree and the list is empty.
+--
+-- Each entry in "nodes" has the following fields.
 --
 -- - "imports": the target's nodes that it depends on: its imports, and a
 --   module's own boot file, which GHC checks the module against;
@@ -39,9 +45,10 @@ module Main (main) where
 import Control.Monad (forM, unless)
 import Control.Monad.IO.Class (liftIO)
 import Data.Char (isSpace, ord, toLower)
+import Data.Graph (flattenSCC, stronglyConnComp)
 import Data.List (intercalate, isPrefixOf, isSuffixOf, nub, tails)
 import qualified Data.Map as M
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (isJust, mapMaybe, maybeToList)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath (normalise)
@@ -168,7 +175,16 @@ analyse libdir sources flags = defaultErrorHandler defaultFatalMessager defaultF
         , pathPrograms dflags0 sourceFlags
         , splice
         )
-    pure (render nodes)
+    -- In the home graph each module depends on its boot file. In the
+    -- external graph we add the reverse edge so that both belong to the
+    -- same component and we keep the imports of both files. See Note
+    -- [Compiling against dependencies module by module] in compile_per_module.bzl.
+    let implementations = M.fromList [(boot, nodeOf M.! name) | (name, boot) <- M.toList bootOf]
+        externalGroups
+          | M.null bootOf = []
+          | otherwise = map flattenSCC $ stronglyConnComp
+              [(n, n, imports ++ maybeToList (M.lookup n implementations)) | (n, imports, _, _, _, _, _, _) <- nodes]
+    pure (render externalGroups nodes)
 
 -- | Fail as GHC does when it can't find an imported module, at the import.
 notFound :: HscEnv -> Located ModuleName -> FindResult -> IO a
@@ -249,8 +265,10 @@ hasAnn text = or [isAnn (dropWhile isSpace (drop 3 t)) | t <- tails text, "{-#" 
   where
     isAnn s = map toLower (take 3 s) == "ann" && all isSpace (take 1 (drop 3 s))
 
-render :: [(String, [String], [(String, String)], [String], Maybe String, Bool, [String], Maybe [(String, String)])] -> String
-render nodes = "{" ++ intercalate ",\n" (map node nodes) ++ "}\n"
+render :: [[String]] -> [(String, [String], [(String, String)], [String], Maybe String, Bool, [String], Maybe [(String, String)])] -> String
+render externalGroups nodes =
+  "{\"external_groups\": " ++ list [list (map str group) | group <- externalGroups]
+    ++ ",\n\"nodes\": {" ++ intercalate ",\n" (map node nodes) ++ "}}\n"
   where
     node (n, imports, external, through, thReason, cpp, programs, splice) =
       str n ++ ": {"
