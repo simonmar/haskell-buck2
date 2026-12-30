@@ -3,7 +3,7 @@
 -- | A GHC session for one set of session flags, in which requests compile
 -- their modules concurrently. Each compile uses compileOne, the function
 -- that `ghc --make -j` runs for each module. See Note [The session's state].
-module Session (GhcSession, gsModules, gsOneShot, SessionMode (..), Shared, newShared, newSession, endSession, compile, Node, Diagnostic (..), tryNonAsync) where
+module Session (GhcSession, gsModules, gsOneShot, usesExternalInterpreter, SessionMode (..), Shared, newShared, newSession, endSession, compile, Node, Diagnostic (..), tryNonAsync) where
 
 import Control.Exception (SomeAsyncException, SomeException, finally, fromException, onException, throwIO, try)
 import Control.Monad (foldM, forM, forM_, unless)
@@ -73,6 +73,9 @@ data GhcSession = GhcSession
   , gsExternal :: MVar (M.Map [String] ExternalUnitCache) -- the external package states that the compiles read interfaces into, keyed by 'interfaceKey'; all the one-shot sessions share one map
   , gsInterpLock :: Maybe (MVar ()) -- the lock that each of the session's compiles holds while it runs, or Nothing if the session's interpreter needs no lock (see 'interpreterLock')
   }
+
+usesExternalInterpreter :: GhcSession -> Bool
+usesExternalInterpreter = gopt Opt_ExternalInterpreter . hsc_dflags . gsEnv
 
 -- | Which mode the sessions compile in (see Note [One-shot sessions]).
 data SessionMode
@@ -710,9 +713,9 @@ from their sources.
 5. Measurements
 
 These are the results on the bench (bench/Main.hs) at -j8, on workloads
-where the worker drops sessions and makes them again, with the default
-limit of 16 sessions. The command was
-`cabal bench --benchmark-options='8 3 project many'`.
+where the worker drops sessions and makes them again. To reproduce the
+limit of 16 sessions, run
+`BUCK2_GHC_WORKER_SESSIONS=16 cabal bench --benchmark-options='8 3 project many'`.
 
   workload                one-shot sessions   --make sessions
   project (94 sessions)   22.2-24.7s          32.9-40.3s

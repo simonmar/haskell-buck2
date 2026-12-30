@@ -233,13 +233,19 @@ each set of session flags, that is, the flags that all the modules of a
 target share. A target has one set of session flags for each way it is
 built: static, shared, profiled and so on.
 
-Sessions use most of the worker's memory, so we drop them when we no
-longer need them:
+The worker drops a target's sessions once it has compiled every module of
+the target. For part-built targets it applies two limits independently,
+dropping the least recently used idle sessions in each group.
 
-- we drop a target's sessions once the worker has compiled every module of
-  the target;
-- when there are more sessions than a limit (`per_module_worker_sessions`),
-  we drop the idle session that was least recently used.
+- `--make` sessions retain their own copies of interfaces. Sessions with
+  an external interpreter can keep a separate process alive. Together
+  these sessions have a limit of one per capability.
+- The remaining one-shot sessions share interfaces. Their limit of four
+  per capability leaves room for more part-built targets without forcing
+  the worker to drop `--make` sessions that would need to reload interfaces.
+
+Setting `per_module_worker_sessions` replaces both limits with one limit
+across all sessions.
 
 If a target needs a session after it has been dropped, the worker has to
 make it again. Note [Dropping the idle sessions] in `src/Worker.hs` has
@@ -247,10 +253,9 @@ the details.
 
 With a lower session limit, the worker has to make sessions again more
 often. How much that costs depends on the kind of session (see sections 5
-and 6). A one-shot session is cheap to make again. The interfaces that the
-one-shot sessions share use most of the worker's memory, so the limit
-changes little. A `--make` session has to read its interfaces again, so the
-limit trades memory for speed. On the bench's `project`
+and 6). Even a one-shot session has to repeat dependency analysis, which
+can be expensive for large targets. A `--make` session also has to read
+its interfaces again. On the bench's `project`
 (`BUCK2_GHC_WORKER_SESSIONS=4 cabal bench --benchmark-options='8 3 project'`,
 and likewise for the other limits), where all 30 targets are part-built at
 once:
@@ -258,7 +263,7 @@ once:
 | limit | one-shot sessions: made, wall, peak | `--make` sessions: made, wall, peak |
 |---|---|---|
 | 4 | 120-124, 21.8-24.7s, 5.1-5.2 GB | 120-122, 38.0-44.6s, 2.4-2.5 GB |
-| 16 (the default on this machine) | 93-95, 22.2-24.7s, 5.2 GB | 91-93, 32.9-40.3s, 5.1-5.5 GB |
+| 16 | 93-95, 22.2-24.7s, 5.2 GB | 91-93, 32.9-40.3s, 5.1-5.5 GB |
 | 32 | 30, 23.1-25.2s, 5.2 GB | 30, 22.5-23.1s, 5.2 GB |
 
 We rejected:
@@ -316,8 +321,9 @@ interface. Notes [One-shot sessions] and [The flags an interface is read
 with] in `src/Session.hs` have the details.
 
 Sharing makes the difference when the worker drops sessions and makes them
-again. On the bench (`cabal bench --benchmark-options='8 3 project
-many'`; section 4 has `project` with other limits), with the default limit:
+again. The table shows results for a limit of 16 sessions
+(`BUCK2_GHC_WORKER_SESSIONS=16 cabal bench --benchmark-options='8 3 project many'`).
+Section 4 has results for `project` with other limits.
 
 | workload | one-shot sessions | `--make` sessions |
 |---|---|---|
@@ -518,9 +524,6 @@ These Notes are in `src/Session.hs` and `src/Worker.hs`.
 
 ## 9. Open questions
 
-- The default session limit is the worker's number of capabilities. A
-  higher limit is faster where memory allows (see section 4), but we
-  haven't settled what the default should be.
 - A memory budget could adapt to the machine better than a fixed limit.
   The worker would drop sessions, and collect garbage, before its memory
   reached a set size.

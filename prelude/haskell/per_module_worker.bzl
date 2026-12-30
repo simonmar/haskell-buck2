@@ -140,21 +140,18 @@ def check_per_module_worker_sources(found: list[str]):
 def per_module_worker_rts_options() -> list[str]:
     return (read_root_config("haskell", "per_module_worker_rts_options", "") or "-A64m -n4m -qn8 -I5").split()
 
-# The most sessions that the shared worker keeps at once, counting both the
-# sessions in use and the idle ones, from `[haskell]
-# per_module_worker_sessions` in the buckconfig. If it is unset, the limit
-# is the worker's number of capabilities.
+# Setting `[haskell] per_module_worker_sessions` in the buckconfig gives
+# the shared worker a single limit across all its sessions. The limit
+# counts sessions in use and idle sessions, but only idle sessions can
+# be dropped.
 #
-# If the worker drops a session while the session's target is only partly
-# built, it makes the session again for the target's next module. That is
-# cheap for a one-shot session, because the worker shares the interfaces it
-# has read between all its one-shot sessions. But a --make session (see
-# per_module_worker_session_mode) holds the interfaces that its own target
-# has read, which can be a few hundred MB for a large target, and a new
-# session has to read them all again. So the limit makes little difference
-# to one-shot sessions, and for --make sessions it trades memory for speed.
-# Note [Dropping the idle sessions] in prelude/haskell/tools/worker/src/Worker.hs has
-# the benchmark's figures.
+# By default the worker keeps up to one --make session per capability.
+# These sessions keep their own copies of interfaces. Any session with
+# an external interpreter counts towards the same limit because it can
+# keep a separate process alive. The other one-shot sessions share
+# interfaces, so the worker can afford to keep four per capability and
+# avoid repeating dependency analysis for part-built targets. See Note
+# [Dropping the idle sessions] in prelude/haskell/tools/worker/src/Worker.hs.
 def per_module_worker_sessions() -> str:
     return read_root_config("haskell", "per_module_worker_sessions", "")
 

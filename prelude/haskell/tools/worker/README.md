@@ -59,8 +59,8 @@ seen, and drops sessions so that its memory doesn't grow without bound:
 
 - Once it has compiled all of a target's modules, it drops that target's
   sessions.
-- While it has more sessions than its limit, it drops the idle session
-  that was least recently used.
+- When a group of sessions is over its limit, the worker drops the least
+  recently used idle sessions in that group.
 
 If a request comes for a session that was dropped, the worker makes the
 session again. A target with hs-boot files has sessions that don't share
@@ -70,9 +70,16 @@ The worker that the targets share runs with the RTS options in
 `per_module_worker_rts_options`, in the `[haskell]` section of the
 buckconfig. The default is `-A64m -n4m -qn8 -I5`, and
 `prelude/haskell/per_module_worker.bzl` explains why, and what to change on a
-machine with many cores. The worker keeps at most
-`per_module_worker_sessions` sessions, by default as many as it has
-capabilities.
+machine with many cores.
+
+By default the worker keeps up to one `--make` session per capability.
+Sessions with an external interpreter count towards this limit too, since
+each can keep a separate process alive. The other one-shot sessions have
+a separate limit of four per capability. Keeping more of them saves
+repeated dependency analysis when buck2 interleaves many targets.
+Setting `per_module_worker_sessions` replaces both limits with one limit
+across all sessions. Sessions in use count towards the limits, but the
+worker only drops idle sessions.
 
 Most of the worker's memory holds the interfaces that its one-shot sessions
 share. That grows with the build rather than with the session limit, so the
@@ -80,8 +87,8 @@ limit makes little difference to memory by default. On a machine that is
 short of memory, `per_module_worker_session_mode = make` with a low limit
 uses less, at the cost of reading interfaces again. On the bench's
 `project`, `make` sessions with a limit of 4 used 2.4-2.5 GB at peak and
-took 38.0-44.6s, against 5.2 GB and 22.2-24.7s with the defaults. Section 4
-of DESIGN.md has the figures.
+took 38.0-44.6s, against 5.2 GB and 22.2-24.7s with one-shot sessions
+and a limit of 16. Section 4 of DESIGN.md has the figures.
 
 To see what the worker does, set `BUCK2_GHC_WORKER_VERBOSE=1` in the environment
 of the buck2 daemon. Each worker then logs the time of each compile, and

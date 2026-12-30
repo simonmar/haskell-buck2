@@ -140,8 +140,10 @@ The same section has options for the worker that the targets share:
 
 - `per_module_worker_rts_options`: its RTS options (`-A64m -n4m -qn8 -I5`
   by default, see the worker's README).
-- `per_module_worker_sessions`: the most sessions it keeps. This bounds its
-  memory only with `make` sessions (see the worker's README).
+- `per_module_worker_sessions` sets a single limit on the sessions the
+  worker keeps. By default the worker allows four one-shot sessions per
+  capability, plus one `--make` session per capability. Sessions with an
+  external interpreter always count towards the `--make` limit.
 - `per_module_worker_session_mode`: how its sessions compile. `auto` is the
   default, and `make` turns off sharing interfaces between targets (see
   `prelude/haskell/per_module_worker.bzl`).
