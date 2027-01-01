@@ -15,7 +15,6 @@ load(
     "@prelude//haskell:library_info.bzl",
     "HaskellLibraryInfoTSet",
     "HaskellLibraryProvider",
-    "HaskellModuleFiles",
 )
 load("@prelude//haskell:link_info.bzl", "HaskellLinkInfo")
 load(
@@ -47,9 +46,7 @@ CompileResultInfo = record(
     hi = field(Artifact),
     stubs = field(Artifact),
     hie = field(Artifact | None),
-    import_dir = field(str),
     # These are only set when the target is compiled per-module:
-    modules = field(dict[str, HaskellModuleFiles] | None, None),
     # GHC's messages, such as warnings: a file for each module.
     diagnostics = field(list[Artifact], []),
     closures = field(typing.Any, None),
@@ -163,15 +160,8 @@ def get_packages_info(ctx: AnalysisContext, link_style: LinkStyle, specify_pkg_v
 
     for lib in libs.traverse():
         if uses_library_less_db(lib, final):
-            # A library compiled per-module has no library-less db of its
-            # own. Its early db names the directory of its modules'
-            # interfaces, which are inputs one by one.
-            packagedb_set.add(lib.early_db)
-            if lib.modules != None:
-                interfaces = [f for m in lib.modules.values() for f in [m.hi, m.dyn_hi] if f != None]
-            else:
-                interfaces = lib.import_dirs
-            hidden_args = cmd_args(hidden = [interfaces, lib.stub_dirs])
+            packagedb_set.add(lib.nolib_db or lib.early_db)
+            hidden_args = cmd_args(hidden = [lib.import_dirs, lib.stub_dirs])
         else:
             packagedb_set.add(lib.db)
             hidden_args = cmd_args(
@@ -550,12 +540,10 @@ def compile(ctx: AnalysisContext, link_style: LinkStyle, enable_profiling: bool,
 
     splices = target_splice_env(ctx, link_style, enable_profiling)
     args = compile_args(ctx, link_style, enable_profiling, pkgname, dynamic_too = dynamic_too, final = splices.final)
-    import_dir = "hi-make-" + args.variant
     identifier = compile_identifier(args.variant, dynamic_too)
     result = CompileResultInfo(
         objects = declare_incremental_dir(ctx, "objects-" + args.variant),
-        hi = declare_incremental_dir(ctx, import_dir),
-        import_dir = import_dir,
+        hi = declare_incremental_dir(ctx, "hi-make-" + args.variant),
         stubs = declare_incremental_dir(ctx, "stubs-" + args.variant),
         hie = declare_incremental_dir(ctx, "hie-" + args.variant) if writes_hie_files(ctx) else None,
     )

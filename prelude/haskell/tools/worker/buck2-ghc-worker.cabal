@@ -58,7 +58,7 @@ test-suite spec
   type:             exitcode-stdio-1.0
   main-is:          Main.hs
   hs-source-dirs:   test
-  other-modules:    Client
+  other-modules:    Client, Request.Tests
   default-language: GHC2021
   ghc-options:      -Wall -threaded
   build-tool-depends: buck2-ghc-worker:buck2-ghc-worker
