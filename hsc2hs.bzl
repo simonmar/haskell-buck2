@@ -66,6 +66,6 @@ hsc2hs = rule(
         "hsc_file": attrs.source(),
         "out": attrs.string(),
         "_cxx_toolchain": toolchains_common.cxx(),
-        "_haskell_toolchain": toolchains_common.haskell(),
+        "_haskell_toolchain": toolchains_common.haskell(bootstrap = True),
     },
 )

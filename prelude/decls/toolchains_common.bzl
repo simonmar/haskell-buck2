@@ -79,8 +79,8 @@ def _go_toolchain():
 def _go_bootstrap_toolchain():
     return _toolchain("go_bootstrap", [GoBootstrapToolchainInfo])
 
-def _haskell_toolchain():
-    return _toolchain("haskell", [HaskellToolchainInfo, HaskellPlatformInfo])
+def _haskell_toolchain(bootstrap = False):
+    return _toolchain("haskell-bootstrap" if bootstrap else "haskell", [HaskellToolchainInfo, HaskellPlatformInfo])
 
 def _java_toolchain():
     return _toolchain("java", [JavaToolchainInfo, JavaPlatformInfo])

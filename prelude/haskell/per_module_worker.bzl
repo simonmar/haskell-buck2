@@ -17,14 +17,20 @@
 # toolchain for such a GHC builds the worker itself, as a haskell_binary()
 # with the srcs that per_module_worker_srcs() gives, which depends on that
 # target, and passes it in `per_module_worker_program`. The worker must be
-# linked dynamically if the GHC is, for the reason given at
-# build_per_module_worker below.
+# linked dynamically if GHC is, so it loads Template Haskell splices
+# the same way as GHC.
 #
-# A toolchain of a project's own can also set HaskellToolchainInfo's
-# per_module_shared_worker itself (see per_module_worker_info in
-# prelude/haskell/toolchain.bzl).
+# A project with its own compiler toolchain can expose it as
+# toolchains//:haskell-bootstrap and add the tools in the toolchains cell.
+#
+#   load("@prelude//toolchains:haskell.bzl", "haskell_toolchain_with_tools")
+#   haskell_toolchain_with_tools(
+#       name = "haskell",
+#       bootstrap = ":haskell-bootstrap",
+#       visibility = ["PUBLIC"],
+#   )
 
-load("@prelude//haskell:ghc_api_tool.bzl", "GHC_API_TOOL_PACKAGES", "build_ghc_api_tool")
+load("@prelude//haskell:ghc_api_tool.bzl", "GHC_API_SHARED_SRCS", "GHC_API_TOOL_PACKAGES")
 
 # The value of the standard toolchain's `per_module_worker`: "builtin" or
 # "none".
@@ -35,15 +41,9 @@ def toolchain_per_module_worker() -> str:
 def has_per_module_worker() -> bool:
     return toolchain_per_module_worker() != "none"
 
-# Build the persistent worker with `compiler`, from `srcs`, the directory
-# that prelude//haskell/tools:worker-srcs makes. It uses only packages that
-# come with GHC.
-#
-# The worker is linked dynamically when the GHC is. A worker compiles
-# modules as that GHC would, so it has to load the code of Template Haskell
-# splices the same way, which depends on how it is itself linked (see the
-# notes on Template Haskell in prelude/haskell/haskell.bzl).
-#
+# The packages that the worker uses, all of which come with GHC.
+PER_MODULE_WORKER_PACKAGES = GHC_API_TOOL_PACKAGES + ["stm", "unix"]
+
 # The RTS options are the worker's defaults. The toolchain overrides -A and
 # -qn with per_module_worker_rts_options. --disable-delayed-os-memory-return
 # makes the RTS give the memory of dropped sessions back to the OS at once.
@@ -51,39 +51,18 @@ def has_per_module_worker() -> bool:
 # the process until the kernel needs it. The worker's cabal package
 # (prelude/haskell/tools/worker), which builds it for its tests and
 # benchmark, has the same options: keep the two in step.
-def build_per_module_worker(actions: AnalysisActions, compiler, compile_env: dict[str, str], srcs: Artifact, dynamic: bool) -> Artifact:
-    return build_ghc_api_tool(
-        actions,
-        "buck2-ghc-worker",
-        compiler,
-        compile_env,
-        [cmd_args("-i", srcs, "/worker/src", delimiter = "")],
-        cmd_args(srcs, "/worker/app/Main.hs", delimiter = ""),
-        PER_MODULE_WORKER_PACKAGES,
-        per_module_worker_link_flags() + (["-dynamic"] if dynamic else []),
-    )
-
-# The packages that the worker uses, all of which come with GHC.
-PER_MODULE_WORKER_PACKAGES = GHC_API_TOOL_PACKAGES + ["stm", "unix"]
-
-# The flags that the worker is linked with, and its default RTS options (see
-# build_per_module_worker).
 def per_module_worker_link_flags() -> list[str]:
     return ["-threaded", "-rtsopts", "-with-rtsopts=-N -A16m -qn4 --disable-delayed-os-memory-return"]
 
 # The worker's own modules, in prelude//haskell/tools/worker/src.
 _WORKER_MODULES = ["Compat", "Grpc", "Proto", "Session", "Worker"]
 
-# The modules that the worker shares with the tools of the per-module
-# compiles. worker/src has symlinks to them in prelude//haskell/tools/ghc-api.
-_WORKER_SHARED_MODULES = ["Contract", "DepFile", "Imports", "Interface", "Pragmas", "Request"]
-
 def per_module_worker_srcs() -> dict[str, str]:
     """The `srcs` of a haskell_binary() that builds the worker, keyed by
     module name. Build it with PER_MODULE_WORKER_PACKAGES and
     per_module_worker_link_flags()."""
     srcs = {m: "prelude//haskell/tools:worker/src/{}.hs".format(m) for m in _WORKER_MODULES}
-    srcs.update({m: "prelude//haskell/tools:ghc-api/{}.hs".format(m) for m in _WORKER_SHARED_MODULES})
+    srcs.update(GHC_API_SHARED_SRCS)
     srcs["Main"] = "prelude//haskell/tools:worker/app/Main.hs"
     return srcs
 
@@ -91,23 +70,12 @@ def per_module_worker_sources() -> list[str]:
     """The worker's own source files, relative to prelude//haskell/tools."""
     return ["worker/src/{}.hs".format(m) for m in _WORKER_MODULES] + ["worker/app/Main.hs"]
 
-def per_module_worker_layout() -> dict[str, str]:
-    """All the worker's sources, relative to prelude//haskell/tools, keyed by
-    their paths in prelude//haskell/tools:worker-srcs. The modules it shares
-    with the tools come from ghc-api."""
-    layout = {src: src for src in per_module_worker_sources()}
-    layout.update({"worker/src/{}.hs".format(m): "ghc-api/{}.hs".format(m) for m in _WORKER_SHARED_MODULES})
-    return layout
-
 def check_per_module_worker_sources(found: list[str]):
-    """Fails if a module in `found`, the sources in worker/src, isn't listed
-    in _WORKER_MODULES or _WORKER_SHARED_MODULES. See
-    check_ghc_api_tool_sources in ghc_api_tool.bzl for why the modules are
-    listed."""
-    listed = ["worker/src/{}.hs".format(m) for m in _WORKER_MODULES + _WORKER_SHARED_MODULES]
+    """Check worker/src, including its symlinks to the shared modules in ghc-api."""
+    listed = ["worker/src/{}.hs".format(m) for m in _WORKER_MODULES + GHC_API_SHARED_SRCS.keys()]
     missing = [src for src in found if src not in listed]
     if missing:
-        fail("add these modules to _WORKER_MODULES or _WORKER_SHARED_MODULES in per_module_worker.bzl: " + ", ".join(missing))
+        fail("add these modules to _WORKER_MODULES in per_module_worker.bzl or GHC_API_SHARED_SRCS in ghc_api_tool.bzl: " + ", ".join(missing))
 
 # The RTS options of the shared worker, from `[haskell]
 # per_module_worker_rts_options` in the buckconfig.

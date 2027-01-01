@@ -40,10 +40,9 @@ executable buck2-ghc-worker
   main-is:          Main.hs
   hs-source-dirs:   app
   default-language: GHC2021
-  -- These are the flags and RTS options that the toolchain builds the
-  -- worker with, so that the tests and the benchmark run the same worker.
-  -- build_per_module_worker in prelude/haskell/per_module_worker.bzl
-  -- explains them: keep the two in step.
+  -- Keep the RTS options in sync with per_module_worker_link_flags in
+  -- prelude/haskell/per_module_worker.bzl so the tests and benchmark run
+  -- with the same defaults as the built-in worker.
   ghc-options:      -Wall -threaded -dynamic -rtsopts "-with-rtsopts=-N -A16m -qn4 --disable-delayed-os-memory-return"
   build-depends:
     , base

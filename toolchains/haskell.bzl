@@ -1,5 +1,5 @@
-load("@prelude//haskell:toolchain.bzl", "HaskellPlatformInfo", "HaskellToolchainInfo", "per_module_worker_info", "print_libdir")
-load("@prelude//haskell:per_module_worker.bzl", "build_per_module_worker", "per_module_worker_rts_options", "per_module_worker_session_mode", "per_module_worker_sessions")
+load("@prelude//haskell:toolchain.bzl", "HaskellPlatformInfo", "HaskellToolchainInfo", "print_libdir")
+load("@prelude//toolchains:haskell.bzl", "haskell_toolchain_with_tools")
 
 def _tool(tool):
     if isinstance(tool, Dependency):
@@ -10,9 +10,6 @@ def _haskell_toolchain_impl(ctx):
     if ctx.attrs.profiled_shared and _version_tuple(ctx.attrs.ghc_version) < (9, 12):
         fail("profiled_shared needs GHC 9.12 or later, but the toolchain's GHC is {}".format(ctx.attrs.ghc_version))
     compiler = _tool(ctx.attrs.compiler)
-    worker = _worker(ctx, compiler)
-    sessions = int(ctx.attrs.per_module_worker_sessions) if ctx.attrs.per_module_worker_sessions else None
-    session_mode = ctx.attrs.per_module_worker_session_mode or None
     return [
         DefaultInfo(),
         HaskellToolchainInfo(
@@ -30,15 +27,6 @@ def _haskell_toolchain_impl(ctx):
             profiled_shared = ctx.attrs.profiled_shared,
             ghc_version = ctx.attrs.ghc_version,
             libdir = print_libdir(ctx.actions, "libdir", compiler, ctx.attrs.compile_env),
-            # The WorkerInfo is made once, here, so that every target names
-            # the same worker. buck2 starts a process for each distinct
-            # worker.
-            per_module_shared_worker = per_module_worker_info(worker, ctx.attrs.compile_env, ctx.attrs.per_module_worker_rts_options, sessions, session_mode) if worker != None else None,
-            per_module_worker_rts_options = ctx.attrs.per_module_worker_rts_options,
-            per_module_worker_sessions = sessions,
-            per_module_worker_session_mode = session_mode,
-            per_module_deps = ctx.attrs.per_module_deps[RunInfo] if ctx.attrs.per_module_deps else None,
-            per_module_compile = ctx.attrs.per_module_compile[RunInfo] if ctx.attrs.per_module_compile else None,
         ),
         HaskellPlatformInfo(name = host_info().arch),
     ]
@@ -48,23 +36,11 @@ def _version_tuple(version: str) -> (int, int):
     parts = version.split(".")
     return (int(parts[0]), int(parts[1]))
 
-# The toolchain's persistent worker, or None if it has none (see
-# prelude/haskell/per_module_worker.bzl). It is the toolchain's
-# `per_module_worker_program` if that is set. Otherwise the toolchain builds
-# the worker itself, with its own compiler, from the sources in the prelude.
-def _worker(ctx, compiler):
-    if ctx.attrs.per_module_worker == "none":
-        return None
-    if ctx.attrs.per_module_worker_program:
-        return ctx.attrs.per_module_worker_program[RunInfo]
-    srcs = ctx.attrs._per_module_worker_srcs[DefaultInfo].default_outputs[0]
-    return build_per_module_worker(ctx.actions, compiler, ctx.attrs.compile_env, srcs, ctx.attrs.dynamic_ghc)
-
 # A tool is either the name of a program on $PATH, or a target that builds it.
 def _tool_attr(default):
     return attrs.one_of(attrs.exec_dep(providers = [RunInfo]), attrs.string(), default = default)
 
-haskell_toolchain = rule(
+haskell_bootstrap_toolchain = rule(
     impl = _haskell_toolchain_impl,
     attrs = {
         "compiler": _tool_attr("ghc"),
@@ -88,20 +64,40 @@ haskell_toolchain = rule(
         "ghc_version": attrs.string(),
         # See HaskellToolchainInfo.
         "compile_granularity": attrs.enum(["target", "module"], default = "target"),
-        "per_module_worker": attrs.enum(["builtin", "none"], default = "builtin"),
-        "per_module_worker_rts_options": attrs.list(attrs.string(), default = per_module_worker_rts_options()),
-        # An empty string means that the worker uses its own default, since
-        # `attrs.option` can't default to a value.
-        "per_module_worker_sessions": attrs.string(default = per_module_worker_sessions()),
-        "per_module_worker_session_mode": attrs.string(default = per_module_worker_session_mode()),
-        # The worker, if the toolchain's GHC can't build it (see
-        # prelude/haskell/per_module_worker.bzl).
-        "per_module_worker_program": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
-        "_per_module_worker_srcs": attrs.dep(default = "prelude//haskell/tools:worker-srcs"),
-        # The tools of the per-module compiles, if the prelude's can't be
-        # used (see per_module_deps in prelude/haskell/toolchain.bzl).
-        "per_module_deps": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
-        "per_module_compile": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
     },
     is_toolchain_rule = True,
 )
+
+def haskell_toolchain(
+        name,
+        dynamic_ghc = True,
+        per_module_worker = "builtin",
+        *,
+        per_module_deps = None,
+        per_module_compile = None,
+        per_module_worker_program = None,
+        per_module_worker_rts_options = None,
+        per_module_worker_sessions = None,
+        per_module_worker_session_mode = None,
+        visibility = None,
+        **compiler_attrs):
+    """Declare a bootstrap compiler and the full toolchain that uses it.
+
+    Projects with their own bootstrap compiler can call
+    `haskell_toolchain_with_tools` directly.
+    """
+    bootstrap = name + "-bootstrap"
+    haskell_bootstrap_toolchain(name = bootstrap, dynamic_ghc = dynamic_ghc, visibility = visibility, **compiler_attrs)
+    haskell_toolchain_with_tools(
+        name = name,
+        bootstrap = ":" + bootstrap,
+        dynamic_ghc = dynamic_ghc,
+        per_module_deps = per_module_deps,
+        per_module_compile = per_module_compile,
+        per_module_worker = per_module_worker,
+        per_module_worker_program = per_module_worker_program,
+        per_module_worker_rts_options = per_module_worker_rts_options,
+        per_module_worker_sessions = per_module_worker_sessions,
+        per_module_worker_session_mode = per_module_worker_session_mode,
+        visibility = visibility,
+    )

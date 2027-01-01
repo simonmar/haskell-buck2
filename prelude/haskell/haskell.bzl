@@ -2320,8 +2320,6 @@ haskell_binary = prelude_rule(
             "link_deps_query_whole": attrs.bool(default = False),
             # See haskell_library's compile_granularity.
             "compile_granularity": attrs.option(attrs.enum(["target", "module"]), default = None),
-            "_per_module_compile": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:per_module_compile")),
-            "_per_module_deps": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:per_module_deps")),
             "splice_depends": attrs.list(attrs.dep(), default = []),  # see haskell_library's splice_depends
             "linker_flags": attrs.list(attrs.arg(), default = []),
             "platform": attrs.option(attrs.string(), default = None),
@@ -2376,9 +2374,6 @@ haskell_library = prelude_rule(
             # for each module (experimental). If it isn't set, the
             # toolchain's compile_granularity decides.
             "compile_granularity": attrs.option(attrs.enum(["target", "module"]), default = None),
-            # Tools for per-module compilation
-            "_per_module_compile": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:per_module_compile")),
-            "_per_module_deps": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:per_module_deps")),
             # The dependencies, local or prebuilt, whose code the target's
             # Template Haskell splices and ANN pragmas run, including GHC's
             # own packages: template-haskell for splices that call its API or
@@ -2548,7 +2543,8 @@ haskell_prebuilt_library = prelude_rule(
         | buck.labels_arg()
         | buck.contacts_arg()
         | {
-            "_haskell_toolchain": toolchains_common.haskell(),
+            # The tools in the full toolchain can depend on prebuilt packages.
+            "_haskell_toolchain": toolchains_common.haskell(bootstrap = True),
             "_library_less_conf": attrs.default_only(attrs.exec_dep(providers = [RunInfo], default = "prelude//haskell/tools:library_less_conf")),
         }
     ),
