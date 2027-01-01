@@ -58,12 +58,14 @@ def check_repl_run(st):
 
 
 def check_repl_environment(st):
-    """[repl] gives GHCi what a build gives GHC: //rtsflags:rtsflags's
-    compiler_flags have runtime system options, which GHC only takes on its
-    command line, and //data-dirs:paths's Paths_dd reads dd_datadir, one of
-    its data dirs."""
+    """GHCi gets the target's runtime options on its command line, its
+    cpp_includes in the unit file and its data dirs in the environment."""
     code, last, out = repl_eval("//rtsflags:rtsflags", "R.A.a")
     expect("GHCi evaluates R.A.a to 1 (got:\n{})".format(tail(out, 10)), code == 0 and last == "1")
+    code, last, out = repl_eval("//cpp-includes:cpp-includes", "CI.Uses.value")
+    with open("cpp-includes/macros.h") as header:
+        value = header.read().split()[-1]
+    expect("GHCi sees CI_VALUE from cpp_includes (got:\n{})".format(tail(out, 10)), code == 0 and last == value)
     code, last, out = repl_eval("//data-dirs:paths", 'Paths_dd.getDataFileName "x"')
     expect("GHCi finds Paths_dd's data dir (got:\n{})".format(tail(out, 10)), code == 0 and last.endswith('/x"'))
 
