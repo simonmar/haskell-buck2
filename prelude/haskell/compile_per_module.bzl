@@ -12,6 +12,7 @@ load(
     "compile_data_dirs",
     "cpp_include_args",
     "ghc_flags",
+    "has_compiler_flag",
     "has_modules",
     "in_env",
     "splice_dep_infos",
@@ -236,7 +237,7 @@ _WORKER_CONTRACT = "19"
 # returns each module's closure set for the target's dependents (see
 # _ModuleClosureTSet). `s` carries the values that compile_per_module worked
 # out during analysis.
-def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: ArtifactValue, libdir: ArtifactValue, dep_closures: dict, artifacts: list[Artifact], outputs: list[OutputArtifact]) -> list[Provider]:
+def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: list[ArtifactValue], libdir: ArtifactValue, dep_closures: dict, artifacts: list[Artifact], outputs: list[OutputArtifact]) -> list[Provider]:
     out = {a: o for a, o in zip(artifacts, outputs)}
     nodes = s.nodes
     src_of = s.src_of
@@ -264,8 +265,13 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     tools = s.tools
     compile_script = s.compile_script
 
-    graph = deps.read_json()
-    imports, upstream, th_nodes, splice_imports, program_nodes, cpp_nodes = _read_deps(s.label, graph["nodes"], nodes)
+    node_deps = {}
+    external_groups = []
+    for batch in deps:
+        graph = batch.read_json()
+        node_deps.update(graph["nodes"])
+        external_groups.extend(graph["external_groups"])
+    imports, upstream, th_nodes, splice_imports, program_nodes, cpp_nodes = _read_deps(s.label, node_deps, nodes)
 
     def explain_import(node, dep):
         if dep == node + _BOOT:
@@ -329,9 +335,9 @@ def _register_modules_impl(actions: AnalysisActions, s: typing.Any, deps: Artifa
     # build one set per strongly connected component. See Note
     # [Compiling against dependencies module by module], section 3.
     external_closures = home_closures
-    if graph["external_groups"]:
+    if external_groups:
         external_closures = {}
-        for group in graph["external_groups"]:
+        for group in external_groups:
             members = set(group)
             children = [external_closures[i] for n in group for i in imports[n] if i not in members]
             children += [dep for n in group for dep in upstream_sets[n]]
@@ -591,7 +597,7 @@ _register_modules = dynamic_actions(
     attrs = {
         "artifacts": dynattrs.value(list[Artifact]),
         "dep_closures": dynattrs.dict(str, dynattrs.dynamic_value()),
-        "deps": dynattrs.artifact_value(),
+        "deps": dynattrs.list(dynattrs.artifact_value()),
         "libdir": dynattrs.artifact_value(),
         "outputs": dynattrs.list(dynattrs.output()),
         "s": dynattrs.value(typing.Any),
@@ -841,18 +847,34 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
     # libraries they depend on.
     # The tool is given each node with its source, and the GHC flags without
     # the compiler itself, because it runs GHC's analysis in-process.
-    deps = ctx.actions.declare_output(prefix + "deps.json")
-    ctx.actions.run(
+    deps_tool = haskell_toolchain.per_module_deps or ctx.attrs._per_module_deps[RunInfo]
+
+    # GHC follows SOURCE imports to find boot files. Preprocessors can
+    # also discover sources outside a batch. Give both the full source tree.
+    # 128 was chosen empirically to give a good speedup for incremental edits
+    # while costing only a modest amount for full rebuilds.
+    batch_size = 128
+    if len(nodes) <= batch_size or tools or has_compiler_flag(ctx, "-F") or any([_is_boot(n) for n, _ in nodes]):
+        batches = [nodes]
+    else:
+        module_list = ctx.actions.write(prefix + "modules", [n for n, _ in nodes])
+        batches = [nodes[start:start + batch_size] for start in range(0, len(nodes), batch_size)]
+
+    deps = []
+    for index, sources in enumerate(batches):
+        suffix = "-{}".format(index * batch_size) if len(batches) > 1 else ""
+        output = ctx.actions.declare_output(prefix + "deps" + suffix + ".json")
         # The tool takes the libdir as a flag, so the shell reads it from
         # the file and puts the flag after the tool.
-        in_env(struct(
+        command = in_env(struct(
             script = env.script + 'tool="$1"; libdir=$(cat "$2"); shift 2; set -- "$tool" "--libdir=$libdir" "$@"; ',
             args = env.args,
         ), cmd_args(
-            haskell_toolchain.per_module_deps or ctx.attrs._per_module_deps[RunInfo],
+            deps_tool,
             libdir,
-            deps.as_output(),
-            [cmd_args(n, src, delimiter = "=") for n, src in nodes],
+            output.as_output(),
+            ["--batch", module_list] if len(batches) > 1 else [],
+            [cmd_args(n, src, delimiter = "=") for n, src in sources],
             "--",
             ghc_args,
             # The deps tool preprocesses the modules that use CPP to find
@@ -866,10 +888,9 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
                 # done that we don't know which build tools the modules use.
                 extra_srcs if tools else [],
             ],
-        ), data_dirs if tools else {}),
-        category = "haskell_deps",
-        identifier = compile_id,
-    )
+        ), data_dirs if tools else {})
+        ctx.actions.run(command, category = "haskell_deps", identifier = compile_id + suffix)
+        deps.append(output)
 
     # The names of the prebuilt dependencies by unit id. The deps tool names
     # the packages that splice imports come through by unit id.
@@ -988,11 +1009,13 @@ def compile_per_module(ctx: AnalysisContext, link_style: LinkStyle, enable_profi
 #   srcs (see _nodes). The modules that import a boot file with
 #   {-# SOURCE #-} depend on it, and so does the module itself, since GHC
 #   checks that the two agree.
-# - Module graph: the target's nodes and their imports, from GHC's own
-#   dependency analysis of all of its sources, in one action (the deps tool,
-#   tools/ghc-api/PerModuleDeps.hs). This action runs again whenever
-#   a source changes. A dynamic_output reads the graph and
-#   registers the nodes' actions.
+# - Module graph: the target's nodes and their imports. The deps tool
+#   (tools/ghc-api/PerModuleDeps.hs) runs GHC's dependency analysis.
+#   For large targets it can analyse batches of sources independently.
+#   Each batch gets the full list of module names so it can recognise
+#   imports from other batches without reading their sources. Buck can
+#   then reuse unchanged batches after an edit. A dynamic_output reads
+#   the graph and registers the nodes' actions.
 # - Closure: everything a module imports, directly or indirectly, from the
 #   targets compiled per-module. A compile needs the interfaces of its whole
 #   closure, since GHC reads them for instances and type families. A

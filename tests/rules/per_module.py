@@ -740,6 +740,42 @@ def rebuild(st):
     return compiled_modules(what_ran())
 
 
+def check_dependency_batches(st):
+    """An edit can change an import across batches without rescanning the
+    other batch. A header that controls imports invalidates both scans."""
+    sources = {"M{}".format(i): "M{}.hs".format(i) for i in range(128)}
+    for name, path in sources.items():
+        write("batches/" + path, "module {} where\nvalue{} = True\n".format(name, name))
+    sources["User"] = "User.hs"
+    sources["import.h"] = "import.h"
+    write("batches/BUCK.fixture", 'load("//buck2:haskell.bzl", "haskell_library")\n'
+          'haskell_library(name="batches", srcs={}, packages=["base"], compile_granularity="module")\n'.format(sources))
+    write("batches/import.h", "import M0\nfromHeader = valueM0\n")
+    write("batches/User.hs", '{-# LANGUAGE CPP #-}\nmodule User where\nimport M2\n#include "import.h"\nresult = valueM2 && fromHeader\n')
+    target = "//batches:batches[interfaces]"
+
+    def scans():
+        build(target)
+        return [identifier for _, category, identifier, _ in what_ran() if category == "haskell_deps"]
+
+    initial = scans()
+    expect("dependency analysis runs in batches", len(initial) > 1)
+    replace("batches/User.hs", "M2", "M3")
+    expect("only one batch runs after an edit", len(scans()) == 1)
+    write("batches/import.h", "import M1\nfromHeader = valueM1\n")
+    expect_set("a changed header invalidates every batch", scans(), initial)
+    write("batches/User.hs", "import M1\nmain = print valueM1\n")
+    expect("an implicit Main still needs only one batch", len(scans()) == 1)
+
+    def misnamed_import():
+        replace("batches/M1.hs", "module M1 where", "module Renamed where")
+        result = build(target, keep_going=True)
+        expect("a misnamed import reports the source and both module names",
+               result.returncode != 0 and "M1.hs declares module Renamed but srcs names it M1" in result.stderr)
+
+    restoring("batches/M1.hs", misnamed_import)
+
+
 def check_cutoff_comment(st):
     """A comment-only edit to A.Base recompiles A.Base alone."""
     def outputs(suffix):
