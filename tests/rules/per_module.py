@@ -98,6 +98,8 @@ def check_workers(st):
     expect_set("the modules compiled without the worker", {m for m, x in ran if x == "Local"}, set())
     expect_set("how the other module compiles ran", {x for _, x in ran} - {"Local", "WorkerInit"}, {"Worker"})
     expect("one worker (started: {})".format(len(inits)), len(inits) == 1)
+    source_trees = {target_name(t) for t, _, _, cmd in st.actions if any(arg.startswith("--srcroot=") for arg in cmd)}
+    expect_set("only the target with boot files needs a source tree", source_trees, {"boot-cycle"})
     in_worker = {"own:BT.OwnPlain"}
     expect_set("how //build-tools's module compiles ran", bt, {(m, "Worker" if m in in_worker else "Local") for m in bt_modules})
     expect("a new worker for a new buck2 command (started: {})".format(len(bt_inits)), len(bt_inits) == 1)

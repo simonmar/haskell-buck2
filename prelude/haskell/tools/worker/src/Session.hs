@@ -21,7 +21,7 @@ import System.Directory (createDirectory, createDirectoryIfMissing, createFileLi
 import System.Posix.Process (getProcessID)
 import System.Environment (lookupEnv)
 import System.FilePath (addTrailingPathSeparator, dropTrailingPathSeparator, takeDirectory, takeExtension, (<.>), (</>))
-import System.IO (hPutStrLn, stderr)
+import System.IO (hPutStrLn, readFile', stderr)
 
 import GHC
 import GHC.Data.StringBuffer (hGetStringBuffer)
@@ -98,9 +98,9 @@ newShared = Shared <$> newMVar M.empty <*> newMVar M.empty <*> newMVar M.empty <
 data Diagnostic = Diagnostic {diagIsError :: Bool, diagText :: String}
 
 -- | Make a session for the request's session flags, in the given mode. It
--- runs GHC's dependency analysis over the target's sources, to find the
--- target's modules (see Note [The session's state]). The session shares
--- with the others the file hashes in the given finder cache (see Note
+-- runs GHC's dependency analysis if the request supplies a source tree
+-- (see Note [The session's state]). The sessions share the file hashes
+-- in the given finder cache (see Note
 -- [Hashing the libraries]), the given name cache (see Note [One name cache
 -- for all the sessions]), and everything in 'Shared'. Anything that GHC
 -- logs outside a compile, which is rare, goes to the worker's stderr.
@@ -134,37 +134,46 @@ newSession libdir files names shared mode r = do
       setUnsafeGlobalDynFlags dflags0
       throwGhcExceptionIO (CmdLineError (unwords wholeProcess ++ ": these set GHC's state for the whole worker process, not one session's; compile this target without the worker"))
     setFlags shared session dflags
-    found <- concat <$> mapM sources (reqSrcRoots r)
-    -- Only the modules' sources are given to GHC as targets, not the boot
-    -- files. GHC finds the boot files itself, from the {-# SOURCE #-}
-    -- imports. Before GHC 9.12, giving a boot file as a target leaves the
-    -- module graph without the boot interfaces, and a compile needs them
-    -- in the graph to find the instances of the boot interfaces it imports.
-    let srcs = filter (\f -> any (`isSuffixOf` f) [".hs", ".lhs"]) found
-    let oneShot = isOneShot mode (any (\f -> any (`isSuffixOf` f) [".hs-boot", ".lhs-boot"]) found)
-    -- Make the target's module graph with GHC's own dependency analysis of
-    -- the source tree. If the analysis fails, the graph is left empty, and
-    -- the compiles of the modules at fault report the errors.
-    --
-    -- The analysis can also fail with an exception rather than errors.
-    -- GHC throws one when it can't run a module's preprocessor because the
-    -- preprocessor isn't on the worker's PATH. The worker is never asked to
-    -- compile such a module, but its target's other modules can still be
-    -- compiled here.
-    analysed <- either (const False) id <$> tryNonAsync (unGhc (do
-      hsc <- getSession
-      targets <- mapM (\f -> guessTarget f (Just (homeUnitId (hsc_home_unit hsc))) Nothing) srcs
-      setTargets targets
-      analyseTargets) session)
-    -- Discard the locations cached during dependency analysis. Each
-    -- compile gets its own finder cache and shares only the file hashes.
+    (oneShot, modules) <- case reqModuleList r of
+      Just file -> do
+        moduleNames <- lines <$> readFile' file
+        pure (True, Just (Set.fromList [(mkModuleName name, NotBoot) | name <- moduleNames]))
+      Nothing -> analyse session
     hsc0 <- readIORef ref
-    let modules = Set.fromList [(ms_mod_name ms, isBootSummary ms) | ms <- mgModSummaries (hsc_mod_graph hsc0)]
     hsc <- if oneShot then oneShotEnv shared r hsc0 else pure hsc0
     external <- if oneShot then pure (shExternal shared) else newMVar M.empty
+    -- Discard the locations cached during dependency analysis. Each
+    -- compile gets its own finder cache and shares only the file hashes.
     let env = hsc{hsc_FC = files, hsc_hooks = stableForeignSources tmp (hsc_hooks hsc)}
-    GhcSession env <$> newMVar (Homes M.empty M.empty) <*> pure tmp <*> pure (if analysed then Just modules else Nothing) <*> pure oneShot <*> pure external <*> interpreterLock (hsc_dflags hsc)
+    GhcSession env <$> newMVar (Homes M.empty M.empty) <*> pure tmp <*> pure modules <*> pure oneShot <*> pure external <*> interpreterLock (hsc_dflags hsc)
   where
+    analyse session@(Session ref) = do
+      found <- concat <$> mapM sources (reqSrcRoots r)
+      -- Only the modules' sources are given to GHC as targets, not the boot
+      -- files. GHC finds the boot files itself, from the {-# SOURCE #-}
+      -- imports. Before GHC 9.12, giving a boot file as a target leaves the
+      -- module graph without the boot interfaces, and a compile needs them
+      -- in the graph to find the instances of the boot interfaces it imports.
+      let srcs = filter (\f -> any (`isSuffixOf` f) [".hs", ".lhs"]) found
+      let oneShot = isOneShot mode (any (\f -> any (`isSuffixOf` f) [".hs-boot", ".lhs-boot"]) found)
+      -- Make the target's module graph with GHC's own dependency analysis of
+      -- the source tree. If the analysis fails, the graph is left empty, and
+      -- the compiles of the modules at fault report the errors.
+      --
+      -- The analysis can also fail with an exception rather than errors.
+      -- GHC throws one when it can't run a module's preprocessor because the
+      -- preprocessor isn't on the worker's PATH. The worker is never asked to
+      -- compile such a module, but its target's other modules can still be
+      -- compiled here.
+      analysed <- either (const False) id <$> tryNonAsync (unGhc (do
+        hsc <- getSession
+        targets <- mapM (\f -> guessTarget f (Just (homeUnitId (hsc_home_unit hsc))) Nothing) srcs
+        setTargets targets
+        analyseTargets) session)
+      env <- readIORef ref
+      let modules = Set.fromList [(ms_mod_name ms, isBootSummary ms) | ms <- mgModSummaries (hsc_mod_graph env)]
+      pure (oneShot, if analysed then Just modules else Nothing)
+
     sources dir = do
       entries <- listDirectory dir
       fmap concat . forM entries $ \e -> do
