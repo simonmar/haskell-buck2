@@ -4,6 +4,7 @@ toolchains, and the use of a remote cache."""
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -83,6 +84,32 @@ def check_test_labels(st):
     expect("//test-suite:manual fails when it is asked for", p.returncode != 0)
     p = buck2("test", "//test-suite:", "--exclude", "manual", ok=False)
     expect("`buck2 test //test-suite: --exclude manual` passes (got:\n{})".format(tail(p.stderr, 15)), p.returncode == 0)
+
+
+def check_link_interfaces(st):
+    """A body edit only relinks the changed library. The executable runs
+    the new code, and a new export makes all three links run again."""
+    if sys.platform != "linux" or not shutil.which("llvm-ifs"):
+        raise Skipped("needs llvm-ifs on Linux")
+    source = "lib/A/Mid.hs"
+
+    def rebuild(expected):
+        binary = build(target, "-c", "haskell.llvm_ifs=llvm-ifs", "--show-full-simple-output").stdout.strip()
+        out = subprocess.run([binary], capture_output=True, text=True, check=True).stdout.strip()
+        expect("{} should print {}, got {}".format(target, expected, out), out == expected)
+        return {t for t, category, _, _ in what_ran() if category == "haskell_link"}
+
+    def check():
+        rebuild("8")
+        replace(source, "mid = base + 1", "mid = base + 3")
+        expect_set("links after changing mid", rebuild("16"), {"lib:lib"})
+        replace(source, "module A.Mid (", "module A.Mid (extra, ")
+        append(source, "\nextra :: Int\nextra = 7\n")
+        expect_set("links after exporting extra", rebuild("16"), {"lib:lib", "lib-user:lib-user", "main:main-shared"})
+
+    for c in COMPILES:
+        target = configured("//main:main-shared", c)
+        restoring(source, check)
 
 
 def check_profiled_shared_only(st):

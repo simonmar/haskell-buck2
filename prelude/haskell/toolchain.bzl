@@ -121,6 +121,8 @@ HaskellToolchainInfo = provider(
         "per_module_worker_session_mode": provider_field(str | None, default = None),
         "linker": provider_field(typing.Any, default = None),
         "linker_flags": provider_field(typing.Any, default = None),
+        # When set, llvm-ifs makes ELF stubs for linking against shared libraries.
+        "llvm_ifs": provider_field(typing.Any, default = None),
         "haddock": provider_field(typing.Any, default = None),
         "hsc2hs": provider_field(typing.Any, default = None),
         "compiler_major_version": provider_field(typing.Any, default = None),
